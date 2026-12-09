@@ -1,6 +1,8 @@
 import { motion, AnimatePresence } from 'framer-motion';
 import { AlertTriangle, CheckCircle2, LifeBuoy, MessageCircle, MessageSquare, Ban, SkipForward, XCircle, RefreshCw } from 'lucide-react';
 import { runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
+import { needsSkipFeedback } from '../lib/skipFeedback.js';
+import SkipFeedbackForm from './SkipFeedbackForm.jsx';
 
 const MESSAGES = [
   'Mission complete. The list got cooked.',
@@ -29,6 +31,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
   const needsReview = hasFailures || runNeedsReview(stats);
   const skippedDetails = skipBreakdown(stats);
   const guidance = runGuidance(stats);
+  const showSkipFeedback = !!stats?.cloudRunId && needsSkipFeedback(stats);
 
   return (
     <AnimatePresence>
@@ -43,7 +46,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.85, y: 24 }}
           transition={{ type: 'spring', stiffness: 260, damping: 22 }}
-          className="w-full max-w-md rounded-2xl p-8 text-center"
+          className="w-full max-w-md rounded-2xl p-6 text-center max-h-[90vh] overflow-y-auto"
           style={{
             background: '#13131a',
             border: '1px solid #1e1e2e',
@@ -84,11 +87,12 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             transition={{ delay: 0.3 }}
           >
             <h2 className="text-xl font-bold mb-2" style={{ color: '#f1f5f9' }}>
-              {needsReview ? 'This run needs review' : message}
+              {hasFailures ? 'This run needs review' : showSkipFeedback ? 'Run finished with skipped contacts' : needsReview ? 'This run needs review' : message}
             </h2>
             <p className="text-sm mb-6" style={{ color: '#64748b' }}>
               {needsReview
                 ? (hasFailures ? 'StatfloBot saved the run details privately so support can investigate.' : 'No messages were sent. Review the skip reasons below before running again.')
+                : showSkipFeedback ? 'Some contacts may be in a Statflo waiting period. The optional question below helps support understand what you saw.'
                 : 'Control center standing by.'}
             </p>
           </motion.div>
@@ -143,7 +147,9 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             </div>
           )}
 
-          {/* Failed runs offer the private report path; successful runs keep the normal CTA. */}
+          {showSkipFeedback && <SkipFeedbackForm key={stats.cloudRunId} runId={stats.cloudRunId} onClose={onClose} />}
+
+          {/* The full failure report remains available independently of skip feedback. */}
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -180,7 +186,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
                   Not now — start a new run
                 </button>
               </div>
-            ) : (
+            ) : !showSkipFeedback ? (
               <motion.button
                 whileHover={{ scale: 1.02 }}
                 whileTap={{ scale: 0.98 }}
@@ -191,7 +197,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
                 <RefreshCw size={15} />
                 Start New Run
               </motion.button>
-            )}
+            ) : null}
           </motion.div>
         </motion.div>
       </motion.div>

@@ -98,6 +98,13 @@ export async function fetchReliabilityReview() {
   return get('/api/proxy/admin/reliability');
 }
 
+/** Optional customer observation; stored privately against the exact owned run. */
+export async function sendSkipFeedback(runId, answer, note) {
+  const data = await post('/api/proxy/runs/feedback', { runId, answer, note });
+  if (!data.ok && !data.cloudReportPersisted) throw new Error(data.error || 'Feedback could not be sent.');
+  return data;
+}
+
 /** Private owner/customer follow-up conversations attached to specific runs. */
 export async function fetchAdminRunFollowup(runId) {
   return get(`/api/proxy/admin/run-followups?runId=${encodeURIComponent(runId)}`);

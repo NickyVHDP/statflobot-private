@@ -1675,6 +1675,7 @@ app.get ('/api/proxy/pricing',                    (req, res) => proxyCloud('GET'
 app.post('/api/proxy/licenses/register-device',   (req, res) => proxyCloud('POST', '/api/licenses/register-device',   req, res));
 app.get ('/api/proxy/download',                   (req, res) => proxyCloud('GET',  `/api/download?platform=${encodeURIComponent(req.query.platform ?? '')}`, req, res));
 app.get ('/api/proxy/runs',                       (req, res) => proxyCloud('GET',  '/api/runs', req, res));
+app.post('/api/proxy/runs/feedback',              (req, res) => proxyCloud('POST', '/api/runs/feedback', req, res));
 app.get ('/api/proxy/admin/reliability',          (req, res) => proxyCloud('GET',  '/api/admin/reliability', req, res));
 app.get ('/api/proxy/admin/run-followups',         (req, res) => proxyCloud('GET',  `/api/admin/run-followups?runId=${encodeURIComponent(req.query.runId ?? '')}`, req, res));
 app.post('/api/proxy/admin/run-followups',         (req, res) => proxyCloud('POST', '/api/admin/run-followups', req, res));
@@ -2731,6 +2732,12 @@ app.post('/api/internal/run-report', async (req, res) => {
   const result = await forwardRunReport(req.body);
   if (!result.ok) {
     return res.status(result.status || 503).json({ ok: false, error: result.error ?? result.data?.error ?? 'report-failed' });
+  }
+  // The cloud returns only the inserted id, never customer diagnostics. Keep it
+  // in the final stats so optional feedback cannot guess a nearby/previous run.
+  const runId = result.data?.runId;
+  if (typeof runId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) {
+    state.stats.cloudRunId = runId;
   }
   res.json({ ok: true });
 });

@@ -2,6 +2,22 @@
 // build can explain its own changes, even before the network is available.
 // Add an entry only when a release changes something a customer can see or use.
 export const RELEASE_NOTES = {
+  '1.5.89': {
+    customerFacing: true,
+    title: 'Help us understand skipped contacts',
+    intro: 'Certain run summaries now include a short, optional form to help us understand why contacts were skipped.',
+    changes: [
+      {
+        title: 'A quick question after certain runs',
+        description: 'Tell us whether Statflo showed a notice asking you to wait before messaging again. This helps distinguish a possible StatfloBot issue from Statflo preventing a repeat message to a recently contacted number.',
+      },
+      {
+        title: 'Add what you noticed',
+        description: 'Choose an answer, including “I’m not sure,” and optionally add a short explanation. Your feedback is attached privately to that exact run so support can investigate.',
+      },
+    ],
+    action: 'The form is optional. Cooldown, do-not-contact, and duplicate-message protections are unchanged. Please leave customer names, numbers, and message contents out of your note.',
+  },
   '1.5.88': {
     customerFacing: true,
     audience: 'admin',

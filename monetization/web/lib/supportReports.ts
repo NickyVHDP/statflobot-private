@@ -65,7 +65,7 @@ export function sanitizeSupportDiagnosticText(value: unknown): string {
       .replace(/\bclient=(['"])[\s\S]*?\1/gi, 'client="[REDACTED]"')
       .replace(/\bclient=[^\s].*?\s+key=\S+/gi, 'client=[REDACTED] key=[REDACTED]')
       .replace(/\bname=(['"])[\s\S]*?\1/gi, 'name="[REDACTED]"')
-      .replace(/\bctx=client-.*?-line\d+\b/gi, 'ctx=client-[REDACTED]-line')
+      .replace(/\b(ctx=(?:client|everyone))-.*?-line\d+\b/gi, '$1-[REDACTED]-line')
       .replace(/(Opening client:\s*)[^\n]+/gi, '$1[REDACTED]')
       .replace(/(\[[A-Z]+\]\s+)[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+)+:/g, '$1[REDACTED]:')
       .replace(/([?&]client=)[^&\s]+/gi, '$1[REDACTED]')

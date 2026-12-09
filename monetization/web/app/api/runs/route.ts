@@ -103,7 +103,7 @@ export async function POST(req: NextRequest) {
     ? reportedRuntimeVersion.slice(0, 50)
     : null;
 
-  const { error } = await svc.from('bot_runs').insert({
+  const { data: saved, error } = await svc.from('bot_runs').insert({
     user_id:           user.id,
     list_name:         list_name  ? String(list_name).slice(0, 200)  : null,
     mode:              mode       ? String(mode).slice(0, 50)        : null,
@@ -122,7 +122,7 @@ export async function POST(req: NextRequest) {
     // runtime-version header; never let it override a valid runtime value.
     app_version: runtimeVersion || (app_version ? String(app_version).slice(0, 50) : null),
     platform:    platform    ? String(platform).slice(0, 50)    : null,
-  });
+  }).select('id').single();
 
   if (error) {
     console.error(`[api/runs] insert error userId=${user.id}:`, error.message);
@@ -130,5 +130,5 @@ export async function POST(req: NextRequest) {
   }
 
   console.log(`[api/runs] saved userId=${user.id} status=${String(status).slice(0, 50)} sent=${Number(sent_count) || 0}`);
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, runId: saved?.id ?? null });
 }

@@ -61,7 +61,7 @@ function sanitizeCustomerData(str) {
     .replace(/\bclient=(['"])[\s\S]*?\1/gi, 'client="[REDACTED]"')
     .replace(/\bclient=[^\s].*?\s+key=\S+/gi, 'client=[REDACTED] key=[REDACTED]')
     .replace(/\bname=(['"])[\s\S]*?\1/gi, 'name="[REDACTED]"')
-    .replace(/\bctx=client-.*?-line\d+\b/gi, 'ctx=client-[REDACTED]-line')
+    .replace(/\b(ctx=(?:client|everyone))-.*?-line\d+\b/gi, '$1-[REDACTED]-line')
     .replace(/(Opening client:\s*)[^\n]+/gi, '$1[REDACTED]')
     .replace(/(\[[A-Z]+\]\s+)[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+)+:/g, '$1[REDACTED]:')
     .replace(/([?&]client=)[^&\s]+/gi, '$1[REDACTED]')
@@ -75,6 +75,58 @@ function isSafe(line) {
   const haystack = [line.msg, JSON.stringify(line.data ?? '')].join(' ');
   return !SENSITIVE_PATTERNS.some(re => re.test(haystack)) &&
     !CUSTOMER_CONTENT_MARKERS.some(re => re.test(haystack));
+}
+
+// A long successful tail must not erase the earlier client error that made the
+// run incomplete. Select only already-sanitized entries, leaving most of the
+// existing size budget for the final run state. This never changes bot actions.
+function logExcerpt(entries, header) {
+  const bodyLimit = MAX_LOG_CHARS - header.length;
+  const lineLimit = MAX_LOG_LINES - 1;
+  const full = entries.map(entry => entry.text).join('\n');
+  if (entries.length <= lineLimit && full.length <= bodyLimit) return header + full;
+
+  // Bound individual entries so one verbose error cannot crowd out the tail.
+  const texts = entries.map(({ text }) => text.length > 1_000
+    ? text.slice(0, 1_000) + ' …[entry truncated]'
+    : text);
+  const selected = new Set();
+  function render(indices) {
+    const output = [];
+    let previous = -1;
+    for (const index of [...indices].sort((a, b) => a - b)) {
+      const omitted = index - previous - 1;
+      if (omitted) output.push(`[INFO] [LOG_EXCERPT] ${omitted} sanitized entries omitted`);
+      output.push(texts[index]);
+      previous = index;
+    }
+    return output;
+  }
+  function add(index, chars = bodyLimit, lines = lineLimit) {
+    if (selected.has(index)) return true;
+    const candidate = new Set(selected).add(index);
+    const output = render(candidate);
+    if (output.length > lines || output.join('\n').length > chars) return false;
+    selected.add(index);
+    return true;
+  }
+
+  const failures = entries.flatMap((entry, index) => entry.failure ? [index] : []);
+  // Keep the first failure and recent failures before nearby informational
+  // context. Routine recovered warnings do not displace the actual error.
+  const anchors = [...new Set([failures[0], ...failures.slice(-15).reverse()])]
+    .filter(index => index !== undefined);
+  for (const index of anchors) add(index, 3_000, 35);
+  for (const index of anchors.filter(index => selected.has(index))) {
+    for (const offset of [-1, 1, -2, 2]) {
+      const nearby = index + offset;
+      if (nearby >= 0 && nearby < entries.length) add(nearby, 3_000, 35);
+    }
+  }
+  for (let index = entries.length - 1; index >= 0; index--) {
+    if (!add(index)) break;
+  }
+  return header + render(selected).join('\n');
 }
 
 /**
@@ -91,18 +143,21 @@ function sanitizeLog(logFilePath) {
       try {
         const parsed = JSON.parse(line);
         if (!isSafe(parsed)) continue;
-        const text = sanitizeCustomerData(sanitizePaths(`[${parsed.level.toUpperCase()}] ${parsed.msg}`));
-        safe.push(text);
+        const text = sanitizeCustomerData(sanitizePaths(`[${parsed.level.toUpperCase()}] ${parsed.msg}`))
+          .replace(/[\r\n]+/g, ' ');
+        const failure = parsed.level === 'error' ||
+          /\[(?:RUN_FAIL|RUN_ABORT[^\]]*|CLIENT_FAILURE_SUMMARY)\]/.test(text) ||
+          (/\[CLIENT_FINAL_DECISION\]/.test(text) && /\bresult=failed\b/.test(text));
+        safe.push({ text, failure });
       } catch {
         // skip malformed JSON lines
       }
     }
     if (!safe.length) return null;
-    // Keep the version outside the capped tail. A busy run otherwise discards
-    // its boot context, leaving support unable to identify the affected build.
+    // Keep the version outside the capped excerpt. Preserve earlier failures
+    // as well as the tail so support can identify what went wrong in busy runs.
     const header = `[INFO] [RUN_VERSION] appVersion=${readRunVersion(raw) || 'unknown'}\n`;
-    const kept = safe.slice(-(MAX_LOG_LINES - 1)).join('\n');
-    return header + kept.slice(-(MAX_LOG_CHARS - header.length));
+    return logExcerpt(safe, header);
   } catch {
     return null;
   }
