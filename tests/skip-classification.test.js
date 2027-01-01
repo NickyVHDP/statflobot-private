@@ -86,6 +86,14 @@ test('partial results cannot explain the entire account', () => {
   }
 });
 
+test('page-wide DNC text never establishes an opt-out or overrides a line cooldown', async () => {
+  for (const notice of ['', 'cooldown']) {
+    const page = { evaluate: async (_fn, arg) => arg === 'notice' ? notice : 'Do Not Contact' };
+    const result = await detectSmsBlockedOrCooldownState(page);
+    assert.equal(result.kind, notice || 'none');
+  }
+});
+
 test('a genuine do-not-contact banner classifies as DNC', async () => {
   const res = await detectSmsBlockedOrCooldownState(fakePage('This contact is marked Do Not Contact'), 'test');
   assert.equal(res.blocked, true);

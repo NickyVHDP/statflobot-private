@@ -32,6 +32,10 @@ const CATEGORY_MARKERS: ReadonlyArray<{
       'SMS_LINE_CLICK_ERROR',
       'SMS_LINE_INCOMPLETE_NO_DNC',
       'SMS_LINE_FILL_FAILED_NO_DNC',
+      'SMS_FALLBACK_FILL_FAILED',
+      // Historical fallback composer failures used this name even when
+      // there had been no DNC activity or attempted account write.
+      'POST_DNC_FAILURE_REASON',
       'SMS_LINE_UNCERTAIN_SKIP_NO_DNC',
     ],
   },
@@ -40,7 +44,6 @@ const CATEGORY_MARKERS: ReadonlyArray<{
     markers: [
       'DNC_MENU_NOT_FOUND',
       'DNC_LOG_ACTIVITY_FAILED_NONFATAL',
-      'POST_DNC_FAILURE_REASON',
     ],
   },
   {
@@ -126,20 +129,27 @@ export function classifySkips(run: {
     return { category: 'unclear_skip', categoryLabel: 'Hold On · restriction unconfirmed', needsReview: true };
   }
   if (count('SKIPPED_DNC_UNVERIFIED') > 0) {
-    return { category: 'unverified_dnc', categoryLabel: 'DNC not verified', needsReview: true };
+    return { category: 'unverified_dnc', categoryLabel: 'No usable SMS controls · line eligibility unverified', needsReview: true };
   }
-  if (['SKIPPED_ACCOUNT_VIEW_UNAVAILABLE', 'SKIPPED_LINES_NOT_FULLY_ATTEMPTED',
-    'SKIPPED_NO_TEXT_AREA_OR_PREMADE_AVAILABLE'].some(reason => count(reason) > 0)) {
-    return { category: 'technical_skip', categoryLabel: 'Page or line unavailable', needsReview: true };
+  for (const [reason, categoryLabel] of Object.entries({
+    SKIPPED_ACCOUNT_VIEW_UNAVAILABLE: 'Account view unavailable',
+    SKIPPED_LINES_NOT_FULLY_ATTEMPTED: 'Not all phone lines could be checked',
+    SKIPPED_NO_TEXT_AREA_OR_PREMADE_AVAILABLE: 'Message composer unavailable',
+    SKIPPED_NO_ELIGIBLE_LINE: 'Could not verify an eligible SMS line',
+  })) {
+    if (count(reason) > 0) return { category: 'technical_skip', categoryLabel, needsReview: true };
   }
 
-  // The reporter includes logged DNC outcomes in skipped_count, but not
-  // repeated list rows. Matching an existing message is a separate skip.
+  // The historical counter is part of skipped_count. It does not attest
+  // that a full-account activity was saved or that all lines were checked.
+  if (run.dnc_count > 0) {
+    return { category: 'unclear_skip', categoryLabel: 'Legacy restriction · account-wide status unverified', needsReview: true };
+  }
   const cooldown = count('SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE') + count('SKIPPED_ALL_LINES_RECENTLY_MESSAGED');
-  const dnc = count('SKIPPED_ALL_LINES_DNC') + Number(run.dnc_count || 0);
+  const dnc = count('SKIPPED_ALL_LINES_DNC');
   const mixed = count('SKIPPED_MIXED_LINE_BLOCKS');
   const matching = count('SKIPPED_MATCHING_MESSAGE');
-  const total = Object.keys(reasons).reduce((sum, reason) => sum + count(reason), Number(run.dnc_count || 0));
+  const total = Object.keys(reasons).reduce((sum, reason) => sum + count(reason), 0);
   if (total !== run.skipped_count || cooldown + dnc + mixed + matching !== total) {
     return { category: 'unclear_skip', categoryLabel: 'Skip reason unclear', needsReview: true };
   }
@@ -151,8 +161,8 @@ export function classifySkips(run: {
       : 'Normal skips: the checked lines were already messaged recently';
     return { category: 'cooldown', categoryLabel, needsReview: false };
   }
-  if (dnc === total) return { category: 'dnc', categoryLabel: run.dnc_count > 0 ? 'DNC recorded' : 'DNC signals', needsReview: false };
-  return { category: 'protected_skip', categoryLabel: 'Cooldown & DNC signals', needsReview: false };
+  if (dnc === total) return { category: 'dnc', categoryLabel: 'DNC on all checked lines · account-wide status unverified', needsReview: false };
+  return { category: 'protected_skip', categoryLabel: 'Different restrictions on different lines · skipped', needsReview: false };
 }
 
 const DIAGNOSTIC_LABELS: Record<string, string> = {
@@ -167,7 +177,7 @@ const DIAGNOSTIC_LABELS: Record<string, string> = {
   sms_dispatched: 'SMS control clicked',
   sms_no_composer: 'No composer after SMS click',
   sms_blocked: 'Messaging blocked',
-  sms_dnc: 'Opt-out signal',
+  sms_dnc: 'Opt-out notice on a checked line',
   sms_cooldown: 'This line was already messaged recently',
   sms_disabled: 'SMS control disabled',
   sms_ready: 'SMS control ready',
@@ -188,8 +198,8 @@ const DIAGNOSTIC_LABELS: Record<string, string> = {
   hold_unscoped: 'Wait text outside notice',
   hold_notice: 'Visible wait notice',
   cooldown_signal: 'Statflo showed a recent-message notice',
-  dnc_signal: 'DNC signal',
-  dnc_unverified: 'DNC not verified',
+  dnc_signal: 'Line restriction observed',
+  dnc_unverified: 'No usable SMS controls · eligibility unverified',
   profile_unavailable: 'Account view unavailable',
   line_not_opened: 'Line did not open',
   line_uncertain: 'Line state uncertain',
@@ -287,7 +297,7 @@ const EVIDENCE_LABELS = new Map(Object.entries({
   ...DIAGNOSTIC_LABELS,
   send_clicked: 'Send clicked', send_accepted: 'Send accepted · delivery not verified',
   send_uncertain: 'Send not confirmed · do not retry', profile_fallback: 'Switched to View Account',
-  dnc_detected: 'Opt-out detected', dnc_withheld: 'DNC not logged',
+  dnc_detected: 'Line-level opt-out observed', dnc_withheld: 'No usable SMS controls · account update withheld',
   list_populated: 'Filtered cards visible', list_empty: 'Explicit empty results visible',
   list_missing_panel: 'No verified Smart Lists results panel',
   list_filter_mismatch: 'Different attempt filter visible', list_filter_unverified: 'Applied filter not verified',
@@ -324,7 +334,7 @@ const TRACE_LABELS = new Map(Object.entries({
   F: 'Client error', X: 'Send not confirmed', T: 'Message box timed out',
   H: 'Hold On · unconfirmed', M: 'Composer unavailable', A: 'Account unavailable',
   U: 'Eligibility unclear', B: 'Mixed restrictions', C: 'Normal skip: already messaged recently',
-  D: 'DNC signal', R: 'Existing message matched', K: 'Other skip',
+  D: 'Restriction signal · account-wide status unverified', R: 'Existing message matched', K: 'Other skip',
   S: 'Marked sent', G: 'No recorded outcome',
 }));
 

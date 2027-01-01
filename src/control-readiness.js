@@ -97,7 +97,7 @@ function inspectSend(dispatch) {
   if (custom && (!dispatch.composerSelector || typeof dispatch.expectedText !== 'string' ||
       !dispatch.expectedText.trim())) return 'mismatch';
 
-  if (restriction) return restriction === 'cooldown' ? 'cooldown' : 'disabled';
+  if (restriction) return restriction === 'blocked' ? 'disabled' : restriction;
 
   // The predicate is serialized: match the SMS fields used by probeComposer
   // even on a read-only poll, where no selector argument is provided.

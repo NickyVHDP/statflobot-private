@@ -179,12 +179,12 @@ test('offline desktop controls with a real DOM and no live transport', async t =
       ['<button aria-label="Send">Send invitation</button>', 'missing'],
       ['<button>Send</button><button aria-label="Send">Send</button>', 'ambiguous'],
       ['<button aria-disabled="true">Send</button>', 'disabled'],
-      ['<button>Send</button><div role="alert">This number has opted out</div>', 'disabled'],
+      ['<button>Send</button><div role="alert">This number has opted out</div>', 'dnc'],
       ...['Wait before messaging again', 'Contact again after 12'].map(text =>
         ['<button>Send</button><div role="alert">' + text + '</div>', 'cooldown']),
-      ...['You must wait until tomorrow',
-        'This contact has blocked this number', 'Unsubscribed from messages'].map(text =>
-        ['<button>Send</button><div role="alert">' + text + '</div>', 'disabled']),
+      ['<button>Send</button><div role="alert">You must wait until tomorrow</div>', 'disabled'],
+      ...['This contact has blocked this number', 'Unsubscribed from messages'].map(text =>
+        ['<button>Send</button><div role="alert">' + text + '</div>', 'dnc']),
       ['<button>Send</button><div style="position:fixed;inset:0;z-index:9"></div>', 'hidden'],
     ]) {
       await page.setContent(`<main onclick="this.dataset.clicked='yes'">

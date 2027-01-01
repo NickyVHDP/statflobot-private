@@ -13,6 +13,14 @@ const abort = '[ERROR] [RUN_ABORT_NAVIGATION_RECOVERY_FAILED] stopping before an
 const everyone = '[WARN] [EVERYONE_NEXTACTION_FALLBACK_ERROR] _everyoneProfileUrl is not defined';
 const header = '[INFO] [RUN_DIAGNOSTICS] ';
 
+test('a failed fallback draft is not a DNC activity, including older reports', async () => {
+  const { classifyReliabilityLog } = await classifier;
+  for (const marker of ['POST_DNC_FAILURE_REASON', 'SMS_FALLBACK_FILL_FAILED']) {
+    assert.equal(classifyReliabilityLog('[ERROR] [' + marker + ']').category, 'line_navigation');
+  }
+  assert.equal(classifyReliabilityLog('[WARN] [DNC_LOG_ACTIVITY_FAILED_NONFATAL]').category, 'dnc_workflow');
+});
+
 test('older excerpts retain diagnostic events, not client data or claims about the whole run', async () => {
   const { runDiagnostics, needsLineReview } = await classifier;
   const log = [

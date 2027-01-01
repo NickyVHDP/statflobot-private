@@ -1,5 +1,6 @@
 import { motion, AnimatePresence } from 'framer-motion';
-import { CheckCircle2, MessageCircle, Ban, SkipForward, XCircle } from 'lucide-react';
+import { CheckCircle2, MessageCircle, SkipForward, XCircle } from 'lucide-react';
+import { skippedTotal } from '../lib/runGuidance.js';
 
 const METRIC_CONFIG = [
   {
@@ -25,14 +26,6 @@ const METRIC_CONFIG = [
     color: '#f59e0b',
     bg: 'rgba(245,158,11,0.08)',
     border: 'rgba(245,158,11,0.2)',
-  },
-  {
-    key: 'dnc',
-    label: 'DNC',
-    icon: Ban,
-    color: '#64748b',
-    bg: 'rgba(100,116,139,0.08)',
-    border: 'rgba(100,116,139,0.2)',
   },
   {
     key: 'failed',
@@ -101,7 +94,7 @@ export default function MetricsPanel({ stats, runState }) {
 
       <div className="grid grid-cols-1 gap-2">
         {METRIC_CONFIG.map((metric) => (
-          <StatCard key={metric.key} metric={metric} value={stats[metric.key] ?? 0} />
+          <StatCard key={metric.key} metric={metric} value={metric.key === 'skipped' ? skippedTotal(stats) : stats[metric.key] ?? 0} />
         ))}
       </div>
     </div>

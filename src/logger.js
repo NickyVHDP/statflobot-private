@@ -95,7 +95,7 @@ const logger = {
     console.log(`  Mode      : ${chalk.red('LIVE')}`);
     console.log(`  Processed : ${stats.processed}`);
     console.log(`  Messaged  : ${chalk.green(stats.messaged)}`);
-    console.log(`  DNC logged: ${chalk.yellow(stats.dnc)}`);
+    if (stats.dnc > 0) console.log(`  DNC outcomes: ${chalk.yellow(stats.dnc)}`);
     console.log(`  Skipped   : ${stats.skipped}`);
     // Break skips down by cause so DNC / already-messaged clients are readable
     // at a glance instead of looking like unexplained non-sends.

@@ -1143,84 +1143,14 @@ async function querySmsLinesGlobally(page) {
   return (await scanSmsControls(page, 4000)).enabled;
 }
 
-/**
- * Inspect the current page for any sign that Statflo is blocking the send
- * because this number was messaged too recently.
- *
- * A visible text match is only a restriction signal, not a verified opt-out.
- *
- * Returns { blocked: boolean, reason: string, details: string }.
- */
-/**
- * Signals of a line restriction. Distinct from cooldown: these
- * lines are skipped outright, and seeing one must never be downgraded to
- * "recently messaged" (nor the reverse, which is what caused cooldown-only
- * clients to be treated as DNC candidates).
- */
-const DNC_PATTERNS = [
-  /do\s*not\s*contact/i,
-  /\bdnc\b/i,
-  /\bopted[\s-]*out\b/i,
-  // Deliberately NOT a bare /unsubscrib/ match. The detector reads the whole
-  // visible account view, which includes the message thread, and outbound
-  // marketing copy routinely ends with "Reply STOP to unsubscribe". That bare
-  // pattern therefore labelled ordinary cooldown skips as DNC. Require wording
-  // that states the contact's status rather than merely mentioning the word.
-  /has\s+unsubscribed/i,
-  /unsubscribed\s+from/i,
-  /has\s+blocked\s+(?:you|this\s+number)/i,
-  // "Messaging unavailable" alone is not evidence of an opt-out.
-];
-
-async function detectSmsBlockedOrCooldownState(page, contextLabel = '') {
-
-  try {
-    const visibleText = await page.evaluate(() => {
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-          const el = node.parentElement;
-          if (!el || el.closest('script, style, [hidden], [aria-hidden="true"], textarea, [contenteditable="true"], [role="log"], [data-testid="message-bubble"]') ||
-              el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return NodeFilter.FILTER_REJECT;
-          const s = window.getComputedStyle(el);
-          if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return NodeFilter.FILTER_REJECT;
-          if (!el.offsetWidth && !el.offsetHeight) return NodeFilter.FILTER_REJECT;
-          return NodeFilter.FILTER_ACCEPT;
-        },
-      });
-      const parts = [];
-      let n;
-      while ((n = walker.nextNode())) {
-        const t = n.textContent.trim();
-        if (t) parts.push(t);
-      }
-      return parts.join(' ').substring(0, 3000);
-    }).catch(() => '');
-
-    // Never log scraped page text. It can contain contact names, phone numbers,
-    // addresses, and message content. Only the scan metadata is safe to retain.
-    logger.info(`[SMS_VISIBLE_TEXT_SCANNED] ctx=${contextLabel} len=${visibleText.length}`);
-
-    // DNC is checked first: a line that is genuinely opted out must never be
-    // reported as a temporary cooldown.
-    for (const pat of DNC_PATTERNS) {
-      if (pat.test(visibleText)) {
-        logger.warn(`[SMS_LINE_DNC_DETECTED] ctx=${contextLabel} pattern="${pat.source}"`);
-        return { blocked: true, kind: 'dnc', reason: 'dnc', details: 'dnc-pattern-detected' };
-      }
-    }
-
-    // Avoid inferring recent contact from a conversation, a generic delay
-    // or the account body. Only a visible message-specific notice qualifies.
-    if (await smsNoticeKind(page) === 'cooldown') {
-      observe('sms_cooldown');
-      logger.info('[SMS_COOLDOWN_DETECTED] This line was already messaged recently.');
-      return { blocked: true, kind: 'cooldown', reason: 'recent-contact', details: 'recent-message-notice' };
-    }
-    return { blocked: false, kind: 'none', reason: 'none', details: '' };
-  } catch (err) {
-    logger.warn(`[SMS_COOLDOWN_DETECT_ERROR] ctx=${contextLabel} error="${err.message}"`);
-    return { blocked: false, kind: 'none', reason: 'detect-error', details: err.message };
+// A menu label, another row or an old message does not establish opt-out.
+async function detectSmsBlockedOrCooldownState(page) {
+  const kind = await smsNoticeKind(page);
+  if (kind === 'dnc' || kind === 'cooldown') {
+    recordLineRestriction(kind);
+    return { blocked: true, kind, reason: kind === 'dnc' ? 'dnc' : 'recent-contact', details: 'visible restriction' };
   }
+  return { blocked: false, kind: 'none', reason: 'none', details: '' };
 }
 
 // ─── Per-client skip reasons ─────────────────────────────────────────────────
@@ -1622,7 +1552,7 @@ async function waitForFirstAttemptMessageUiReady(page) {
     if (!isPageAlive(page)) return 'pageClosed';
 
     // PRIORITY 1: hold-on / wait-for-reply block — exit immediately, no send.
-    if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
+    stopRestrictedLine(await smsNoticeKind(page));
     try {
       const blocked = await page.evaluate((patterns) => {
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
@@ -1647,7 +1577,7 @@ async function waitForFirstAttemptMessageUiReady(page) {
 
     // PRIORITY 2: Send already enabled — skip premade/Chat Starter.
     try { if (await isSendEnabled(page)) return 'sendEnabled'; }
-    catch (err) { if (err.isRecentMessage) throw err; }
+    catch (err) { if (err.isLineRestriction) throw err; }
 
     // PRIORITY 3: Normal UI signals (premade cards, Chat Starter, textarea, etc.)
     for (const { signal, selector } of MESSAGE_UI_SIGNALS) {
@@ -1718,7 +1648,7 @@ async function waitForFirstAttemptMessageUiReady(page) {
  */
 async function isSendEnabled(page) {
   const state = await page.evaluate(inspectSend, false).catch(() => null);
-  if (state === 'cooldown') throw new RecentMessageError();
+  stopRestrictedLine(state);
   return state === 'ready';
 }
 
@@ -1748,7 +1678,7 @@ async function pollSendEnabled(page, timeoutMs = 4000, intervalMs = 150, target)
   let state;
   while (Date.now() < deadline) {
     state = await page.evaluate(inspectSend, probe).catch(() => null);
-    if (state === 'cooldown') throw new RecentMessageError();
+    stopRestrictedLine(state);
     if (state === 'scope-lost') return false;
     if (state === 'ready') return true;
     await page.waitForTimeout(intervalMs);
@@ -2036,7 +1966,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
       optionClicked = true;
       logger.info(`[EVERYONE_FIRST_CONTACT_OPTION_CLICKED] client=${clientNum} line=${lineDisplay} method=premade`);
     }
-  } catch (err) { if (err.isRecentMessage) throw err; /* fall through to Chat Starter */ }
+  } catch (err) { if (err.isLineRestriction) throw err; /* fall through to Chat Starter */ }
 
   if (!optionClicked) {
     try {
@@ -2045,7 +1975,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
         optionClicked = true;
         logger.info(`[EVERYONE_FIRST_CONTACT_OPTION_CLICKED] client=${clientNum} line=${lineDisplay} method=chatStarter`);
       }
-    } catch (err) { if (err.isRecentMessage) throw err; /* both flows failed */ }
+    } catch (err) { if (err.isLineRestriction) throw err; /* both flows failed */ }
   }
 
   if (!optionClicked) {
@@ -2352,7 +2282,7 @@ async function clickSend(page, expectedText, premadeTarget, destination) {
       // Never click a second time or move to another number in this case.
       state = null;
     }
-    if (state === 'cooldown') throw new RecentMessageError();
+    stopRestrictedLine(state);
     if (state === 'scope-lost') {
       throw new SendTargetChangedError();
     }
@@ -2751,7 +2681,7 @@ async function runFirstAttemptShared(page, ctx) {
           readySignal = await clickSmsButton(page, targetButton);
           logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal}`);
         } catch (line1Err) {
-          if (line1Err.isRecentMessage) throw line1Err;
+          if (line1Err.isLineRestriction) throw line1Err;
           logger.warn(`[FIRST_ATTEMPT_LINE1_RETRY_CLICK] client="${clientName}" first attempt failed (${line1Err.message}) — reloading and retrying line 1`);
           await page.goto(clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout });
           await waitForClientDetailReady(page, 'statusFilter');
@@ -2799,8 +2729,8 @@ async function runFirstAttemptShared(page, ctx) {
         throw new BrowserClosedError();
       }
 
-      if (lineErr.isRecentMessage) {
-        recordLine(lineNum, 'recently-messaged', 'recent-message-notice');
+      if (lineErr.isLineRestriction) {
+        recordLine(lineNum, lineErr.kind === 'dnc' ? 'dnc' : 'recently-messaged', 'visible restriction');
         await reloadForNextLine(lineNum);
         continue;
       }
@@ -3049,7 +2979,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
           readySignal = await clickSmsButton(page, targetButton);
           logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal}`);
         } catch (line1Err) {
-          if (line1Err.isRecentMessage) throw line1Err;
+          if (line1Err.isLineRestriction) throw line1Err;
           logger.warn(`[FIRST_ATTEMPT_LINE1_RETRY_CLICK] client="${clientName}" first attempt failed (${line1Err.message}) — reloading and retrying`);
           await navigationWithNetworkRetry(page, clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout }, 'everyone-line1-retry');
           await waitForClientDetailReady(page, 'statusFilter');
@@ -3112,8 +3042,8 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
       }
 
       const ctxLabel = `everyone-${clientName}-line${lineIdx + 1}`;
-      if (lineErr.isRecentMessage) {
-        recordLine(lineIdx + 1, 'recently-messaged', 'recent-message-notice');
+      if (lineErr.isLineRestriction) {
+        recordLine(lineIdx + 1, lineErr.kind === 'dnc' ? 'dnc' : 'recently-messaged', 'visible restriction');
       } else if (lineErr.isHoldOnBlock) {
         const cls = await classifyLineState(page, ctxLabel);
         const state = ['recently-messaged', 'dnc'].includes(cls.state) ? cls.state : 'unverified-hold';
@@ -3222,6 +3152,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
     }
   } catch (directErr) {
     if (directErr.isUncertainSend || directErr.isDraftChanged) throw directErr;
+    if (directErr.kind === 'dnc' && directErr.isLineRestriction) return { result: 'skipped', reason: directErr.message };
     if (directErr.isRecentMessage) {
       // A restriction can disappear on navigation. Exclude this exact line
       // under the same identity requirements as a successful direct Send.
@@ -3396,7 +3327,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         await focusAndFillComposerAfterDnc(page, listConfig.text);
         logger.info(`[EVERYONE_NEXTACTION_FILLED] line=${lineIdx + 1}`);
       } catch (fillErr) {
-        if (fillErr.isRecentMessage) { cooldownBlockedCount++; continue; }
+        if (fillErr.isLineRestriction) throw fillErr;
         missingComposerCount++;
         logger.warn(`[EVERYONE_NEXTACTION_FILL_ERROR] line=${lineIdx + 1}: ${fillErr.message}`);
         continue;
@@ -3454,7 +3385,9 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       }
     }
   } catch (fallbackErr) {
-    if (fallbackErr.isRecentMessage) {
+    if (fallbackErr.isLineRestriction && fallbackErr.kind === 'dnc') {
+      dncBlockedCount++;
+    } else if (fallbackErr.isRecentMessage) {
       cooldownBlockedCount++;
     } else if (fallbackErr.isUncertainSend || fallbackErr.isDraftChanged) {
       if (anySent) return 'messaged';
@@ -3744,9 +3677,10 @@ async function processClient(page, rowIndex, runConfig) {
       logger.warn('[RUN_STOPPED_BROWSER_CLOSED] browser was closed — marking run as stopped');
       return 'browser_closed';
     }
-    if (err.isRecentMessage) {
+    if (err.isLineRestriction) {
+      if (clientKey) runConfig.processedClients?.add(clientKey);
       await returnToSmartListsDirect(page, list).catch(() => {});
-      return { result: 'skipped', reason: SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE };
+      return { result: 'skipped', reason: err.message };
     }
     if (err.isHoldOnBlock) {
       logger.warn(`[FIRST_ATTEMPT_CLIENT_SKIPPED_HOLD_ON_NO_DNC] client=${rowIndex + 1} name="${clientName}"`);
@@ -4211,7 +4145,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
           logger.info(`[SMS_LINE_PREMADE_TOP_FOUND] line=${lineNum}`);
           premadeOk = true;
         }
-      } catch (err) { if (err.isRecentMessage) throw err; /* fall through to Chat Starter */ }
+      } catch (err) { if (err.isLineRestriction) throw err; /* fall through to Chat Starter */ }
 
       if (!premadeOk) {
         try {
@@ -4220,7 +4154,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
             logger.info(`[SMS_LINE_PREMADE_BOTTOM_FOUND] line=${lineNum}`);
             premadeOk = true;
           }
-        } catch (err) { if (err.isRecentMessage) throw err; /* both premade flows failed */ }
+        } catch (err) { if (err.isLineRestriction) throw err; /* both premade flows failed */ }
       }
 
       if (!premadeOk) {
@@ -4287,8 +4221,8 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.info(`[NEXT_ACTION_SHARED_TEXTAREA_FILLED] message filled on line ${lineNum}`);
       logger.info(`[SMS_LINE_MESSAGE_PASTED] len=${listConfig.text?.length ?? 0} line=${lineNum}`);
     } catch (fillErr) {
-      if (fillErr.isRecentMessage) throw fillErr;
-      logger.error(`[POST_DNC_FAILURE_REASON] fill failed on line ${lineNum}: ${fillErr.message}`);
+      if (fillErr.isLineRestriction) throw fillErr;
+      logger.error(`[SMS_FALLBACK_FILL_FAILED] fill failed on line ${lineNum}: ${fillErr.message}`);
       // Composer WAS found — this is an automation error, not a "no SMS lines" condition.
       // Set fillFailed so the post-loop code skips DNC and returns 'skipped' instead.
       fillFailed = true;
@@ -4357,8 +4291,8 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
         logger.warn(`[SMS_LINE_UNCERTAIN_SKIP_NO_DNC] line=${lineNum} client=${clientNum} uncertainCount=${uncertainBlockedCount}`);
       }
       logger.warn(`[SMS_SEND_READY_FALSE_AFTER_SETTLE] line=${lineNum} client=${clientNum}`);
-      logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineNum} result=${cooldown.blocked ? 'cooldown' : 'disabled'}`);
-      logger.warn(`[SMS_LINE_TRY_NEXT] line=${lineNum} — Send blocked (cooldown/too-soon) — trying next line`);
+      logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineNum} result=${cooldown.blocked ? cooldown.kind : 'disabled'}`);
+      logger.warn(`[SMS_LINE_TRY_NEXT] line=${lineNum} — Send unavailable — trying next line`);
       logger.info(`[SMS_LINE_NEXT_AVAILABLE_SEARCH] line=${lineNum} looking for next enabled line after send-blocked`);
       if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
       enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding));
@@ -4481,7 +4415,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       noComposeCount: 0,
     });
     resultReason = reason;
-    logger.warn(`[CLIENT_SKIPPED_RECENT_CONTACT_NO_DNC] client=${clientNum} — cooldown=${cooldownBlockedCount} dnc=${dncBlockedCount} of ${lineAttempts} line(s) — skipping without logging DNC`);
+    logger.warn(`[CLIENT_SKIPPED_LINE_RESTRICTIONS_NO_DNC] client=${clientNum} — cooldown=${cooldownBlockedCount} dnc=${dncBlockedCount} of ${lineAttempts} line(s) — skipping without logging DNC`);
     logger.info(`[NEXT_ACTION_SHARED_RESULT] client=${clientNum} list="${listName}" lineAttempts=${lineAttempts} composerFound=${composerFound} sent=false dncLogged=false reason=${resultReason}`);
     logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=${reason}`);
     await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
@@ -4520,18 +4454,35 @@ class SendTargetChangedError extends DraftChangedError {
 // Sentinel error class — send was clicked but delivery unconfirmed.
 // Do NOT retry, do NOT DNC, do NOT try another line — skip client safely.
 class UncertainSendError extends Error {
-  constructor() { super('UNCERTAIN_SEND'); this.isUncertainSend = true; }
+  constructor() {
+    super('UNCERTAIN_SEND');
+    this.isUncertainSend = true;
+    observe('send_uncertain');
+  }
 }
 
-// Sentinel: Statflo hold-on / wait-for-reply block detected on an SMS line.
-// Skip the line/client without DNC — never counts as a failure.
-class RecentMessageError extends Error {
-  constructor() {
-    super(SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE);
-    this.isRecentMessage = true;
-    observe('sms_cooldown');
-    logger.info('[SMS_COOLDOWN_DETECTED] This line was already messaged recently.');
+function recordLineRestriction(kind) {
+  observe('sms_' + kind);
+  if (kind === 'dnc') logger.info('[SMS_LINE_DNC_DETECTED] Existing line restriction; account unchanged.');
+  else logger.info('[SMS_COOLDOWN_DETECTED] This line was already messaged recently.');
+}
+
+// A pre-dispatch restriction is final for this number, even if its toast
+// disappears. It is never a receipt or authorization to write an activity.
+class LineRestrictionError extends Error {
+  constructor(kind) {
+    // An isolated notice proves only the selected line. Only resolveSkipReason
+    // may roll an entirely checked set into ALL_LINES_DNC.
+    super(kind === 'dnc' ? SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED : SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE);
+    this.isLineRestriction = true;
+    this.isRecentMessage = kind === 'cooldown';
+    this.kind = kind;
+    recordLineRestriction(kind);
   }
+}
+
+function stopRestrictedLine(kind) {
+  if (kind === 'dnc' || kind === 'cooldown') throw new LineRestrictionError(kind);
 }
 
 class HoldOnBlockError extends Error {
@@ -4570,14 +4521,15 @@ async function findDirectComposer(page, timeoutMs = 10000, cardTarget) {
     // A restriction can replace the entire editor. Check during the wait,
     // before a toast can disappear. Never assign the prior conversation's
     // notice to a different card while the selected thread is still loading.
-    if (await smsNoticeKind(page) === 'cooldown') {
-      if (!cardTarget?.account && !cardTarget?.contact) throw new RecentMessageError();
+    const kind = await smsNoticeKind(page);
+    if (kind === 'cooldown' || kind === 'dnc') {
+      if (!cardTarget?.account && !cardTarget?.contact) throw new LineRestrictionError(kind);
       const owner = await findReadyControl(page, [
         '[data-testid="conversation-panel"]', '[data-testid="chat-view"]', ...SELECTORS.viewAccountLink,
       ]);
       const current = owner ? await readSmsDestination(page, owner)
         : { url: await page.evaluate(() => document.location?.href).catch(() => '') || page.url() };
-      if (sameSmsContact(cardTarget, current)) throw new RecentMessageError();
+      if (sameSmsContact(cardTarget, current)) throw new LineRestrictionError(kind);
       wrongRecipient = true;
     }
     await page.waitForTimeout(200);
@@ -4598,7 +4550,7 @@ async function runNextActionAttemptShared(page, clientNum, listConfig, mode, del
   if (primary) primary.destination = destination;
   logger.info(`[DIRECT_COMPOSER_FOUND] selector=${matchedSelector}`);
 
-  if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
+  stopRestrictedLine(await smsNoticeKind(page));
   await textarea.scrollIntoViewIfNeeded();
   await textarea.click();
 
@@ -4613,7 +4565,7 @@ async function runNextActionAttemptShared(page, clientNum, listConfig, mode, del
   // try the next available SMS line on this client.
   const sendReady = refreshedSendReady || await pollSendEnabled(page, 2000);
   if (!sendReady) {
-    if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
+    stopRestrictedLine(await smsNoticeKind(page));
     logger.warn('Send unavailable after typing — checking the account for eligible lines');
     throw new DncFallbackNeeded();
   }
@@ -4655,11 +4607,11 @@ const processNextActionClient = runNextActionAttemptShared;
  * setter so React's controlled-input onChange fires, fills, and verifies the
  * value is non-empty before returning.
  *
- * Throws with [POST_DNC_FAILURE_REASON] marker if the textarea cannot be filled.
+ * Throws with [SMS_FALLBACK_FILL_FAILED] marker if the textarea cannot be filled.
  */
 async function focusAndFillComposerAfterDnc(page, messageText) {
   const { handle: textarea, selector: SELECTOR } = await findDirectComposer(page, 8000);
-  if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
+  stopRestrictedLine(await smsNoticeKind(page));
   if (await textarea.evaluate(el => el.isContentEditable || el.tagName === 'INPUT')) {
     if (!await refreshComposerInputSignals(page, SELECTOR, messageText)) throw new DncFallbackNeeded();
     return;
@@ -4684,7 +4636,7 @@ async function focusAndFillComposerAfterDnc(page, messageText) {
   // Never force a field under an overlay or write into a stale control.
   if (!isFocused || await readState(textarea, 'composer') !== 'ready') {
     observe('composer_disabled');
-    throw new Error('[POST_DNC_FAILURE_REASON] Cannot focus a usable composer');
+    throw new Error('[SMS_FALLBACK_FILL_FAILED] Cannot focus a usable composer');
   }
 
   logger.info(`[POST_DNC_TEXTAREA_FOCUSED] activeElement === ${SELECTOR}: ${isFocused}`);
@@ -4742,7 +4694,7 @@ async function focusAndFillComposerAfterDnc(page, messageText) {
 
   // ── 8. Hard guard ─────────────────────────────────────────────────────────
   if (!value || value.trim().length === 0) {
-    const msg = `[POST_DNC_FAILURE_REASON] textarea still empty after all fill strategies — aborting`;
+    const msg = `[SMS_FALLBACK_FILL_FAILED] textarea still empty after all fill strategies — aborting`;
     logger.error(msg);
     throw new Error(msg);
   }
@@ -4750,7 +4702,7 @@ async function focusAndFillComposerAfterDnc(page, messageText) {
   const refreshed = await refreshComposerInputSignals(page, SELECTOR, messageText);
   logger.info(`[POST_DNC_COMPOSER_SIGNAL_REFRESH] selector=${SELECTOR} refreshed=${refreshed}`);
   if (!refreshed) {
-    const msg = '[POST_DNC_FAILURE_REASON] composer signal refresh failed or changed message text — aborting';
+    const msg = '[SMS_FALLBACK_FILL_FAILED] composer signal refresh failed or changed message text — aborting';
     logger.error(msg);
     throw new Error(msg);
   }
@@ -4779,15 +4731,15 @@ async function processNextActionClientAfterDnc(page, clientNum, listConfig, mode
   try {
     await focusAndFillComposerAfterDnc(page, listConfig.text);
   } catch (err) {
-    if (err.isRecentMessage) throw err;
-    logger.error(`[POST_DNC_FAILURE_REASON] fill failed: ${err.message}`);
+    if (err.isLineRestriction) throw err;
+    logger.error(`[SMS_FALLBACK_FILL_FAILED] fill failed: ${err.message}`);
     throw new DncFallbackNeeded();
   }
 
   const sendReady = await pollSendEnabled(page, 3000);
   logger.info(`[POST_DNC_SEND_READY] pollSendEnabled result: ${sendReady}`);
   if (!sendReady) {
-    logger.warn('[POST_DNC_FAILURE_REASON] Send button not enabled after fill — triggering line fallback');
+    logger.warn('[SMS_SEND_BLOCKED_SELECTOR_UNCERTAIN] Send button not enabled after fill — triggering line fallback');
     throw new DncFallbackNeeded();
   }
 
@@ -4918,8 +4870,8 @@ async function runNextActionList(page, runConfig, liveStats = null) {
           outcome = await runNextActionAttemptShared(page, stats.processed + 1, listConfig, mode, delayProfile, { cardTarget: clicked.target }) ?? 'messaged';
         }
       } catch (innerErr) {
-        if (innerErr.isRecentMessage) {
-          outcome = { result: 'skipped', reason: SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE };
+        if (innerErr.isLineRestriction) {
+          outcome = { result: 'skipped', reason: innerErr.message };
         } else if (innerErr.isDraftChanged) {
           outcome = { result: 'skipped', reason: innerErr.message };
         } else if (innerErr.isUncertainSend) {
@@ -5011,14 +4963,14 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       }
 
       let finalOutcome = 'result=failed';
-      if (err.isUncertainSend || err.isDraftChanged || err.isRecentMessage) {
+      if (err.isUncertainSend || err.isDraftChanged || err.isLineRestriction) {
         // A custom draft changed or UncertainSendError escaped from handleNextActionMultiLineFallback — safe skip, not a failure.
         if (err.isUncertainSend) logger.warn(`[UNCERTAIN_SEND_SKIP_CLIENT] client=${stats.processed + 1}: uncertain send in fallback path — skipping safely`);
         // Record the uncertain outcome first. The next iteration owns recovery.
         stats.processed++;
         stats.skipped++;
         stats.skipReasons ??= {};
-        const reason = err.isRecentMessage ? SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE :
+        const reason = err.isLineRestriction ? err.message :
           err.isDraftChanged ? SKIP_REASONS.DRAFT_CHANGED : SKIP_REASONS.SEND_STATE_UNCERTAIN;
         finalOutcome = 'result=skipped reason=' + reason;
         stats.skipReasons[reason] = (stats.skipReasons[reason] ?? 0) + 1;

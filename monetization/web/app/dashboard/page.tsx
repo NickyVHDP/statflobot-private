@@ -10,12 +10,8 @@ import { classifySkips } from '@/lib/reliability';
 // Send the fixed presentation label, not the diagnostic reason map.
 function dashboardRun(run: any) {
   const { skip_reasons, ...summary } = run;
-  const skip = classifySkips(run);
-  return {
-    ...summary,
-    skipLabel: skip?.category === 'cooldown' || skip_reasons?.SKIPPED_HOLD_UNVERIFIED > 0
-      ? skip?.categoryLabel : null,
-  };
+  const skip = classifySkips({ ...summary, skip_reasons });
+  return { ...summary, skipLabel: skip?.categoryLabel ?? null };
 }
 
 // Build fingerprint — VERCEL_GIT_COMMIT_SHA is injected automatically by Vercel at deploy time.

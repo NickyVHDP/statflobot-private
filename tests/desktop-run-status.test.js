@@ -79,7 +79,7 @@ test('two accepted sends survive an unverified end, nonzero exit, history and co
     assert.match(helpers.runGuidance(run), /^2 sent; completion could not be verified\./);
     assert.doesNotMatch(helpers.runGuidance(run), /retry|rerun|start a new run|client.*failed/i);
   }
-  assert.match(view.buildSummary(cloud), /2 sent; completion could not be verified\.[\s\S]*Failed clients: 0[\s\S]*DNC: 1/);
+  assert.match(view.buildSummary(cloud), /2 sent; completion could not be verified\.[\s\S]*Failed clients: 0[\s\S]*Legacy restriction · account-wide status unverified: 1/);
   const followup = read('ui/client/src/components/RunFollowupThread.jsx');
   const suggestion = vm.runInNewContext(
     followup.slice(followup.indexOf('function dateLabel('), followup.indexOf('export default function')) + '\nsuggestedMessage',
@@ -226,6 +226,26 @@ test('normal recent-message skips need no review; unverified or missing reasons 
     const mixed = { ...cloud, skipped_count: 2, skip_reasons: { [reason]: 1, SKIPPED_HOLD_UNVERIFIED: 1 } };
     assert.ok(helpers.runNeedsReview(mixed));
     assert.match(helpers.runGuidance(mixed), /Hold On/);
+  }
+});
+
+test('missing lines, mixed restrictions and legacy activity cannot establish an account save', async () => {
+  const { skipBreakdown, skippedTotal, runNeedsReview, runGuidance } = await guidance;
+  const map = read('ui/client/src/components/RunMap.jsx');
+  const parse = vm.runInNewContext(map.slice(map.indexOf('function parseLog'), map.indexOf('const INIT =')) + '\nparseLog');
+  assert.equal(parse('Client 1: No active SMS lines').res, 'unavailable');
+  assert.equal(parse('Client 1: DNC activity logged').res, 'unverified');
+  assert.equal(parse('Client 1: DNC').res, 'unverified');
+  assert.equal(parse('Client 1: Message SENT').res, 'sent');
+  assert.equal(skippedTotal({ dnc: 1, skipped: 2 }), 3);
+  assert.equal(skippedTotal({ dnc_count: 1, skipped_count: 3 }), 3);
+  const mixed = { skipped: 1, skipReasons: { SKIPPED_MIXED_LINE_BLOCKS: 1 } };
+  assert.equal(runNeedsReview(mixed), false);
+  assert.doesNotMatch(skipBreakdown(mixed)[0].label, /DNC|failed/i);
+  assert.match(skipBreakdown({ skipReasons: { SKIPPED_ALL_LINES_DNC: 1 } })[0].label, /DNC on all checked lines · account-wide status unverified/);
+  assert.match(runGuidance({ skipReasons: { SKIPPED_DNC_UNVERIFIED: 1 } }), /SMS controls were unavailable/);
+  for (const run of [{ messaged: 1, dnc: 1 }, { sent_count: 1, dnc_count: 1 }, { messaged: 1, skipReasons: { SKIPPED_DNC_SAVED: 1 } }]) {
+    assert.doesNotMatch(skipBreakdown(run).map(row => row.label).join(' '), /DNC|successfully logged/i);
   }
 });
 

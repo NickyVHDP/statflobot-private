@@ -40,8 +40,9 @@ function buildSummary(run) {
     `Mode: ${run.mode || 'Unknown'}`,
     `Status: ${run.status}`,
     incompleteSummary(run),
-    `Clients reached: ${run.sent_count}  Skipped (incl. DNC): ${run.skipped_count}  Failed clients: ${run.failed_count}`,
-    `DNC: ${run.dnc_count ?? 0}  Duplicate rows ignored: ${run.duplicate_skipped_count ?? 0}`,
+    `Clients reached: ${run.sent_count}  Skipped: ${run.skipped_count}  Failed clients: ${run.failed_count}`,
+    ...skipBreakdown(run).map(item => `${item.label}: ${item.count}`),
+    `Duplicate rows ignored: ${run.duplicate_skipped_count ?? 0}`,
     run.app_version ? `App version: ${run.app_version}` : '',
     run.platform ? `Platform: ${run.platform}` : '',
     '',
@@ -199,7 +200,7 @@ export default function RunHistoryScreen({ isAdmin = false }) {
         <SummaryCard Icon={History} label="Runs" value={totalCount} color="#818cf8" />
         <SummaryCard Icon={AlertCircle} label={truncated ? 'Failed runs (shown)' : 'Failed runs'} value={totals.failedRuns} color={totals.failedRuns ? '#f87171' : '#64748b'} />
         <SummaryCard Icon={Send} label={truncated ? 'Clients reached (shown)' : 'Clients reached'} value={totals.sent} color="#86efac" />
-        <SummaryCard Icon={SkipForward} label={truncated ? 'Skipped incl. DNC (shown)' : 'Skipped incl. DNC'} value={totals.skipped} color="#fbbf24" />
+        <SummaryCard Icon={SkipForward} label={truncated ? 'Skipped (shown)' : 'Skipped'} value={totals.skipped} color="#fbbf24" />
         <SummaryCard Icon={AlertCircle} label={truncated ? 'Failed clients (shown)' : 'Failed clients'} value={totals.failed} color={totals.failed ? '#f87171' : '#64748b'} />
       </div>
 
@@ -291,7 +292,7 @@ export default function RunHistoryScreen({ isAdmin = false }) {
                 </div>
                 <div className="grid grid-cols-3 gap-2 mb-4">
                   <SummaryCard Icon={Send} label="Reached" value={selected.sent_count} color="#86efac" />
-                  <SummaryCard Icon={SkipForward} label="Skipped incl. DNC" value={selected.skipped_count} color="#fbbf24" />
+                  <SummaryCard Icon={SkipForward} label="Skipped" value={selected.skipped_count} color="#fbbf24" />
                   <SummaryCard Icon={AlertCircle} label="Failed clients" value={selected.failed_count} color={selected.failed_count ? '#f87171' : '#64748b'} />
                 </div>
                 <div className="text-xs mb-3 flex flex-wrap gap-x-4 gap-y-1" style={{ color: '#64748b' }}>

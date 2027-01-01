@@ -5,7 +5,7 @@ export function ownerSkipGuidance(run) {
     case 'uncertain_send':
       return 'Delivery is uncertain. Ask the user to check the conversation before any retry to avoid sending twice.';
     case 'unverified_dnc':
-      return 'Unavailable SMS controls do not establish an opt-out. No DNC was recorded for these skips.';
+      return 'Unavailable SMS controls do not establish an opt-out. Check which lines are accessible in Statflo.';
     case 'unclear_skip':
       return run.skip_reasons?.SKIPPED_HOLD_UNVERIFIED
         ? 'Statflo showed Hold On. This alone does not establish a recent message or opt-out. Compare the user’s observation with the page checks.'
@@ -23,9 +23,9 @@ export function ownerSkipGuidance(run) {
     case 'matching_message':
       return 'A matching message was already present. These skips did not send anything new and do not establish a waiting period.';
     case 'protected_skip':
-      return 'The bot skipped these contacts to avoid repeat or restricted messages. A match alone does not establish a waiting period.';
+      return 'Restrictions differed across the checked lines. Respect each line’s own restrictions. This is not a failed send.';
     case 'dnc':
-      return 'Respect the recorded restrictions. A signal on a checked line does not establish account-wide DNC.';
+      return 'All checked lines on the skipped contacts showed an opt-out. No account-wide save was verified.';
     default:
       return 'The recorded reasons do not fully explain these skips. Ask what the user saw; a missing control alone does not prove a waiting period.';
   }

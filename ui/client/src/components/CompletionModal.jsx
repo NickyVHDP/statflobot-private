@@ -1,6 +1,6 @@
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlertTriangle, CheckCircle2, LifeBuoy, MessageCircle, MessageSquare, Ban, SkipForward, XCircle, RefreshCw } from 'lucide-react';
-import { runFailed, runGuidance, runIncomplete, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
+import { AlertTriangle, CheckCircle2, LifeBuoy, MessageCircle, MessageSquare, SkipForward, XCircle, RefreshCw } from 'lucide-react';
+import { runFailed, runGuidance, runIncomplete, runNeedsReview, skipBreakdown, skippedTotal } from '../lib/runGuidance.js';
 import { needsSkipFeedback } from '../lib/skipFeedback.js';
 import SkipFeedbackForm from './SkipFeedbackForm.jsx';
 
@@ -21,7 +21,6 @@ const STAT_CONFIG = [
   { key: 'messaged',  label: 'Reached',  icon: MessageCircle, color: '#22c55e' },
   { key: 'smsSent',   label: 'Msgs Sent', icon: MessageSquare, color: '#06b6d4' },
   { key: 'skipped',   label: 'Skipped',  icon: SkipForward,   color: '#f59e0b' },
-  { key: 'dnc',       label: 'DNC',      icon: Ban,           color: '#64748b' },
   { key: 'failed',    label: 'Failed clients', icon: XCircle, color: '#ef4444' },
 ];
 
@@ -112,7 +111,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.4 }}
-            className="grid grid-cols-3 gap-2 mb-8"
+            className="grid grid-cols-3 sm:grid-cols-5 gap-2 mb-8"
           >
             {STAT_CONFIG.map(({ key, label, icon: Icon, color }) => (
               <div
@@ -122,7 +121,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
               >
                 <Icon size={16} style={{ color }} />
                 <span className="text-lg font-bold leading-tight" style={{ color }}>
-                  {stats?.[key] ?? 0}
+                  {key === 'skipped' ? skippedTotal(stats) : stats?.[key] ?? 0}
                 </span>
                 <span className="text-[10px] leading-tight" style={{ color: '#64748b' }}>
                   {label}

@@ -157,6 +157,7 @@ async function run(list, everyone, states, {
     evaluate: async (fn, dispatch) => {
       if (fn !== readiness.inspectSend) return fn(dispatch);
       if (state() === 'cooldown-on-poll' || (dispatch && state() === 'cooldown-at-click')) return 'cooldown';
+      if (state() === 'dnc-on-poll' || (dispatch && state() === 'dnc-at-click')) return 'dnc';
       if (state() === 'premade-disabled') return 'disabled';
       if (state() === 'duplicate-after-refresh' && !refreshed) return 'disabled';
       if (dispatch) {
@@ -228,6 +229,19 @@ test('direct cooldown with or without an editor never reopens an unidentified bl
         assert.deepEqual(result.checks, []);
         assert.deepEqual(result.sends, []);
       }
+    }
+  }
+});
+
+test('direct opt-out stays a protected skip before fill, on poll and at dispatch, never a profile retry', async () => {
+  for (const everyone of [false, true]) {
+    for (const state of ['dnc', 'eligible', 'dnc-on-poll', 'dnc-at-click']) {
+      const result = await run('3rd Attempt', everyone, [state, 'eligible'], {
+        direct: true, directNumber: '2025550100', directNotice: state === 'eligible' ? 'dnc' : '',
+      });
+      assert.equal(result.reason, 'SKIPPED_LINES_NOT_FULLY_ATTEMPTED');
+      assert.deepEqual(result.checks, []);
+      assert.deepEqual(result.sends, []);
     }
   }
 });

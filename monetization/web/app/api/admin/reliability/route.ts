@@ -87,8 +87,9 @@ export async function GET(req: NextRequest) {
     const diagnostics = runDiagnostics(run.raw_log_sanitized);
     const lineReview = needsLineReview(diagnostics, run.raw_log_sanitized);
     const interruption = runInterruption(run);
-    const normalRecentSkips = skip?.category === 'cooldown' && ['completed', 'completed_no_sends'].includes(run.status);
-    const needsReview = !!interruption || reportableFailure || (allSkipped && !normalRecentSkips) || !!skip?.needsReview || lineReview;
+    const normalSkips = ['completed', 'completed_no_sends'].includes(run.status) &&
+      (skip?.category === 'cooldown' || (skip?.category === 'protected_skip' && run.skip_reasons?.SKIPPED_MIXED_LINE_BLOCKS > 0));
+    const needsReview = !!interruption || reportableFailure || (allSkipped && !normalSkips) || !!skip?.needsReview || lineReview;
     const classification = interruption
       ? { ...interruption, markers: classifyReliabilityLog(run.raw_log_sanitized).markers }
       : reportableFailure

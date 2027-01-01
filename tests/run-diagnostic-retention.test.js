@@ -75,7 +75,7 @@ test('ordered evidence is bounded and retains the latest stop without mislabelin
   assert.equal(evidence.omitted, 344);
   assert.equal(evidence.rows.length, 60);
   assert.deepEqual(evidence.rows.slice(-4).map(row => row.label),
-    ['Opt-out detected','DNC not logged','Send not confirmed · do not retry','Different attempt filter visible']);
+    ['Line-level opt-out observed','No usable SMS controls · account update withheld','Send not confirmed · do not retry','Different attempt filter visible']);
   assert.doesNotMatch(text, /dnc_saved|send_accepted/);
 });
 
@@ -133,7 +133,7 @@ test('a 121-client trace and the run-level stop survive a long log without raw l
   const { runPositions, runDiagnostics } = await import('../monetization/web/lib/reliability.ts');
   assert.deepEqual(runPositions(text).groups.map(row => [row.label, row.positions]), [
     ['Message box timed out', '121'], ['Eligibility unclear', '54–120'],
-    ['DNC signal', '7–53'], ['Marked sent', '1–6'],
+    ['Restriction signal · account-wide status unverified', '7–53'], ['Marked sent', '1–6'],
   ]);
   assert.equal(runDiagnostics(text)[0].signal, 'visible_seen');
   assert.match(text, /RUN_RESULT.*smartlist-visible-already-processed/);

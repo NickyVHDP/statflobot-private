@@ -277,7 +277,9 @@ test('mixed runs separate missing controls, incomplete reports, cooldowns and ac
     'unverified_dnc', 'unclear_skip', 'unclear_skip', 'unclear_skip', 'line_navigation',
   ]);
   assert.deepEqual(data.runs.filter(r => !r.needsReview).map(r => r.id), ['cooldown', 'dnc', 'mixed', 'matching']);
-  assert.equal(data.runs[1].categoryLabel, 'DNC signals');
+  assert.equal(data.runs[1].categoryLabel, 'DNC on all checked lines · account-wide status unverified');
+  assert.doesNotMatch(data.runs[2].categoryLabel, /DNC|failed/i);
+  assert.match(data.runs[6].categoryLabel, /No usable SMS controls/);
   assert.equal(data.failureCount, 1);
   assert.deepEqual(data.categories, { line_navigation: 1 });
   assert.deepEqual(data.versions, { '1.5.89': 1 });

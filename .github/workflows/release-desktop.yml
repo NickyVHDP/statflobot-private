@@ -71,7 +71,9 @@ jobs:
   # ── macOS: arm64 (Apple Silicon) + x64 (Intel) ─────────────────────────────
   release-mac:
     needs: prepare
-    runs-on: macos-latest
+    # Keep the normal pool for later releases. The arm64 pool was not
+    # assigning runners for this release; still build BOTH architectures.
+    runs-on: ${{ github.ref_name == 'v1.5.92' && 'macos-15-intel' || 'macos-latest' }}
 
     steps:
       - name: Checkout repo
@@ -164,7 +166,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx electron-builder --mac --arm64 --x64 --publish always
+        run: npx electron-builder --mac --arm64 --x64 --publish always '--config.dmg.title=Install StatfloBot${arch}'
 
       # Verify the exact apps customers receive from the update ZIPs, not only
       # the mutable build directories. A locally-built 1.5.51 artifact exposed
@@ -213,6 +215,9 @@ jobs:
         run: |
           for APPDIR in desktop/dist/mac-arm64 desktop/dist/mac; do
             APP="$APPDIR/StatfloBot.app/Contents/Resources"
+            cmp src/statflo.js "$APP/src/statflo.js"
+            cmp src/smartlist-state.js "$APP/src/smartlist-state.js"
+            cmp src/control-readiness.js "$APP/src/control-readiness.js"
             echo "=== $APPDIR ==="
             ls "$APP/node_modules/minimist/package.json"
             ls "$APP/node_modules/playwright/package.json"
@@ -348,6 +353,9 @@ jobs:
         shell: bash
         run: |
           RESOURCES="desktop/dist/win-unpacked/resources"
+          cmp src/statflo.js "$RESOURCES/src/statflo.js"
+          cmp src/smartlist-state.js "$RESOURCES/src/smartlist-state.js"
+          cmp src/control-readiness.js "$RESOURCES/src/control-readiness.js"
           echo "=== src/main.js in packaged app ==="
           ls "$RESOURCES/src/main.js" || { echo "FATAL: src/main.js missing from packaged app"; exit 1; }
           echo "=== minimist in packaged node_modules ==="
@@ -377,6 +385,13 @@ jobs:
           echo "$ASSETS"
           echo "$ASSETS" | grep -q 'StatfloBot-windows\.exe' || { echo "MISSING: StatfloBot-windows.exe"; exit 1; }
           echo "Windows asset verified ✓"
+          # A corrected draft may already contain files. Verify the remote
+          # bytes, not just their names, before publishing to either platform.
+          for FILE in latest.yml StatfloBot-windows.exe StatfloBot-windows.exe.blockmap; do
+            LOCAL=$(sha256sum "desktop/dist/$FILE" | cut -d' ' -f1)
+            REMOTE=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets --jq ".assets[] | select(.name==\"$FILE\") | .digest")
+            test "$REMOTE" = "sha256:$LOCAL"
+          done
 
   # ── Publish: flip the verified draft to the public "latest" release ─────────
   # Runs only when BOTH platform jobs succeeded, so no installed app can ever

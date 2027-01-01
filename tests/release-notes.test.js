@@ -12,6 +12,25 @@ const app = fs.readFileSync(path.join(root, 'ui/client/src/App.jsx'), 'utf8');
 const account = fs.readFileSync(path.join(root, 'ui/client/src/screens/AccountScreen.jsx'), 'utf8');
 const desktopPackage = require('../desktop/package.json');
 
+test('1.5.92 shows only a short diagnostics notice, once for every account type', async t => {
+  const release = await import('../ui/client/src/lib/releaseNotes.js');
+  const previous = global.localStorage;
+  const seen = new Map([[release.releaseNotesStorageKey('1.5.90'), '1']]);
+  global.localStorage = { getItem: key => seen.get(key), setItem: (key, value) => seen.set(key, value) };
+  t.after(() => { global.localStorage = previous; });
+  for (const ctx of [{}, { isLifetime: true }, { isAdmin: true }]) {
+    const entry = release.getReleaseNotes('1.5.92', ctx);
+    assert.equal(release.shouldShowReleaseNotes('1.5.92', ctx), true);
+    assert.match(entry.title, /diagnostics/i);
+    assert.match(entry.intro, /targeted fixes/);
+    assert.deepEqual(entry.changes, []);
+    assert.equal(entry.action, undefined);
+  }
+  release.markReleaseNotesSeen('1.5.92');
+  assert.equal(release.shouldShowReleaseNotes('1.5.92'), false);
+  assert.ok(release.getReleaseNotes('1.5.92'));
+});
+
 test('the 1.5.91 referral layout opens without What’s New for any account', async () => {
   const release = await import('../ui/client/src/lib/releaseNotes.js');
   for (const ctx of [{}, { isLifetime: false }, { isLifetime: true }, { isAdmin: true }]) {

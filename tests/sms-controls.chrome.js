@@ -281,7 +281,8 @@ test('offline SMS adapter: account, line, hit testing and reply evidence', async
       await dom.locator('textarea').fill('fixture draft');
       assert.equal(await f.bot.pollSendEnabled(f.page, 300), true);
       await dom.locator('main').evaluate((el, html) => el.insertAdjacentHTML('beforeend', html), alert);
-      await assert.rejects(f.bot.clickSend(f.page, 'fixture draft'), /SEND_BUTTON_NOT_FOUND/);
+      await assert.rejects(f.bot.clickSend(f.page, 'fixture draft'),
+        alert.includes('opted out') ? /SKIPPED_LINES_NOT_FULLY_ATTEMPTED/ : /SEND_BUTTON_NOT_FOUND/);
       assert.deepEqual(await counts(), [0, 0]);
     }
   });

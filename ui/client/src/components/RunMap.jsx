@@ -2,7 +2,7 @@ import { useEffect, useReducer, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   CheckCircle2, XCircle, AlertTriangle, Loader2,
-  ArrowRight, Zap, Ban, SkipForward,
+  ArrowRight, Zap, SkipForward,
 } from 'lucide-react';
 
 // ── Log text → structured event ───────────────────────────────────────────────
@@ -23,10 +23,11 @@ function parseLog(text) {
     return { ev: 'smsLine', n: +m[1], total: +m[2] };
   if ((m = text.match(/^(.+): Message SENT$/)))
     return { ev: 'outcome', name: m[1], res: 'sent' };
+  // Legacy line-level or activity text is not a verified account save.
   if ((m = text.match(/^(.+): DNC activity logged/)))
-    return { ev: 'outcome', name: m[1], res: 'dnc' };
+    return { ev: 'outcome', name: m[1], res: 'unverified' };
   if ((m = text.match(/^(.+): No active SMS lines/)))
-    return { ev: 'outcome', name: m[1], res: 'dnc' };
+    return { ev: 'outcome', name: m[1], res: 'unavailable' };
   if ((m = text.match(/^(.+): skipped$/i)))
     return { ev: 'outcome', name: m[1], res: 'skipped' };
   if (text.includes('SMS line(s) exhausted'))
@@ -35,7 +36,7 @@ function parseLog(text) {
   if ((m = text.match(/^Client (\d+): Message SENT/)))
     return { ev: 'numOutcome', num: +m[1], res: 'sent' };
   if ((m = text.match(/^Client (\d+): DNC/)))
-    return { ev: 'numOutcome', num: +m[1], res: 'dnc' };
+    return { ev: 'numOutcome', num: +m[1], res: 'unverified' };
   return null;
 }
 
@@ -112,7 +113,8 @@ function reducer(state, action) {
 const OUTCOME_CONFIG = {
   sent:    { icon: CheckCircle2, color: '#22c55e', bg: 'rgba(34,197,94,0.10)',   border: 'rgba(34,197,94,0.25)',   label: 'Sent' },
   failed:  { icon: XCircle,      color: '#ef4444', bg: 'rgba(239,68,68,0.10)',   border: 'rgba(239,68,68,0.25)',   label: 'Failed' },
-  dnc:     { icon: Ban,          color: '#64748b', bg: 'rgba(100,116,139,0.10)', border: 'rgba(100,116,139,0.25)', label: 'DNC' },
+  unverified: { icon: AlertTriangle, color: '#fbbf24', bg: 'rgba(245,158,11,0.10)', border: 'rgba(245,158,11,0.25)', label: 'Account status unverified' },
+  unavailable: { icon: SkipForward, color: '#94a3b8', bg: 'rgba(100,116,139,0.10)', border: 'rgba(100,116,139,0.25)', label: 'Skipped · no active SMS lines' },
   skipped: { icon: SkipForward,  color: '#f59e0b', bg: 'rgba(245,158,11,0.10)',  border: 'rgba(245,158,11,0.25)',  label: 'Skipped' },
 };
 
