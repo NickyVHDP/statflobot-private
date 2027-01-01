@@ -39,6 +39,7 @@ function offlineAdapter(page) {
       if (id === './config') return { defaultTimeout: 500 };
       if (id === './selectors') return require('../src/selectors');
       if (id === './control-readiness') return require('../src/control-readiness');
+      if (id === './smartlist-state') return require('../src/smartlist-state');
       throw new Error(id);
     },
   });
@@ -179,7 +180,9 @@ test('offline desktop controls with a real DOM and no live transport', async t =
       ['<button>Send</button><button aria-label="Send">Send</button>', 'ambiguous'],
       ['<button aria-disabled="true">Send</button>', 'disabled'],
       ['<button>Send</button><div role="alert">This number has opted out</div>', 'disabled'],
-      ...['Wait before messaging again', 'You must wait until tomorrow', 'Contact again after 12',
+      ...['Wait before messaging again', 'Contact again after 12'].map(text =>
+        ['<button>Send</button><div role="alert">' + text + '</div>', 'cooldown']),
+      ...['You must wait until tomorrow',
         'This contact has blocked this number', 'Unsubscribed from messages'].map(text =>
         ['<button>Send</button><div role="alert">' + text + '</div>', 'disabled']),
       ['<button>Send</button><div style="position:fixed;inset:0;z-index:9"></div>', 'hidden'],

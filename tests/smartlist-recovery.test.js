@@ -54,7 +54,7 @@ test('processed-client memory is written before post-outcome recovery', () => {
 test('a restarted next-action run still checks for a duplicate before Send', () => {
   const body = functionBody(STATFLO_SRC, 'runNextActionAttemptShared', 'processNextActionClient');
   const duplicateCheck = body.indexOf('await checkForDuplicateMessage(page, listConfig.text)');
-  const sendClick = body.indexOf('await clickSend(page, listConfig.text)');
+  const sendClick = body.indexOf('await clickSend(page, listConfig.text, undefined, destination)');
   assert.ok(duplicateCheck !== -1, 'direct-message flow lost its cross-run duplicate check');
   assert.ok(sendClick !== -1 && duplicateCheck < sendClick, 'duplicate check must happen before clicking Send');
 });

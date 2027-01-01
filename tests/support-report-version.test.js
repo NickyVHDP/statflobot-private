@@ -179,7 +179,8 @@ const runId = '11111111-2222-4333-8444-555555555555';
 
 test('legacy callback credentials never reach support mail or reports, new uploads or history reads', async t => {
   const sensitive = 'cachedUrl=[.../callback?code=FAKE_CODE&state=FAKE_STATE#id_token=FAKE_TOKEN]';
-  const raw = sensitive + '\n[WARN] [SMS_LINE_CLICK_ERROR] line=3';
+  const raw = sensitive + '\n[INFO] [STATFLO_LOGIN_USERNAME_CAPTURED] raw=FAKE_USERNAME key=FAKE_KEY' +
+    '\n[WARN] [SMS_LINE_CLICK_ERROR] line=3 body="FAKE_TEXT" name="FAKE_NAME"';
   const state = await submit(t, {
     historyRunId: runId, botErrorSummary: sensitive, description: 'Account page stuck\n' + sensitive,
   }, [{
@@ -196,6 +197,21 @@ test('legacy callback credentials never reach support mail or reports, new uploa
   assert.equal(response.status, 200);
   assert.match(state.bot_runs[1].raw_log_sanitized, /SMS_LINE_CLICK_ERROR/);
   assert.doesNotMatch(JSON.stringify(state.bot_runs[1]), /FAKE_/);
+});
+
+test('support email preserves the owned incomplete result even with no log and conflicting form data', async t => {
+  const state = await submit(t, { historyRunId: runId, runStatus: 'completed', runSentCount: 17 }, [{
+    id: runId, user_id: 'reporter', raw_log_sanitized: null, status: 'incomplete', sent_count: 2,
+  }]);
+  assert.equal(state.support_reports[0].run_status, 'incomplete');
+  assert.match(state.emails[0].html, /2 sent; completion could not be verified\./);
+  assert.doesNotMatch(state.emails[0].html, /17 sent|clients failed/);
+});
+
+test('local-only sign-in stop keeps the actual count in a support email', async t => {
+  const state = await submit(t, { runStatus: 'sign_in_required', runSentCount: 4 });
+  assert.equal(state.support_reports[0].run_status, 'sign_in_required');
+  assert.match(state.emails[0].html, /Sign-in required · 4 sent; completion could not be verified\./);
 });
 
 test('an older history run retains its version after the app has updated', async t => {

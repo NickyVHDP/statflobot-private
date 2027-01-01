@@ -231,51 +231,85 @@ async function pollForElement(page, selectors, {
 
 // ─── Readiness gates ─────────────────────────────────────────────────────────
 
-/**
- * Wait for the client list to be visible and stable.
- *
- * mode 'statusFilter'     → polls for a.crm-list-account-name (1st Attempt accounts list)
- * mode 'nextActionFilter' → polls for button[data-testid^="smartlist-card-"] (2nd/3rd cards)
- *
- * "Stable" = same non-zero count in two checks 200 ms apart (list stopped loading).
- * Stage A: 5 s, 150 ms interval.  Stage B: 5 s, 300 ms interval.
- * Logs a warning (non-fatal) if neither stage confirms — run continues.
- */
-async function waitForClientListReady(page, mode) {
-  const selector = mode === 'nextActionFilter'
-    ? SELECTORS.smartListCard
-    : SELECTORS.clientNameLink;
-
-  logger.info('Waiting for client list to fully load');
-
-  const STABLE_GAP = 200;
-
-  const checkStable = async () => {
-    const count1 = (await page.$$(selector).catch(() => [])).length;
-    if (count1 === 0) return false;
-    await page.waitForTimeout(STABLE_GAP);
-    const count2 = (await page.$$(selector).catch(() => [])).length;
-    return count2 === count1 && count2 > 0;
-  };
-
-  // Stage A — fast
-  const stageAEnd = Date.now() + 5000;
-  while (Date.now() < stageAEnd) {
-    if (await checkStable()) { logger.info('Client list ready'); return; }
-    await page.waitForTimeout(150);
-  }
-
-  // Stage B — extended
-  logger.info('Client list slow to stabilise — extending wait');
-  const stageBEnd = Date.now() + 5000;
-  while (Date.now() < stageBEnd) {
-    if (await checkStable()) { logger.info('Client list ready'); return; }
-    await page.waitForTimeout(300);
-  }
-
-  logger.warn('Client list may not be fully stable — proceeding with caution');
+// One renderer probe is used at Apply, readiness, restore, rescan and the
+// final click. Renderer errors and DOM gaps are never translated to zero.
+async function probeSmartList(page, label, options = {}) {
+  const { inspectSmartList } = require('./smartlist-state');
+  try {
+    const result = await page.evaluate(inspectSmartList, { selectors: SELECTORS, label, ...options });
+    if (result?.state) return result;
+  } catch { /* no renderer exception content belongs in diagnostics */ }
+  return { state: 'unknown', reason: 'unreadable' };
 }
 
+function listVerificationError(reason) {
+  const error = new Error('Smart Lists could not be verified (' + reason + ')');
+  error.runReason = 'smartlist-exhaustion-unverified';
+  logger.warn('[SMARTLIST_EXHAUSTION_UNVERIFIED] condition=' + reason);
+  return error;
+}
+
+async function waitForClientListReady(page, mode, listName = '1st Attempt', timeout = 10000) {
+  if (mode === 'statusFilter') return waitForStatusListReady(page, listName);
+  const label = config.lists[listName]?.label || listName;
+  const until = Date.now() + timeout;
+  let previous, lastReason, stableSince;
+  do {
+    await waitForSessionTransition(page);
+    const result = await probeSmartList(page, label);
+    if (result.reason !== lastReason) observe('list_' + result.reason);
+    lastReason = result.reason;
+    if (result.state === 'populated' || result.state === 'empty') {
+      if (previous?.state !== result.state || previous.revision !== result.revision ||
+          previous.count !== result.count) stableSince = Date.now();
+      // Empty needs a longer quiet window than populated. Neither a zero
+      // count nor a minimum delay is sufficient evidence by itself.
+      if (Date.now() - stableSince >= (result.state === 'empty' ? 800 : 250)) {
+        const final = await probeSmartList(page, label, { action: 'settle', revision: result.revision });
+        if (final.state === result.state && final.revision === result.revision) return final;
+        observe('list_' + final.reason);
+        previous = null;
+        lastReason = final.reason;
+        await page.waitForTimeout(200);
+        continue;
+      }
+    }
+    previous = result;
+    await page.waitForTimeout(200);
+  } while (Date.now() < until);
+  if (previous?.state === 'empty' || previous?.state === 'populated') {
+    lastReason = 'unstable';
+    observe('list_unstable');
+  }
+  return { state: 'unknown', reason: lastReason };
+}
+
+async function readVerifiedCardNames(page, label, snapshot, processedClients) {
+  const result = await probeSmartList(page, label, { action: 'names', revision: snapshot.revision });
+  // Only unseen cards need their current primary key for click verification.
+  // Keep the run's client memory local; never send it to the page.
+  return (result.names || []).map((key, index) =>
+    result.aliases?.[index]?.find(alias => processedClients?.has(alias)) || key);
+}
+
+async function clickVerifiedSmartCard(page, label, snapshot, index, key) {
+  const result = await probeSmartList(page, label, { action: 'click', revision: snapshot.revision, index, key });
+  if (result.state !== 'clicked') return false;
+  if (!result.checkThread) return result;
+  // Do not retry the click. Bind both direct and View Account flows to a
+  // stable, changed owner, or skip this card without touching the draft.
+  let previous;
+  const until = Date.now() + 5000;
+  do {
+    const probe = await probeSmartList(page, label, { action: 'thread', revision: snapshot.revision });
+    if (probe.state === 'auth') await waitForSessionTransition(page);
+    if (probe.state === 'changed' && previous && previous.account === probe.target.account &&
+        previous.contact === probe.target.contact) return { ...result, target: probe.target };
+    previous = probe.target;
+    await page.waitForTimeout(200);
+  } while (Date.now() < until);
+  return { ...result, blocked: true };
+}
 /**
  * Wait for the client detail view to be ready after navigating into a client.
  *
@@ -434,6 +468,7 @@ async function waitForSessionTransition(page, timeoutMs = 8000) {
   let previous;
   do {
     const state = await page.evaluate(inspectSession, SELECTORS).catch(() => 'transition');
+    if (state === 'transition' && previous !== state) observe('list_unreadable');
     if (state === 'normal') return;
     if (state === 'callback-with-controls' && previous === state) return;
     if (!previous) observe('session_transition');
@@ -564,173 +599,22 @@ async function selectDropdownOption(page, containerSel, optionText, label = 'dro
 
 // ─── Next Action filter Apply helper ────────────────────────────────────────
 
-/**
- * Click the Apply button inside the Next Action filter panel.
- *
- * Apply and Reset both use button[data-testid="btn"], so we MUST distinguish
- * by visible text:
- *   1. Primary — :has-text("Apply") CSS selector (Playwright text filter).
- *   2. Fallback — evaluate all button[data-testid="btn"] in JS and click the
- *      one whose trimmed textContent is exactly "Apply".
- *
- * After clicking, waits for the filter panel to close (nextActionFilterButton
- * loses its expanded/active state) OR for client rows to appear — whichever
- * comes first.
- */
-async function clickNextActionApply(page) {
-  logger.debug('Clicking Next Action Apply button…');
-
-  // Primary: selector already narrows by text — cannot hit Reset
-  let clicked = false;
-  try {
-    const btn = await page.waitForSelector(
-      SELECTORS.nextActionApplyButton,
-      { state: 'visible', timeout: 4000 }
-    );
-    await btn.scrollIntoViewIfNeeded();
-    await btn.click();
-    clicked = true;
-  } catch (_) {
-    // Selector not found within timeout — fall through to JS evaluation
-  }
-
-  if (!clicked) {
-    // Fallback: evaluate in-page to find the exact "Apply" button by textContent
-    logger.debug('Primary Apply selector missed — using JS fallback');
-    const found = await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button[data-testid="btn"]'));
-      const applyBtn = btns.find(b => b.textContent.trim() === 'Apply');
-      if (applyBtn) { applyBtn.click(); return true; }
-      return false;
-    });
-    if (!found) {
-      throw new Error(
-        'Could not find Apply button in Next Action filter panel.\n' +
-        `Tried: ${SELECTORS.nextActionApplyButton} and JS textContent fallback.\n` +
-        'Ensure the filter panel is open before applying.'
-      );
-    }
-    clicked = true;
-  }
-
-  logger.debug('Apply clicked — waiting for filter panel to close / results to load');
-
-  // Wait for either the panel to disappear or client links to appear.
-  // Use Promise.race via sequential checks — Playwright has no built-in race.
-  const settled = await Promise.race([
-    page.waitForSelector(SELECTORS.clientNameLink, { state: 'visible', timeout: config.defaultTimeout })
-      .then(() => 'rows'),
-    page.waitForSelector(SELECTORS.nextActionFilterButton, { state: 'visible', timeout: config.defaultTimeout })
-      .then(() => 'panel-closed'),
-  ]).catch(() => 'timeout');
-
-  logger.debug(`Filter settle result: ${settled}`);
+// Never infer "applied" from the continued presence of a filter button.
+// The renderer checks the selected Next Action and clicks one exact Apply.
+async function clickNextActionApply(page, label) {
+  const until = Date.now() + 3500;
+  let result;
+  do {
+    result = await probeSmartList(page, label, { action: 'apply' });
+    if (result.state === 'applied') return;
+    // A bridge interruption could follow a successful dispatch.
+    if (result.reason === 'unreadable') break;
+    if (result.state === 'auth') await waitForSessionTransition(page);
+    await page.waitForTimeout(150);
+  } while (Date.now() < until);
+  observe('list_' + result.reason);
+  throw listVerificationError(result.reason);
 }
-
-// ─── Smart list navigation ───────────────────────────────────────────────────
-
-/**
- * Check whether the page is already showing the target nextAction list.
- *
- * Inspects the first 3–5 visible client cards and checks whether their
- * visible text contains the target label (e.g. "2nd Attempt").
- * Returns true if at least 2 cards match — meaning the filter is already active.
- *
- * Scoped exclusively to nextActionFilter lists (2nd / 3rd Attempt).
- */
-async function isTargetListAlreadyActive(page, targetLabel) {
-  logger.info('Checking if target list is already active');
-
-  // Gather the first few client link elements, then walk up to a card ancestor.
-  let links;
-  try {
-    await page.waitForSelector(SELECTORS.clientNameLink, { state: 'visible', timeout: 3000 });
-    links = await page.$$(SELECTORS.clientNameLink);
-  } catch (_) {
-    logger.debug('No client links visible — cannot confirm target list active');
-    return false;
-  }
-
-  const sample = links.slice(0, 5);
-  logger.info(`Visible cards inspected: ${sample.length}`);
-
-  let matches = 0;
-  for (const link of sample) {
-    // Walk up the DOM up to 6 levels to find a card / row ancestor with more text.
-    const cardText = await link.evaluate((el) => {
-      let node = el;
-      for (let i = 0; i < 6; i++) {
-        if (!node.parentElement) break;
-        node = node.parentElement;
-        const text = node.innerText || node.textContent || '';
-        // Stop as soon as we have a meaningful chunk of text (not just the link label)
-        if (text.trim().length > (el.textContent || '').trim().length + 5) {
-          return text.trim();
-        }
-      }
-      return (el.textContent || '').trim();
-    }).catch(() => '');
-
-    if (cardText.includes(targetLabel)) {
-      matches++;
-    }
-  }
-
-  logger.info(`Cards matching "${targetLabel}": ${matches}`);
-
-  if (matches >= 2) {
-    logger.info(`Target list already active — skipping filter navigation`);
-    return true;
-  }
-
-  logger.info('Target list not active — applying filter');
-  return false;
-}
-
-/**
- * After Apply, confirm the visible cards contain the target attempt label.
- * Polls up to 10 s (checking every 500 ms).
- * Returns true if at least 1 card matches.
- */
-async function verifyFilterApplied(page, targetLabel) {
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
-    let links;
-    try {
-      links = await page.$$(SELECTORS.clientNameLink);
-    } catch (_) {
-      await page.waitForTimeout(500);
-      continue;
-    }
-
-    const sample = links.slice(0, 5);
-    for (const link of sample) {
-      const cardText = await link.evaluate((el) => {
-        let node = el;
-        for (let i = 0; i < 6; i++) {
-          if (!node.parentElement) break;
-          node = node.parentElement;
-          const text = node.innerText || node.textContent || '';
-          if (text.trim().length > (el.textContent || '').trim().length + 5) {
-            return text.trim();
-          }
-        }
-        return (el.textContent || '').trim();
-      }).catch(() => '');
-
-      if (cardText.includes(targetLabel)) {
-        logger.info(`Filter verified — cards show "${targetLabel}"`);
-        return true;
-      }
-    }
-
-    await page.waitForTimeout(500);
-  }
-
-  logger.warn(`Could not verify filter — no cards contained "${targetLabel}" within 10 s`);
-  return false;
-}
-
 /**
  * Shared (Mac + Windows): select the newest available month from #filterByDateCall.
  *
@@ -806,10 +690,9 @@ async function selectNewestMonthFilter(page) {
  *     3. Click a#applySmartListFilters
  *
  *   'nextActionFilter' — 2nd / 3rd Attempt
- *     1. Pre-flight: check if target list is already showing (skip filter if so)
- *     2. Conversations nav → Smart Lists tab → Filters button
- *     3. Next Action filter → pick label → Apply
- *     4. Verify visible cards contain the target label
+ *     1. Conversations nav → Smart Lists tab → Filters button
+ *     2. Next Action filter → pick and verify the label → Apply
+ *     3. Require stable filtered results or explicit empty evidence.
  */
 async function navigateToSmartList(page, listName) {
   logger.info(`Navigating to smart list: ${listName}`);
@@ -819,7 +702,7 @@ async function navigateToSmartList(page, listName) {
 
   const navMode = listConfig.navMode || 'nextActionFilter';
 
-  await retry('navigate to smart list', async () => {
+  const snapshot = await retry('navigate to smart list', async () => {
     await waitForSessionTransition(page);
 
     if (navMode === 'statusFilter') {
@@ -836,14 +719,11 @@ async function navigateToSmartList(page, listName) {
 
       await safeClick(page, SELECTORS.statusFilterApplyButton, 'Apply filter (status)');
       // Gate: wait for the client list to be visible and stable.
-      await waitForClientListReady(page, 'statusFilter');
+      return waitForClientListReady(page, 'statusFilter', listName);
 
     } else {
       // ── 2nd / 3rd Attempt: Conversations → Smart Lists tab → Filters → Next Action → Apply ──
       const label = listConfig.label; // "2nd Attempt" or "3rd Attempt"
-
-      // Informational pre-flight only — never blocks the run.
-      await isTargetListAlreadyActive(page, label).catch(() => {});
 
       // Step 1: Open Conversations. The sidebar item can be mounted but hidden
       // after returning from an account profile (especially in the Windows
@@ -869,6 +749,12 @@ async function navigateToSmartList(page, listName) {
       await page.locator(SELECTORS.smartListsTab).click();
       logger.info('Clicked Smart Lists tab');
       await page.locator(SELECTORS.slFilterButton).first().waitFor({ state: 'visible', timeout: config.defaultTimeout });
+
+      const existing = await probeSmartList(page, label);
+      if (existing.state === 'populated' && existing.activeFilter) {
+        const settled = await waitForClientListReady(page, 'nextActionFilter', listName, 1800);
+        if (settled.state === 'populated' && settled.activeFilter) return settled;
+      }
 
       // Step 3: Click Filters button
       // Gate: wait for the Next Action filter button — confirms filter panel is open.
@@ -897,68 +783,60 @@ async function navigateToSmartList(page, listName) {
         );
       }
       await option.scrollIntoViewIfNeeded();
-      await option.click();
+      // Text selectors may also match a card preview or the filter trigger
+      // itself. Validate the intended option at dispatch, including in the
+      // embedded adapter where handles are re-resolved by index.
+      const chosen = await option.evaluate((el, { label, selectors }) => {
+        if (!el?.isConnected || el.closest(selectors.smartListCard) || el.closest(selectors.nextActionFilterButton) ||
+            el.closest('[inert],[aria-hidden="true"],[aria-disabled="true"],:disabled') ||
+            el.innerText.trim().replace(/\s+/g, ' ') !== label) return false;
+        const rect = el.getBoundingClientRect();
+        if (!el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) return false;
+        el.click();
+        return true;
+      }, { label, selectors: SELECTORS });
+      if (!chosen) {
+        observe('list_filter_unverified');
+        throw listVerificationError('filter_unverified');
+      }
       logger.info(`Selected "${label}" in Next Action filter`);
       // 150 ms: click registered, clickNextActionApply owns the settle from here.
       await page.waitForTimeout(150);
 
-      // Step 6: Apply — clickNextActionApply waits for panel to close / results to appear.
-      await clickNextActionApply(page);
-      logger.info('Clicked Apply');
-      // Gate: wait for Smart List cards to be visible and stable.
-      await waitForClientListReady(page, 'nextActionFilter');
+      await clickNextActionApply(page, label);
+      const state = await waitForClientListReady(page, 'nextActionFilter', listName);
+      if (state.state === 'unknown') throw listVerificationError(state.reason);
+      return state;
     }
+  }).catch(async err => {
+    if (navMode !== 'nextActionFilter' || err.runReason || page.isClosed()) throw err;
+    await waitForSessionTransition(page);
+    observe('list_unreadable');
+    throw listVerificationError('unreadable');
   });
 
-  logger.success(`Loaded smart list: ${listName}`);
+  logger.success('Loaded smart list: ' + listName + ' state=' + (snapshot.state || snapshot));
+  return snapshot;
 }
-
 // ─── Client list helpers ─────────────────────────────────────────────────────
 
-/**
- * Open the first client from a Conversations > Smart Lists results view.
- * Used exclusively by 2nd / 3rd Attempt (nextActionFilter) flows.
- *
- * Waits for smartlist-card buttons to appear, clicks the first one,
- * then returns the card's visible label text for logging.
- */
-async function openSmartListClient(page) {
-  logger.info('Looking for first Smart Lists result card');
-
-  // Short retry loop — cards are usually ready within one or two polls.
-  const MAX_POLLS = 6;
-  let firstCard = null;
-
-  for (let i = 0; i < MAX_POLLS; i++) {
-    const cards = await page.$$(SELECTORS.smartListCard);
-    if (cards.length > 0) {
-      firstCard = cards[0];
-      break;
-    }
-    await page.waitForTimeout(500);
+// The legacy one-client entrypoint uses the same verified snapshot. Never
+// fall back to an unscoped card-0 if a list changes while it is opening.
+async function openSmartListClient(page, runConfig) {
+  const snapshot = await assertCorrectListContext(page, runConfig.list);
+  if (snapshot.state === 'empty') return false;
+  const label = config.lists[runConfig.list].label || runConfig.list;
+  const keys = await readVerifiedCardNames(page, label, snapshot, runConfig.processedClients);
+  const index = keys.findIndex(key => key && !runConfig.processedClients?.has(key));
+  const clicked = index >= 0 && await clickVerifiedSmartCard(page, label, snapshot, index, keys[index]);
+  if (!clicked || clicked.aliases?.some(alias => runConfig.processedClients?.has(alias))) {
+    observe('list_card_changed');
+    return false;
   }
-
-  if (!firstCard) {
-    throw new Error(
-      `No Smart Lists result cards found after ${MAX_POLLS} polls (${MAX_POLLS * 500} ms).\n` +
-      `Selector: ${SELECTORS.smartListCard}`
-    );
-  }
-
-  const cardLabel = await firstCard.evaluate(el => (el.textContent || '').trim().slice(0, 80))
-    .catch(() => 'unknown');
-
-  logger.info(`Found first Smart Lists result card: "${cardLabel}"`);
-
-  // Stability check before clicking — ensures card is not mid-reflow.
-  const stable = await isElementStable(firstCard);
-  logger.info(stable ? 'Target visible and stable — clicking' : 'Card stability uncertain — clicking anyway');
-
-  logger.info('Opening first client now');
-  await firstCard.scrollIntoViewIfNeeded();
-  await firstCard.click();
+  for (const alias of clicked.aliases || []) runConfig.processedClients?.add(alias);
+  runConfig.processedClients?.add(keys[index]);
+  return clicked.blocked ? false : clicked;
 }
-
 async function getClientRows(page) {
   // clientRow is derived from the confirmed clientNameLink — wait for
   // the links first (reliable), then resolve their containing rows.
@@ -973,14 +851,7 @@ async function getClientRows(page) {
   return page.$$(SELECTORS.clientNameLink);
 }
 
-/**
- * Return all visible Smart Lists result cards for 2nd / 3rd Attempt.
- * Source of truth: button[data-testid^="smartlist-card-"]
- *
- * Does NOT wait — caller decides what to do when the array is empty.
- * Use after navigateToSmartList() has already run (the 1-second Apply delay
- * has elapsed and openSmartListClient's poll loop covers card readiness).
- */
+// Low-level selector inventory only, not readiness or permission to click.
 async function getSmartListCards(page) {
   return page.$$(SELECTORS.smartListCard).catch(() => []);
 }
@@ -1022,9 +893,11 @@ async function scanSmsControls(page, timeout) {
     const enabled = [];
     const states = new Set();
     for (const btn of all) {
-      const state = await readState(btn, 'sms');
-      states.add(state);
-      if (state === 'ready') enabled.push(btn);
+      const { state } = await captureSmsControl(btn, page);
+      // A scroll or a short transition can make these actionable. They still
+      // have to pass the final hit test; scanning alone never authorizes a click.
+      if (['ready', 'covered', 'offscreen', 'unsettled'].includes(state)) enabled.push(btn);
+      if (!['covered', 'offscreen', 'unsettled'].includes(state)) states.add(state);
     }
     if (!all.length) states.add('missing');
     for (const state of states) observe('sms_' + state);
@@ -1059,121 +932,191 @@ async function getEnabledSmsButtons(page) {
 }
 
 /**
- * Collect the enabled SMS lines together with a STABLE identity for each.
- *
- * Line walking used to address lines by their position in the array returned by
- * getEnabledSmsButtons(). That array is re-collected after every profile
- * reload, and positions are not stable: when the line just attempted stops
- * being enabled, every later line shifts down one slot. The loop then asked for
- * the old index, found it past the end, and recorded "line disappeared" — so a
- * genuinely eligible second line was never tried.
- *
- * Identity is taken from the phone number where one is exposed (the last 10
- * digits survive formatting differences), otherwise from the visible label.
- * Identical keys are disambiguated by occurrence so two identically-labelled
- * lines still count as two distinct lines.
- *
- * Returns [{ handle, key }] in DOM order.
+ * Keep only verified, unique numbers as walkable line identities. A button with
+ * no number can still be opened once in-place, never reidentified by position.
  */
 async function getEnabledSmsLines(page) {
   return keySmsLineHandles(await getEnabledSmsButtons(page));
 }
 
-// Embedded handles are selector/index references, not stable DOM nodes.
-// Compare the selected row again inside the same evaluation that clicks it.
-// Snapshots live only as long as the handle; never log their contents.
 const smsSnapshots = new WeakMap();
-function inspectSms(el, expected) {
-  const parts = [
-    el.getAttribute('data-phone'),
-    el.getAttribute('data-number'),
-    el.getAttribute('data-testid'),
-    el.getAttribute('aria-label'),
-    el.getAttribute('title'),
-    el.value,
-    el.textContent,
-    // The number is often on an ancestor row rather than the button itself.
-    el.closest('[data-phone]')?.getAttribute('data-phone'),
-    el.closest('li,tr,[role="listitem"]')?.textContent,
-  ];
-  const raw = parts.filter(Boolean).join(' ').trim().replace(/\s+/g, ' ');
-  if (expected === undefined) return raw;
-  if (raw !== expected || !el.isConnected) return 'changed';
+let smsSequence = 0;
+
+// Serialized for both Playwright and the embedded bridge. A bridge handle is an
+// index, not a node. Bind this scan to a particular live node and row, without
+// putting a marker in the DOM or copying any row text into diagnostics.
+function inspectSms(el, request = {}) {
+  if (!el || el.isConnected === false) return { state: 'detached' };
   const doc = el.ownerDocument;
-  const style = doc.defaultView.getComputedStyle(el);
+  const attr = name => el.getAttribute?.(name);
+  let row = el.closest('li, tr, [role="row"], [role="listitem"], [data-phone-row], .phone-row, .phone-number-row');
+  // Some profiles use plain div wrappers. Accept a local tel: link or an
+  // explicitly labelled number only inside a single-action container.
+  let parent = el.parentElement;
+  for (let depth = 0; !row && request.selector && parent && depth < 3; depth++, parent = parent.parentElement) {
+    if (parent === doc.body || parent.querySelectorAll(request.selector).length !== 1) break;
+    if (parent.querySelector('a[href^="tel:"], .phone-number, [data-phone-number]')) row = parent;
+  }
+  const owner = name => el.closest('[' + name + ']')?.getAttribute(name) || '';
+  const profile = {
+    url: doc?.location?.href || request.url || '',
+    account: owner('data-account-id'),
+    contact: owner('data-contact-id'),
+  };
+  const evidence = [
+    attr('data-phone'), attr('data-number'), attr('data-phone-number'), attr('data-to'),
+    attr('aria-label'), attr('title'), el.value, el.textContent,
+    owner('data-phone'), owner('data-number'), owner('data-phone-number'),
+  ];
+  // Never borrow another row's number or treat a test id, account id, extension
+  // or the last ten digits of a concatenation as a unique phone number.
+  if (row && !(row.querySelectorAll?.(request.selector)?.length > 1)) {
+    evidence.push(row.innerText ?? row.textContent);
+    for (const a of row.querySelectorAll?.('a[href^="tel:"]') || []) evidence.push(a.getAttribute('href'));
+    for (const label of row.querySelectorAll?.('[data-phone-number]') || []) evidence.push(label.getAttribute('data-phone-number'));
+  }
+  const numbers = new Set();
+  for (const part of evidence) {
+    for (const match of String(part || '').match(/\d[\d\s().+-]{8,}\d/g) || []) {
+      const digits = match.replace(/\D/g, '');
+      if (/^1?\d{10}$/.test(digits)) numbers.add(digits.slice(-10));
+      else if (digits.length > 10) numbers.add('conflict');
+    }
+  }
+  const [number] = numbers;
+  const key = numbers.size === 1 && number !== 'conflict' ? 'tel:' + number : null;
+  const signature = JSON.stringify([profile, evidence, attr('data-testid'), attr('data-line-id')]);
+  const bindings = Symbol.for('statflobot.sms-lines');
+  if (doc) doc[bindings] ??= new WeakMap();
+  if (request.bind) {
+    doc?.[bindings].set(el, { token: request.bind, row, signature });
+  } else if (request.token) {
+    const binding = doc?.[bindings].get(el);
+    if (!binding || binding.token !== request.token || binding.row !== row ||
+        binding.signature !== signature || binding.dispatched) return { state: 'identity_changed' };
+  }
+
+  const snapshot = { profile, key };
+  if (!el.getBoundingClientRect || !doc) return { ...snapshot, state: 'detached' };
+  const view = doc.defaultView;
+  const style = view.getComputedStyle(el);
   const rect = el.getBoundingClientRect();
   if (!rect.width || !rect.height || style.visibility !== 'visible' || style.display === 'none' ||
       style.opacity === '0' || el.closest('[hidden], [aria-hidden="true"]') ||
-      el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return 'hidden';
-  if (el.disabled || el.matches(':disabled, .disabled') || el.closest('[inert], [aria-disabled="true"]') ||
-      style.pointerEvents === 'none') return 'disabled';
-  if (doc.elementFromPoint) {
-    const top = doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    if (!top || !el.contains(top)) return 'hidden';
+      el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false)
+    return { ...snapshot, state: 'hidden' };
+  if (el.disabled || el.readOnly || el.matches(':disabled, .disabled') ||
+      el.closest('[inert], [aria-disabled="true"]') || style.pointerEvents === 'none')
+    return { ...snapshot, state: 'disabled' };
+  const x = rect.left + rect.width / 2;
+  const y = rect.top + rect.height / 2;
+  let state = 'ready';
+  if (x < 0 || y < 0 || x >= view.innerWidth || y >= view.innerHeight) state = 'offscreen';
+  else if (el.closest('[aria-busy="true"]') || doc.readyState === 'loading') state = 'unsettled';
+  else if (doc.elementFromPoint) {
+    const hit = doc.elementFromPoint(x, y);
+    if (!hit || !el.contains(hit)) {
+      state = 'covered';
+      // A nested scroller can clip a center point inside the window itself.
+      for (let node = el.parentElement; node && node !== doc.body; node = node.parentElement) {
+        const bounds = node.getBoundingClientRect();
+        const css = view.getComputedStyle(node);
+        if ((css.overflowX !== 'visible' && (x < bounds.left || x >= bounds.right)) ||
+            (css.overflowY !== 'visible' && (y < bounds.top || y >= bounds.bottom))) {
+          state = 'offscreen';
+          break;
+        }
+      }
+    }
   }
-  el.click();
-  return 'clicked';
+  const geometry = [x, y, rect.width, rect.height].join(',');
+  if (request.scroll) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  } else if (request.token && state === 'ready' && request.stable === geometry) {
+    if (!doc.elementFromPoint) return { state: 'unsettled' };
+    // A composer still visible from the previous thread is not evidence that
+    // this click opened a new thread. Refuse it before dispatch.
+    if (request.selectors && Array.from(doc.querySelectorAll(request.selectors)).some(field =>
+      field.getClientRects().length && !field.closest('[hidden], [aria-hidden="true"]') &&
+      field.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false))
+      return { state: 'identity_changed' };
+    doc[bindings].get(el).dispatched = true;
+    el.click();
+    return { state: 'dispatched' };
+  }
+  return { ...snapshot, state, geometry };
 }
 
-async function openSmsControl(handle) {
+async function captureSmsControl(handle, page) {
+  const token = ++smsSequence;
+  const snapshot = await handle.evaluate(inspectSms, {
+    bind: token, selector: SELECTORS.smsButton, url: page?.url?.(),
+  }).catch(() => null);
+  const bound = { token, ...snapshot, state: snapshot?.state || 'detached' };
+  smsSnapshots.set(handle, bound);
+  return bound;
+}
+
+// Two identical, actionable samples AFTER the scroll. Compare the last sample
+// and click atomically. Never retry a click if the bridge lost its response.
+async function openSmsControl(page, handle, requireFreshComposer = false) {
+  logger.info('[SMS_PROBE_START]');
+  if (requireFreshComposer && await smsNoticeKind(page)) {
+    // A notice that predates dispatch cannot establish a verdict for this row.
+    observe('sms_blocked');
+    throw new Error('SMS control unavailable: existing restriction');
+  }
   const expected = smsSnapshots.get(handle);
-  const result = typeof expected === 'string' && await handle.evaluate(inspectSms, expected);
-  if (result === 'clicked') return;
-  if (result === 'hidden' || result === 'disabled') observe('sms_' + result);
-  else logger.warn('[LINE_IDENTITY_CHANGED] selected SMS control changed before click');
-  throw new Error('SMS line no longer available at the selected control');
+  let state = 'detached';
+  let stable;
+  const seen = new Set();
+  for (let pass = 0; expected && pass < 8; pass++) {
+    if (pass) await page.waitForTimeout(120);
+    const result = await handle.evaluate(inspectSms, {
+      token: expected.token, selector: SELECTORS.smsButton, url: page.url(),
+      selectors: requireFreshComposer && [...COMPOSER_SELECTORS, ...SELECTORS.premadeCardItem, SELECTORS.chatStarterButton].join(', '),
+      scroll: pass === 0, stable,
+    }).catch(() => null);
+    state = result?.state || 'detached';
+    if (state === 'dispatched') {
+      observe('sms_dispatched');
+      if (seen.size) observe('sms_recovered');
+      return;
+    }
+    if (state === 'ready' && stable && stable !== result.geometry && !seen.has('unsettled')) {
+      seen.add('unsettled');
+      observe('sms_unsettled');
+    }
+    if (state !== 'ready' && !seen.has(state)) {
+      seen.add(state);
+      observe('sms_' + state);
+    }
+    if (state === 'detached' || state === 'identity_changed') break;
+    stable = pass && state === 'ready' ? result.geometry : undefined;
+  }
+  if (state === 'ready') state = 'unsettled';
+  if (!seen.has(state)) observe('sms_' + state);
+  throw new Error('SMS control unavailable: ' + state);
 }
 
-/** Same identity scheme, applied to any already-collected handle array. */
 async function keySmsLineHandles(handles) {
-  const seen = new Map();
   const lines = [];
-
-  for (let i = 0; i < handles.length; i++) {
-    const handle = handles[i];
-    // Read EVERY plausible source and search all of them for a phone number,
-    // rather than taking the first non-empty attribute. Preferring aria-label
-    // meant two buttons both labelled "Send SMS" collapsed to the same key even
-    // when their visible text carried different numbers — and once keys
-    // collide, the positional tie-break below is no longer stable across a
-    // reorder, which in Everyone Mode could re-send to a line already messaged.
-    const snapshot = await handle.evaluate(inspectSms).catch(() => null);
-    smsSnapshots.set(handle, snapshot);
-    const raw = snapshot ?? '';
-
-    // Longest digit run anywhere in that text — a formatted number survives
-    // "(555) 111-0000" vs "+1 555 111 0000".
-    const digitRuns = (raw.match(/\d[\d\s().+-]{8,}\d/g) ?? [])
-      .map(r => r.replace(/\D/g, ''))
-      .filter(d => d.length >= 10)
-      .sort((a, b) => b.length - a.length);
-
-    let key;
-    let positional = false;
-    if (digitRuns.length > 0) key = `tel:${digitRuns[0].slice(-10)}`;
-    else if (raw)             key = `label:${raw.toLowerCase()}`;
-    else { key = `pos:${i}`; positional = true; }  // unlabelled button — no real identity
-
-    // Identity is ambiguous when it had to fall back to DOM order, either
-    // because two lines produced the same key or because the button exposed
-    // nothing to identify it by. Position is not stable across a reload, so the
-    // mark lets callers that could cause a duplicate send (Everyone Mode) refuse
-    // to walk, and stops the fallback engine logging DNC on tallies it cannot
-    // trust. A `pos:` key counts as ambiguous even when it does not collide:
-    // being unique within one snapshot says nothing about surviving the next.
-    const occurrence = (seen.get(key) ?? 0) + 1;
-    seen.set(key, occurrence);
-    const collided = occurrence > 1;
-    if (collided) key = `${key}#${occurrence}`;
-
-    lines.push({ handle, key, ambiguous: collided || positional });
+  const counts = new Map();
+  for (const handle of handles) {
+    const snapshot = smsSnapshots.get(handle) || await captureSmsControl(handle);
+    const { key, profile } = snapshot;
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    lines.push({ handle, key, profile });
   }
-
-  const ambiguousCount = lines.filter(l => l.ambiguous).length;
-  logger.info(`[SMS_LINE_KEYS] count=${lines.length} ambiguous=${ambiguousCount}`);
-  if (ambiguousCount > 0) {
-    logger.warn(`[SMS_LINE_KEYS_AMBIGUOUS] ${ambiguousCount} line(s) could not be identified uniquely — position-based tie-break in use`);
+  // Flag BOTH sides of every collision. A positional token names a selection
+  // in this scan only; it deliberately cannot match a line after a restore.
+  for (const line of lines) {
+    line.ambiguous = !line.key || counts.get(line.key) !== 1;
+    if (line.ambiguous) line.key = 'pos:' + smsSnapshots.get(line.handle).token;
   }
+  const ambiguous = lines.filter(l => l.ambiguous).length;
+  logger.info('[SMS_LINE_KEYS] count=' + lines.length + ' ambiguous=' + ambiguous);
+  if (ambiguous) observe('sms_identity_ambiguous');
   return lines;
 }
 
@@ -1191,8 +1134,6 @@ function hasAmbiguousLineKeys(lines) {
  * resolve to the line already messaged — texting one customer twice and missing
  * the other. Only a number ties an identity to a physical line.
  *
- * Engines that stop at the first successful send do not need this: they can
- * pick the wrong line, but they cannot send twice.
  */
 function hasLineBoundIdentity(lines) {
   return lines.length > 0 && lines.every(l => !l.ambiguous && l.key.startsWith('tel:'));
@@ -1210,27 +1151,6 @@ async function querySmsLinesGlobally(page) {
  *
  * Returns { blocked: boolean, reason: string, details: string }.
  */
-/**
- * "Recently messaged" — a TEMPORARY, per-line send block. The contact is still
- * a valid contact; the number simply cannot be texted again yet. A client in
- * this state must never be DNC'd and must never be counted as failed.
- */
-const COOLDOWN_PATTERNS = [
-  /recently\s+contact/i,
-  /recently\s+messaged/i,
-  /too\s+recently/i,
-  /contact\s+again\s+after/i,
-  /message\s+again\s+after/i,
-  /message\s+again\s+on/i,
-  /already\s+texted/i,
-  /must\s+wait/i,
-  /wait\s+before\s+(texting|messaging|sending)/i,
-  /wait\s+until/i,
-  /cooldown/i,
-  /waiting\s+for\s+a\s+reply/i,
-  /before\s+you\s+send\s+more\s+messages/i,
-];
-
 /**
  * Signals of a line restriction. Distinct from cooldown: these
  * lines are skipped outright, and seeing one must never be downgraded to
@@ -1289,13 +1209,13 @@ async function detectSmsBlockedOrCooldownState(page, contextLabel = '') {
       }
     }
 
-    for (const pat of COOLDOWN_PATTERNS) {
-      if (pat.test(visibleText)) {
-        logger.warn(`[SMS_COOLDOWN_DETECTED] ctx=${contextLabel} pattern="${pat.source}"`);
-        return { blocked: true, kind: 'cooldown', reason: 'recent-contact', details: 'recent-contact-pattern-detected' };
-      }
+    // Avoid inferring recent contact from a conversation, a generic delay
+    // or the account body. Only a visible message-specific notice qualifies.
+    if (await smsNoticeKind(page) === 'cooldown') {
+      observe('sms_cooldown');
+      logger.info('[SMS_COOLDOWN_DETECTED] This line was already messaged recently.');
+      return { blocked: true, kind: 'cooldown', reason: 'recent-contact', details: 'recent-message-notice' };
     }
-
     return { blocked: false, kind: 'none', reason: 'none', details: '' };
   } catch (err) {
     logger.warn(`[SMS_COOLDOWN_DETECT_ERROR] ctx=${contextLabel} error="${err.message}"`);
@@ -1429,25 +1349,92 @@ async function probeComposer(page, selectors = COMPOSER_SELECTORS) {
   return { state };
 }
 
-async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000) {
-  let lastState = 'missing';
-  logger.info(`[SMS_LINE_STRONG_COMPOSER_WAIT_START] polling for composer (${timeoutMs} ms)`);
+// Bind the new conversation to the selected line wherever Statflo exposes
+// recipient attributes. Never let conflicting metadata through to a fill.
+async function readSmsDestination(page, element) {
+  return element.evaluate((el, url) => {
+    if (!el.isConnected) return null;
+    const attr = name => el.closest('[' + name + ']')?.getAttribute(name) || '';
+    const numbers = ['data-phone', 'data-number', 'data-phone-number', 'data-to']
+      .map(attr).filter(Boolean).map(v => v.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, ''));
+    if (new Set(numbers).size > 1) return null;
+    const account = attr('data-account-id'), contact = attr('data-contact-id'), number = numbers[0] || '';
+    return {
+      url: el.ownerDocument.location?.href || url,
+      account, contact, number,
+      required: { account: !!account, contact: !!contact, number: !!number },
+    };
+  }, page.url()).catch(() => null);
+}
 
+function sameSmsContact(a, b) {
+  if (!a || !b) return false;
+  const aRoute = smsRouteAccount(a.url), bRoute = smsRouteAccount(b.url);
+  const account = a.account || aRoute, other = b.account || bRoute;
+  if ((aRoute && a.account && aRoute !== a.account) || (bRoute && b.account && bRoute !== b.account) ||
+      (account && other && account !== other) || (a.contact && b.contact && a.contact !== b.contact)) return false;
+  return !!((account && account === other) || (a.contact && a.contact === b.contact));
+}
+
+async function verifySmsReply(page, element, target) {
+  const actual = await readSmsDestination(page, element);
+  if (!actual) return false;
+  const { profile, key, ambiguous } = target;
+  if (!sameSmsContact(profile, actual) ||
+      (actual.number && !ambiguous && key !== 'tel:' + actual.number)) return false;
+  target.destination = {
+    ...actual, account: actual.account || smsRouteAccount(actual.url) || profile.account, contact: actual.contact || profile.contact,
+    number: actual.number || (ambiguous ? '' : key.slice(4)),
+  };
+  return true;
+}
+
+// Notices are an explicit stop signal, not a successful composer open. Do not
+// classify historic message text, labels on other SMS rows or the account body.
+async function smsNoticeKind(page) {
+  return page.evaluate(inspectSend, 'notice').catch(() => '');
+}
+
+async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000, target) {
+  let lastState = 'missing';
+  logger.info('[SMS_LINE_STRONG_COMPOSER_WAIT_START]');
   let deadline = Date.now() + timeoutMs;
   let extended = false;
-  const INTERVAL = 200;
-
-  // First-contact UI selectors — shown when a phone number has never been messaged.
-  const FIRST_CONTACT_SELECTORS = [
-    ...SELECTORS.premadeCardItem,
-    SELECTORS.chatStarterButton,
-  ];
-
+  const firstContact = [...SELECTORS.premadeCardItem, SELECTORS.chatStarterButton];
   while (true) {
-    if (page.isClosed()) {
-      logger.warn('[PAGE_CLOSED_GRACEFUL_STOP] page closed during composer wait');
-      return { found: false, reason: 'page-closed' };
+    if (page.isClosed()) return { found: false, reason: 'page-closed' };
+    const kind = await smsNoticeKind(page);
+    if (kind) {
+      observe('sms_' + kind);
+      return {
+        found: false, reason: kind, blockedByRecentContact: kind === 'dnc' || kind === 'cooldown',
+        blockKind: kind, blockDetails: 'visible restriction',
+      };
     }
+
+    const field = await probeComposer(page);
+    lastState = field.state;
+    let element = field.handle;
+    if (!element) {
+      for (const selector of firstContact) {
+        const candidates = await page.$$(selector).catch(() => []);
+        for (const el of candidates) {
+          if (await el.isVisible().catch(() => false)) { element = el; break; }
+        }
+        if (element) break;
+      }
+    }
+    if (element) {
+      if (target && !await verifySmsReply(page, element, target)) {
+        observe('sms_identity_changed');
+        return { found: false, reason: 'identity-changed' };
+      }
+      if (extended) observe('composer_late');
+      observe('composer_ready');
+      logger.info(field.handle ? '[SMS_LINE_COMPOSER_FOUND]' : '[SMS_LINE_FIRST_CONTACT_DETECTED]');
+      return { found: true, element, selector: field.selector, type: field.handle ? 'textarea' : 'firstContact' };
+    }
+
     if (Date.now() >= deadline) {
       if (extended) break;
       const loading = await page.evaluate(() =>
@@ -1455,152 +1442,99 @@ async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000) {
           '[aria-busy="true"], [role="progressbar"], [data-testid*="loading"]'
         )).some(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible')
       ).catch(() => false);
-      if (!loading) break;
+      if (!loading && lastState !== 'disabled') break;
       extended = true;
       observe('composer_extended');
       deadline = Date.now() + 4000;
     }
-    const field = await probeComposer(page);
-    lastState = field.state;
-    if (field.handle) {
-      if (extended) observe('composer_late');
-      observe('composer_ready');
-      logger.info(`[SMS_LINE_COMPOSER_FOUND] selector="${field.selector}"`);
-      return { found: true, element: field.handle, selector: field.selector, type: 'textarea' };
-    }
-    // Check for first-contact UI (premade cards / Chat Starter) before timing out.
-    for (const sel of FIRST_CONTACT_SELECTORS) {
-      try {
-        const el = await page.$(sel);
-        if (el) {
-          const visible = await el.isVisible().catch(() => false);
-          if (visible) {
-            if (extended) observe('composer_late');
-            logger.info(`[SMS_LINE_FIRST_CONTACT_DETECTED] selector="${sel}"`);
-            return { found: true, element: el, type: 'firstContact' };
-          }
-        }
-      } catch { /* non-fatal */ }
-    }
-    await page.waitForTimeout(INTERVAL);
+    await page.waitForTimeout(200);
   }
 
   observe('composer_' + lastState);
   observe('composer_timeout');
-  logger.warn('[SMS_LINE_COMPOSER_TIMEOUT] composer did not appear within timeout');
-  logger.warn('[SMS_LINE_COMPOSER_NOT_FOUND] will attempt back-navigation');
-  const cooldownCheck = await detectSmsBlockedOrCooldownState(page, 'composer-timeout');
-  // `kind` must be carried out with `blocked`. Returning only the boolean made
-  // every composer-timeout block look like a cooldown to the callers, so a line
-  // the detector had positively identified as DNC was counted as
-  // "recently messaged" — still a skip, but the wrong reason in the run summary.
-  return {
-    found: false,
-    reason: 'timeout',
-    blockedByRecentContact: cooldownCheck.blocked,
-    blockKind: cooldownCheck.kind ?? 'none',
-    blockDetails: cooldownCheck.details ?? '',
-  };
+  observe('sms_no_composer');
+  logger.warn('[SMS_LINE_COMPOSER_TIMEOUT] dispatched without a composer or restriction');
+  return { found: false, reason: 'timeout', blockedByRecentContact: false, blockKind: 'none' };
 }
 
-/**
- * After a failed SMS line attempt, navigate back to the account profile
- * where the SMS line buttons are visible.
- *
- * Strategy:
- *   1. page.goBack() — most SPAs push history on navigation
- *   2. Wait for SMS buttons to re-appear (3 s)
- *   3. If goBack() fails or no buttons appear, try returnToListButton
- *
- * Returns true if SMS buttons are visible after recovery, false otherwise.
- */
-async function navigateBackToAccountProfile(page) {
-  logger.info('[SMS_LINES_DISAPPEARED] attempting back-navigation to restore account profile');
-
-  // Strategy 1: browser back (works when SPA pushed history)
+// A bare /accounts or /t/conversations route is shared between clients. It
+// cannot establish ownership, nor is it a safe target for direct recovery.
+function smsRouteAccount(href) {
   try {
-    await page.goBack({ timeout: 4000, waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(500);
-  } catch { /* goBack may fail or time out — continue to fallback */ }
-
-  // Check if SMS buttons are back
-  const afterBack = await page.$$(SELECTORS.smsButton);
-  if (afterBack.length > 0) {
-    logger.info('[SMS_LINES_RESTORED] back navigation restored account profile');
-    return true;
-  }
-
-  // Strategy 2: click back / breadcrumb in profile header
-  const returnEl = await page.$(SELECTORS.returnToListButton).catch(() => null);
-  if (returnEl) {
-    try {
-      await returnEl.click();
-      await page.waitForTimeout(500);
-      const after2 = await page.$$(SELECTORS.smsButton);
-      if (after2.length > 0) {
-        logger.info('[SMS_LINES_RESTORED] returnToList click restored account profile');
-        return true;
-      }
-    } catch { /* ignore */ }
-  }
-
-  logger.warn('[SMS_LINES_STILL_MISSING] could not restore account profile view');
-  return false;
-}
-
-/**
- * Restore the account profile page using multiple strategies and re-query
- * enabled SMS buttons. Returns the enabled button array (may be empty on
- * total failure, which causes the caller's line loop to exit naturally).
- *
- * Strategies (A → B → C):
- *   A. page.goBack()
- *   B. page.goto(accountProfileUrl) — direct URL navigation
- *   C. click returnToListButton breadcrumb
- */
-async function restoreProfileAndRequerySmsLines(page, accountProfileUrl) {
-  logger.info('[SMS_LINE_PROFILE_RESTORE_START]');
-
-  // Strategy A: browser back
-  try {
-    await page.goBack({ timeout: 4000, waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(500);
-    const btns = await page.$$(SELECTORS.smsButton);
-    if (btns.length > 0) {
-      logger.info('[SMS_LINE_PROFILE_RESTORE_SUCCESS] method=goBack');
-      return await querySmsLinesGlobally(page);
+    const url = new URL(href);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return '';
+    if (config.accountsUrl && url.origin !== new URL(config.accountsUrl).origin) return '';
+    // The status-list client href is also /accounts?client=<id>. Never accept
+    // the same parameter from a shared conversation URL or a different origin.
+    if (config.accountsUrl && url.pathname === '/accounts' && !url.hash && url.searchParams.size === 1) {
+      const client = url.searchParams.get('client');
+      if (client && /^[a-z0-9_-]{1,128}$/i.test(client)) return client;
     }
-  } catch { /* continue to next strategy */ }
+    return url.pathname.match(/\/accounts\/([^/]+)(?:\/|$)/i)?.[1] ||
+      url.searchParams.get('account_id') || url.searchParams.get('accountId') || '';
+  } catch { return ''; }
+}
 
-  // Strategy B: direct URL goto using the captured profile URL
-  if (accountProfileUrl && !accountProfileUrl.startsWith('about:')) {
-    try {
-      await page.goto(accountProfileUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
-      await page.waitForTimeout(800);
-      const btns = await page.$$(SELECTORS.smsButton);
-      if (btns.length > 0) {
-        logger.info('[SMS_LINE_PROFILE_RESTORE_SUCCESS] method=gotoUrl');
-        return await querySmsLinesGlobally(page);
-      }
-    } catch { /* continue to next strategy */ }
+function sameSmsProfile(a, b) {
+  return !!a && !!b && a.url === b.url && a.account === b.account && a.contact === b.contact;
+}
+
+function bindSmsProfile(lines, intent, cardTarget) {
+  const profile = lines[0]?.profile;
+  const route = smsRouteAccount(profile?.url);
+  const intentRoute = smsRouteAccount(intent?.url);
+  const expected = intent?.account || intentRoute;
+  if (!profile || !(route || profile.account || profile.contact) ||
+      ((cardTarget?.account || cardTarget?.contact) && !sameSmsContact(cardTarget, profile)) ||
+      (intentRoute && intent.account && intentRoute !== intent.account) ||
+      (route && profile.account && route !== profile.account) ||
+      (expected && expected !== (profile.account || route)) ||
+      (intent?.contact && intent.contact !== profile.contact) ||
+      lines.some(line => !sameSmsProfile(profile, line.profile))) {
+    if (lines.length) observe('sms_identity_changed');
+    return null;
   }
+  return { profile, keys: new Set(lines.filter(l => !l.ambiguous).map(l => l.key)) };
+}
 
-  // Strategy C: returnToListButton breadcrumb / back link in profile header
-  const returnEl = await page.$(SELECTORS.returnToListButton).catch(() => null);
-  if (returnEl) {
-    try {
-      await returnEl.click();
-      await page.waitForTimeout(600);
-      const btns = await page.$$(SELECTORS.smsButton);
-      if (btns.length > 0) {
-        logger.info('[SMS_LINE_PROFILE_RESTORE_SUCCESS] method=returnButton');
-        return await querySmsLinesGlobally(page);
-      }
-    } catch { /* ignore */ }
+// Verify the profile on *every* requery. Never recover by clicking an unrelated
+// breadcrumb, an index or the first account that happens to expose SMS controls.
+async function restoredSmsControls(page, binding) {
+  if (!binding?.keys.size || binding.invalid) return [];
+  const handles = await querySmsLinesGlobally(page);
+  if (handles.some(h => !sameSmsProfile(binding.profile, smsSnapshots.get(h)?.profile))) {
+    binding.invalid = true;
+    observe('sms_identity_changed');
+    return [];
   }
+  // Leave duplicates intact until keySmsLineHandles marks both ambiguous.
+  const retained = handles.filter(h => binding.keys.has(smsSnapshots.get(h)?.key));
+  if (retained.length < handles.length) observe('sms_identity_changed');
+  return retained;
+}
 
-  logger.warn('[SMS_LINE_PROFILE_RESTORE_FAILED] all restore strategies exhausted');
-  return [];
+async function restoredFirstSmsLines(page, initialLines, clientProfileUrl) {
+  const binding = bindSmsProfile(initialLines, { url: clientProfileUrl });
+  return keySmsLineHandles(await restoredSmsControls(page, binding));
+}
+
+async function restoreProfileAndRequerySmsLines(page, binding, dispatched = true) {
+  if (!binding?.keys.size || page.isClosed()) return [];
+  logger.info('[SMS_LINE_PROFILE_RESTORE_START]');
+  try {
+    // An unactionable control never opened a conversation. Going back in that
+    // case can take us to a different client or an unrelated list altogether.
+    if (dispatched) {
+      await page.goBack({ timeout: 4000, waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(500);
+    }
+    const buttons = await restoredSmsControls(page, binding);
+    if (buttons.length) logger.info('[SMS_LINE_PROFILE_RESTORE_SUCCESS]');
+    return buttons;
+  } catch {
+    logger.warn('[SMS_LINE_PROFILE_RESTORE_FAILED]');
+    return [];
+  }
 }
 
 /**
@@ -1608,8 +1542,7 @@ async function restoreProfileAndRequerySmsLines(page, accountProfileUrl) {
  * must not fall through to a blind coordinate click.
  */
 async function clickSmsButton(page, btn) {
-  await btn.scrollIntoViewIfNeeded();
-  await openSmsControl(btn);
+  await openSmsControl(page, btn);
   logger.info('Clicked SMS line button');
   return waitForFirstAttemptMessageUiReady(page);
 }
@@ -1689,6 +1622,7 @@ async function waitForFirstAttemptMessageUiReady(page) {
     if (!isPageAlive(page)) return 'pageClosed';
 
     // PRIORITY 1: hold-on / wait-for-reply block — exit immediately, no send.
+    if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
     try {
       const blocked = await page.evaluate((patterns) => {
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
@@ -1712,7 +1646,8 @@ async function waitForFirstAttemptMessageUiReady(page) {
     } catch { /* non-fatal */ }
 
     // PRIORITY 2: Send already enabled — skip premade/Chat Starter.
-    try { if (await isSendEnabled(page)) return 'sendEnabled'; } catch { /* non-fatal */ }
+    try { if (await isSendEnabled(page)) return 'sendEnabled'; }
+    catch (err) { if (err.isRecentMessage) throw err; }
 
     // PRIORITY 3: Normal UI signals (premade cards, Chat Starter, textarea, etc.)
     for (const { signal, selector } of MESSAGE_UI_SIGNALS) {
@@ -1782,7 +1717,9 @@ async function waitForFirstAttemptMessageUiReady(page) {
  * first-contact flows (where .primary may not yet be applied) are not missed.
  */
 async function isSendEnabled(page) {
-  return (await page.evaluate(inspectSend, false).catch(() => null)) === 'ready';
+  const state = await page.evaluate(inspectSend, false).catch(() => null);
+  if (state === 'cooldown') throw new RecentMessageError();
+  return state === 'ready';
 }
 
 // ─── 1st Attempt flow helpers ─────────────────────────────────────────────────
@@ -1811,6 +1748,7 @@ async function pollSendEnabled(page, timeoutMs = 4000, intervalMs = 150, target)
   let state;
   while (Date.now() < deadline) {
     state = await page.evaluate(inspectSend, probe).catch(() => null);
+    if (state === 'cooldown') throw new RecentMessageError();
     if (state === 'scope-lost') return false;
     if (state === 'ready') return true;
     await page.waitForTimeout(intervalMs);
@@ -2086,7 +2024,7 @@ async function completeChatStarter(page, chatStarter, scope) {
  * Returns false before dispatch if the picker never became ready. Once
  * clicked, missing confirmation must stop the walk to prevent a second send.
  */
-async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDisplay) {
+async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDisplay, destination) {
   logger.info(`[EVERYONE_FIRST_CONTACT_FLOW_START] client=${clientNum} line=${lineDisplay}`);
 
   const premadeTarget = {};
@@ -2098,7 +2036,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
       optionClicked = true;
       logger.info(`[EVERYONE_FIRST_CONTACT_OPTION_CLICKED] client=${clientNum} line=${lineDisplay} method=premade`);
     }
-  } catch { /* fall through to Chat Starter */ }
+  } catch (err) { if (err.isRecentMessage) throw err; /* fall through to Chat Starter */ }
 
   if (!optionClicked) {
     try {
@@ -2107,7 +2045,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
         optionClicked = true;
         logger.info(`[EVERYONE_FIRST_CONTACT_OPTION_CLICKED] client=${clientNum} line=${lineDisplay} method=chatStarter`);
       }
-    } catch { /* both flows failed */ }
+    } catch (err) { if (err.isRecentMessage) throw err; /* both flows failed */ }
   }
 
   if (!optionClicked) {
@@ -2122,7 +2060,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
   }
   logger.info(`[EVERYONE_FIRST_CONTACT_SEND_READY] client=${clientNum} line=${lineDisplay}`);
 
-  await clickSend(page, undefined, premadeTarget);
+  await clickSend(page, undefined, premadeTarget, destination);
   logger.info(`[EVERYONE_FIRST_CONTACT_SEND_CLICKED] client=${clientNum} line=${lineDisplay}`);
 
   const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
@@ -2394,12 +2332,13 @@ async function verifyMessagePopulated(page) {
 
 // ─── Send ────────────────────────────────────────────────────────────────────
 
-async function clickSend(page, expectedText, premadeTarget) {
+async function clickSend(page, expectedText, premadeTarget, destination) {
   // Premades are chosen by Statflo. For custom messages, require the same
   // exact draft in a single, editable composer at the instant of dispatch.
   const dispatch = premadeTarget ? (premadeTarget.wizard ? premadeTarget : true) : {
     expectedText, composerSelector: COMPOSER_SELECTORS.join(', '),
   };
+  const request = destination ? { ...dispatch, premade: dispatch === true, destination } : dispatch;
   const deadline = Date.now() + 20000;
   logger.info('[SEND_BUTTON_LOOKUP_START]');
   let state;
@@ -2407,15 +2346,15 @@ async function clickSend(page, expectedText, premadeTarget) {
   do {
     try {
       checks++;
-      state = await page.evaluate(inspectSend, dispatch);
+      state = await page.evaluate(inspectSend, request);
     } catch {
       // An interrupted bridge response may have happened AFTER dispatch.
       // Never click a second time or move to another number in this case.
       state = null;
     }
+    if (state === 'cooldown') throw new RecentMessageError();
     if (state === 'scope-lost') {
-      observe('send_target_changed');
-      throw new Error('[SEND_TARGET_CHANGED] Original message panel no longer available; no click');
+      throw new SendTargetChangedError();
     }
     if (state === 'mismatch') {
       logger.warn('[COMPOSER_SIGNAL_REFRESH_MISMATCH] draft missing, ambiguous or changed; Send not clicked');
@@ -2766,7 +2705,7 @@ async function runFirstAttemptShared(page, ctx) {
   let lineNum = 0;
 
   for (let pass = 0; pass < MAX_PASSES && !flowSucceeded; pass++) {
-    const liveLines = await getEnabledSmsLines(page);
+    const liveLines = pass === 0 ? initialLines : await restoredFirstSmsLines(page, initialLines, clientProfileUrl);
     const target = liveLines.find(l => initialLines.some(initial => initial.key === l.key) && !attemptedLines.has(l.key));
 
     if (!target) {
@@ -2812,13 +2751,14 @@ async function runFirstAttemptShared(page, ctx) {
           readySignal = await clickSmsButton(page, targetButton);
           logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal}`);
         } catch (line1Err) {
+          if (line1Err.isRecentMessage) throw line1Err;
           logger.warn(`[FIRST_ATTEMPT_LINE1_RETRY_CLICK] client="${clientName}" first attempt failed (${line1Err.message}) — reloading and retrying line 1`);
           await page.goto(clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout });
           await waitForClientDetailReady(page, 'statusFilter');
           // Re-acquire the SAME line by key. The old code retried whatever
           // landed at index 0 after the reload, which could be a different
           // number entirely if the first line had dropped out of the list.
-          const retryLines = await getEnabledSmsLines(page);
+          const retryLines = await restoredFirstSmsLines(page, initialLines, clientProfileUrl);
           const retryTarget = retryLines.find(l => l.key === target.key) ?? null;
           if (!retryTarget) {
             logger.warn(`[FIRST_ATTEMPT_LINE1_FINAL_SKIP] client="${clientName}" — line ${target.key} not present after retry reload`);
@@ -2859,6 +2799,11 @@ async function runFirstAttemptShared(page, ctx) {
         throw new BrowserClosedError();
       }
 
+      if (lineErr.isRecentMessage) {
+        recordLine(lineNum, 'recently-messaged', 'recent-message-notice');
+        await reloadForNextLine(lineNum);
+        continue;
+      }
       if (lineErr.isHoldOnBlock) {
         const cls = await classifyLineState(page, ctxLabel);
         const state = ['recently-messaged', 'dnc'].includes(cls.state) ? cls.state : 'unverified-hold';
@@ -3076,7 +3021,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
     logger.info(`[EVERYONE_LINE_START] index=${lineIdx} displayLine=${lineIdx + 1} client="${clientName}" key=${lineKey}`);
 
     // Re-query lines on the current page state — no reload before line 0.
-    const freshLines  = await getEnabledSmsLines(page);
+    const freshLines = lineIdx === 0 ? initialLines : await restoredFirstSmsLines(page, initialLines, clientProfileUrl);
     const targetLine  = freshLines.find(l => l.key === lineKey);
     if (!targetLine) {
       logger.warn(`[EVERYONE_LINE_SKIPPED] index=${lineIdx} displayLine=${lineIdx + 1} reason=not-available key=${lineKey}`);
@@ -3104,12 +3049,13 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
           readySignal = await clickSmsButton(page, targetButton);
           logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal}`);
         } catch (line1Err) {
+          if (line1Err.isRecentMessage) throw line1Err;
           logger.warn(`[FIRST_ATTEMPT_LINE1_RETRY_CLICK] client="${clientName}" first attempt failed (${line1Err.message}) — reloading and retrying`);
           await navigationWithNetworkRetry(page, clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout }, 'everyone-line1-retry');
           await waitForClientDetailReady(page, 'statusFilter');
           // Retry the SAME line by key — retrying whatever landed at index 0
           // could text a different number than the one that just failed.
-          const retryLines  = await getEnabledSmsLines(page);
+          const retryLines = await restoredFirstSmsLines(page, initialLines, clientProfileUrl);
           const retryTarget = retryLines.find(l => l.key === lineKey);
           if (!retryTarget) {
             logger.warn(`[FIRST_ATTEMPT_LINE1_FINAL_SKIP] client="${clientName}" — line ${lineKey} not present after retry reload`);
@@ -3166,7 +3112,9 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
       }
 
       const ctxLabel = `everyone-${clientName}-line${lineIdx + 1}`;
-      if (lineErr.isHoldOnBlock) {
+      if (lineErr.isRecentMessage) {
+        recordLine(lineIdx + 1, 'recently-messaged', 'recent-message-notice');
+      } else if (lineErr.isHoldOnBlock) {
         const cls = await classifyLineState(page, ctxLabel);
         const state = ['recently-messaged', 'dnc'].includes(cls.state) ? cls.state : 'unverified-hold';
         logger.warn(`[FIRST_ATTEMPT_HOLD_ON_DETECTED] client="${clientName}" line=${lineIdx + 1} state=${state}`);
@@ -3241,12 +3189,17 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
  * Tries direct composer first, then sends to ALL SMS lines via View Account.
  * Returns 'messaged' if any send succeeded, 'skipped' otherwise.
  */
-async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, delayProfile, listName) {
+async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, delayProfile, listName, cardTarget) {
   logger.info(`[EVERYONE_MODE_ON] mode=next client=${clientNum}`);
   logger.info(`[EVERYONE_NEXTACTION_START] client=${clientNum} list="${listName}"`);
 
   let anySent             = false;
   let primaryHandled = false;
+  const primary = { cardTarget };
+  let directCooldown = false;
+  const directSkip = () => directCooldown
+    ? { result: 'skipped', reason: SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE }
+    : matchingMessageSkip();
   let matchingMessage = false;
   let cooldownBlockedCount = 0;    // lines skipped due to recent-contact cooldown
   let dncBlockedCount      = 0;    // lines skipped because that line is truly DNC
@@ -3260,7 +3213,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
   // ── Step 1: Try direct composer ────────────────────────────────────────────
   try {
     logger.info(`[EVERYONE_NEXTACTION_DIRECT_TRY] client=${clientNum}`);
-    const directResult = await runNextActionAttemptShared(page, clientNum, listConfig, mode, delayProfile);
+    const directResult = await runNextActionAttemptShared(page, clientNum, listConfig, mode, delayProfile, primary);
     primaryHandled = true;
     matchingMessage = directResult?.reason === SKIP_REASONS.MATCHING_MESSAGE;
     if (!matchingMessage) {
@@ -3269,21 +3222,30 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
     }
   } catch (directErr) {
     if (directErr.isUncertainSend || directErr.isDraftChanged) throw directErr;
+    if (directErr.isRecentMessage) {
+      // A restriction can disappear on navigation. Exclude this exact line
+      // under the same identity requirements as a successful direct Send.
+      primaryHandled = true;
+      directCooldown = true;
+      cooldownBlockedCount++;
+    }
     logger.info(`[EVERYONE_NEXTACTION_DIRECT_SKIP] reason=${directErr.message}`);
   }
 
   // ── Step 2: View Account → send to remaining SMS lines ────────────────────
-  // Skip line 0 when direct composer already sent to it to prevent double-message.
-  const startLineIdx = primaryHandled ? 1 : 0;
+  // The direct thread is not necessarily the first profile row. No additional
+  // sends unless we can identify and exclude that exact recipient.
+  const primaryKey = primary.destination?.number && 'tel:' + primary.destination.number;
+  if (primaryHandled && !primaryKey) {
+    observe('sms_identity_ambiguous');
+    return anySent ? 'messaged' : directSkip();
+  }
 
   try {
     await dismissOneSignalOverlay(page);
-    await clickViewAccount(page);
+    const accountIntent = await clickViewAccount(page);
     profileOpened = true;
     await page.waitForTimeout(600);
-
-    const accountProfileUrl = page.url();
-    logger.info(`[EVERYONE_NEXTACTION_PROFILE_URL] url=${accountProfileUrl}`);
 
     // Everyone Mode messages EVERY line, so the walk is driven by the list of
     // line identities captured up front rather than by array positions. After a
@@ -3292,9 +3254,22 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
     // that vanished is reported as skipped instead of silently shifting a
     // different number into its slot.
     let enabledLines   = await keySmsLineHandles(await querySmsLinesGlobally(page));
+    const smsBinding = bindSmsProfile(enabledLines, accountIntent, cardTarget);
+    if (enabledLines.length && !smsBinding) {
+      return anySent ? 'messaged' : { result: 'skipped', reason: SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
+    }
+    if (primaryHandled) {
+      const { profile } = smsBinding || {};
+      if (!sameSmsContact(primary.destination, profile) ||
+          !hasLineBoundIdentity(enabledLines) || !smsBinding.keys.has(primaryKey)) {
+        observe('sms_identity_ambiguous');
+        return anySent ? 'messaged' : directSkip();
+      }
+      enabledLines = enabledLines.filter(line => line.key !== primaryKey);
+    }
     // Same duplicate-send protection as the 1st-attempt Everyone engine: if the
     // lines cannot be told apart reliably, message only the first one.
-    detectedLines = enabledLines.length;
+    detectedLines = enabledLines.length + (directCooldown ? 1 : 0);
     const keysAreAmbiguous = enabledLines.length > 1 && !hasLineBoundIdentity(enabledLines);
     const lineKeys     = keysAreAmbiguous
       ? enabledLines.slice(0, 1).map(l => l.key)
@@ -3306,22 +3281,25 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         `messaging only line 1 of ${enabledLines.length} to rule out a duplicate send`
       );
     }
-    logger.info(`[EVERYONE_NEXTACTION_LINE_SCAN] ${totalLines} SMS line(s) found startIdx=${startLineIdx}`);
+    logger.info(`[EVERYONE_NEXTACTION_LINE_SCAN] ${totalLines} SMS line(s) found`);
+    let dispatched = false;
 
-    for (let lineIdx = startLineIdx; lineIdx < totalLines; lineIdx++) {
+    for (let lineIdx = 0; lineIdx < totalLines; lineIdx++) {
       const lineKey = lineKeys[lineIdx];
-      logger.info(`[EVERYONE_LINE_START] index=${lineIdx} displayLine=${lineIdx + 1} client=${clientNum} key=${lineKey}`);
+      logger.info(`[EVERYONE_LINE_START] index=${lineIdx} displayLine=${lineIdx + 1} client=${clientNum}`);
       logger.info(`[EVERYONE_NEXTACTION_LINE_ATTEMPT] line=${lineIdx + 1}/${totalLines} client=${clientNum}`);
       logger.info(`[SMS_LINE_CLICK_TARGET] index=${lineIdx} displayLine=${lineIdx + 1} total=${totalLines}`);
       logger.info(`[SMS_LINE_ATTEMPT_START] line=${lineIdx + 1} total=${totalLines} client=${clientNum} mode=everyone`);
 
-      if (lineIdx > startLineIdx) {
+      if (lineIdx > 0) {
         logger.info(`[EVERYONE_LINE_PROFILE_RESTORE_NEEDED] line=${lineIdx + 1}`);
         if (!isPageAlive(page)) {
           logger.warn('[PAGE_CLOSED_GRACEFUL_STOP] page closed before restore — stopping Everyone Mode');
           break;
         }
-        enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
+        enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding, dispatched));
+        dispatched = false;
+        if (!hasLineBoundIdentity(enabledLines)) break;
         logger.info(`[EVERYONE_LINE_REQUERY_READY] line=${lineIdx + 1} enabled=${enabledLines.length}`);
         await waitForEveryoneModeReady(page, `profile-restore-line${lineIdx + 1}`);
         const rateDelay = 1200 + Math.floor(Math.random() * 800);
@@ -3336,7 +3314,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         // Counted so the summary accounts for every line detected up front,
         // instead of silently reporting fewer lines than were scanned.
         unavailableLineCount++;
-        logger.warn(`[EVERYONE_LINE_SKIPPED] index=${lineIdx} displayLine=${lineIdx + 1} reason=not-available key=${lineKey}`);
+        logger.warn(`[EVERYONE_LINE_SKIPPED] index=${lineIdx} displayLine=${lineIdx + 1} reason=not-available`);
         logger.warn(`[EVERYONE_NEXTACTION_LINE_SKIP] line=${lineIdx + 1} no longer available`);
         continue;
       }
@@ -3344,11 +3322,8 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       const btn = targetLine.handle;
       logger.info(`[EVERYONE_SMS_LINE_CLICK_SAFE_START] line=${lineIdx + 1}`);
       try {
-        await btn.evaluate(el => el.scrollIntoView({ block: 'nearest', behavior: 'instant' }));
-        await safeWait(page, 150);
-        await highlightClickTarget(page, btn, 600);
-        logger.info(`[CLICK_TARGET_HIGHLIGHT] type=sms-line index=${lineIdx} displayLine=${lineIdx + 1}`);
-        await openSmsControl(btn);
+        await openSmsControl(page, btn, true);
+        dispatched = true;
         logger.info(`[EVERYONE_SMS_LINE_CLICK_SAFE_DONE] line=${lineIdx + 1}`);
         logger.info(`[EVERYONE_NEXTACTION_LINE_CLICK] line=${lineIdx + 1}`);
       } catch (clickErr) {
@@ -3362,13 +3337,17 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       // verifying by URL caused false failures (~7 s wasted restore per line).
       await safeWait(page, 600);
       const urlAfterClick = page.url();
-      if (urlAfterClick === accountProfileUrl) {
+      if (urlAfterClick === smsBinding.profile.url) {
         logger.info(`[SMS_LINE_CLICK_NO_URL_CHANGE_IGNORED] line=${lineIdx + 1} — URL unchanged; verifying by composer UI`);
       }
       logger.info(`[SMS_LINE_CLICK_VERIFY_BY_UI] line=${lineIdx + 1} — waiting for composer/first-contact UI`);
 
       logger.info(`[EVERYONE_SMS_COMPOSER_WAIT_AFTER_LINE_CLICK_START] line=${lineIdx + 1}`);
-      const composerResult = await waitForComposerAfterSmsLineClick(page, 13000);
+      const composerResult = await waitForComposerAfterSmsLineClick(page, 13000, targetLine);
+      if (composerResult.reason === 'identity-changed' || composerResult.reason === 'blocked') {
+        return anySent ? 'messaged' : { result: 'skipped', reason: composerResult.reason === 'blocked'
+          ? SKIP_REASONS.HOLD_UNVERIFIED : SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
+      }
       logger.info(`[EVERYONE_SMS_COMPOSER_WAIT_AFTER_LINE_CLICK_RESULT] line=${lineIdx + 1} found=${composerResult.found} blockedByRecentContact=${composerResult.blockedByRecentContact ?? false}`);
       if (!composerResult.found) {
         const cooldown = composerResult.blockedByRecentContact
@@ -3379,15 +3358,15 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
               kind:    composerResult.blockKind ?? 'cooldown',
               details: composerResult.blockDetails || 'detected by composer-timeout',
             }
-          : await detectSmsBlockedOrCooldownState(page, `everyone-composer-line${lineIdx + 1}`);
+          : { blocked: false };
         if (cooldown.blocked && cooldown.kind === 'dnc') {
           dncBlockedCount++;
           logger.warn(`[SMS_LINE_DNC_SKIPPED] line=${lineIdx + 1} client=${clientNum} — ${cooldown.details} — skipping this line, checking next`);
         } else if (cooldown.blocked) {
           cooldownBlockedCount++;
-          logger.warn(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineIdx + 1} client=${clientNum} — ${cooldown.details}`);
-          logger.warn(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineIdx + 1} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
-          logger.warn(`[EVERYONE_LINE_COOLDOWN_SKIPPED] line=${lineIdx + 1} client=${clientNum}`);
+          logger.info(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineIdx + 1} client=${clientNum} — ${cooldown.details}`);
+          logger.info(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineIdx + 1} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
+          logger.info(`[EVERYONE_LINE_COOLDOWN_SKIPPED] line=${lineIdx + 1} client=${clientNum}`);
         }
         if (!cooldown.blocked) {
           missingComposerCount++;
@@ -3400,7 +3379,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
 
       if (composerResult.type === 'firstContact') {
         logger.info(`[NEXTACTION_FIRST_CONTACT_CHOOSER_DETECTED] line=${lineIdx + 1} — calling sendFirstContactPremadeInEveryoneMode`);
-        const sent = await sendFirstContactPremadeInEveryoneMode(page, clientNum, lineIdx + 1);
+        const sent = await sendFirstContactPremadeInEveryoneMode(page, clientNum, lineIdx + 1, targetLine.destination);
         if (sent) {
           logger.info(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=sent mode=everyone-first-contact`);
           logger.success(`[EVERYONE_LINE_SENT] index=${lineIdx} displayLine=${lineIdx + 1} client=${clientNum}`);
@@ -3408,8 +3387,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         } else {
           missingComposerCount++;
           logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=first-contact-failed mode=everyone`);
-          logger.warn(`[NEXTACTION_PREMADE_FALLBACK_SKIPPED] line=${lineIdx + 1} — first-contact send failed; restoring profile`);
-          enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
+          logger.warn(`[NEXTACTION_PREMADE_FALLBACK_SKIPPED] line=${lineIdx + 1} — first-contact send failed`);
         }
         continue;
       }
@@ -3418,6 +3396,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         await focusAndFillComposerAfterDnc(page, listConfig.text);
         logger.info(`[EVERYONE_NEXTACTION_FILLED] line=${lineIdx + 1}`);
       } catch (fillErr) {
+        if (fillErr.isRecentMessage) { cooldownBlockedCount++; continue; }
         missingComposerCount++;
         logger.warn(`[EVERYONE_NEXTACTION_FILL_ERROR] line=${lineIdx + 1}: ${fillErr.message}`);
         continue;
@@ -3437,8 +3416,8 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
           logger.warn(`[SMS_LINE_DNC_SKIPPED] line=${lineIdx + 1} client=${clientNum} — ${cooldown.details} — skipping this line, checking next`);
         } else if (cooldown.blocked) {
           cooldownBlockedCount++;
-          logger.warn(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineIdx + 1} client=${clientNum} — ${cooldown.details}`);
-          logger.warn(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineIdx + 1} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
+          logger.info(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineIdx + 1} client=${clientNum} — ${cooldown.details}`);
+          logger.info(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineIdx + 1} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
         }
         if (!cooldown.blocked) {
           unclearSendCount++;
@@ -3455,7 +3434,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum} line=${lineIdx + 1}: last message already matches template`);
         matchingMessage = true;
       } else {
-        await clickSend(page, listConfig.text);
+        await clickSend(page, listConfig.text, undefined, targetLine.destination);
         const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
         if (confirmed) {
           logger.success(`[EVERYONE_LINE_SENT] index=${lineIdx} displayLine=${lineIdx + 1} client=${clientNum}`);
@@ -3475,24 +3454,27 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       }
     }
   } catch (fallbackErr) {
-    if (fallbackErr.isUncertainSend || fallbackErr.isDraftChanged) {
+    if (fallbackErr.isRecentMessage) {
+      cooldownBlockedCount++;
+    } else if (fallbackErr.isUncertainSend || fallbackErr.isDraftChanged) {
       if (anySent) return 'messaged';
       throw fallbackErr;
-    }
-    if (!isPageAlive(page) || fallbackErr.message?.includes('Target page, context or browser has been closed') || fallbackErr.message?.includes('Target closed')) {
+    } else if (!isPageAlive(page) || fallbackErr.message?.includes('Target page, context or browser has been closed') || fallbackErr.message?.includes('Target closed')) {
       logger.warn('[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed during Everyone Mode — stopping gracefully');
       logger.info(`[RUN_STOPPED_PAGE_CLOSED] client=${clientNum}`);
       return anySent ? 'messaged' : 'skipped';
+    } else {
+      if (!profileOpened) observe('profile_unavailable');
+      else observe('line_uncertain');
+      logger.warn(`[EVERYONE_NEXTACTION_FALLBACK_ERROR] ${fallbackErr.message}`);
     }
-    if (!profileOpened) observe('profile_unavailable');
-    else observe('line_uncertain');
-    logger.warn(`[EVERYONE_NEXTACTION_FALLBACK_ERROR] ${fallbackErr.message}`);
   }
 
   logger.info(`[EVERYONE_NEXTACTION_COMPLETE] client=${clientNum} anySent=${anySent} cooldownBlocked=${cooldownBlockedCount} dncBlocked=${dncBlockedCount} unavailable=${unavailableLineCount}`);
   logger.info(`[CLIENT_LINE_SUMMARY] client=${clientNum} mode=everyone-next dnc=${dncBlockedCount} recentlyMessaged=${cooldownBlockedCount} unavailable=${unavailableLineCount}`);
 
   if (!anySent && matchingMessage) return matchingMessageSkip();
+  if (!anySent && directCooldown && !detectedLines) return directSkip();
   if (!anySent && !profileOpened) return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
   if (!anySent && !detectedLines) return unverifiedLinesSkip();
   if (!anySent && unclearSendCount) return { result: 'skipped', reason: SKIP_REASONS.SEND_STATE_UNCERTAIN };
@@ -3526,12 +3508,12 @@ async function processClient(page, rowIndex, runConfig) {
   let clientKey  = ''; // populated in the statusFilter branch; '' for nextActionFilter
 
   try {
-    let clientHref = '';
+    let clientHref = '', selectedCard;
 
     if (navMode === 'nextActionFilter') {
       // 2nd / 3rd Attempt: clients are in the Conversations Smart Lists view.
-      // Cards are button[data-testid^="smartlist-card-"] — open the first one.
-      await openSmartListClient(page);
+      selectedCard = await openSmartListClient(page, runConfig);
+      if (!selectedCard) return 'skipped';
       // Gate: wait for the conversation/compose view to be ready before typing.
       await waitForClientDetailReady(page, 'nextActionFilter');
     } else {
@@ -3616,7 +3598,8 @@ async function processClient(page, rowIndex, runConfig) {
 
       // Focus the message textarea using the same fallback ordering as the
       // other composer paths so Mac-specific variants can be handled.
-      const { handle: textarea, selector: matchedSelector } = await findDirectComposer(page, config.defaultTimeout);
+      const { handle: textarea, selector: matchedSelector, destination } =
+        await findDirectComposer(page, config.defaultTimeout, selectedCard.target);
       logger.info(`[DIRECT_COMPOSER_FOUND] selector=${matchedSelector}`);
       await textarea.scrollIntoViewIfNeeded();
       await textarea.click();
@@ -3645,7 +3628,7 @@ async function processClient(page, rowIndex, runConfig) {
       if (isNavDupe) {
         logger.warn(`[DUPLICATE_PROTECTION] ${clientName}: skipping send — last message already matches template`);
       } else {
-        await clickSend(page, listConfig.text);
+        await clickSend(page, listConfig.text, undefined, destination);
         const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
         if (confirmed) {
           logger.success(`${clientName}: Message SENT`);
@@ -3760,6 +3743,10 @@ async function processClient(page, rowIndex, runConfig) {
       logger.warn('[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed');
       logger.warn('[RUN_STOPPED_BROWSER_CLOSED] browser was closed — marking run as stopped');
       return 'browser_closed';
+    }
+    if (err.isRecentMessage) {
+      await returnToSmartListsDirect(page, list).catch(() => {});
+      return { result: 'skipped', reason: SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE };
     }
     if (err.isHoldOnBlock) {
       logger.warn(`[FIRST_ATTEMPT_CLIENT_SKIPPED_HOLD_ON_NO_DNC] client=${rowIndex + 1} name="${clientName}"`);
@@ -3928,139 +3915,26 @@ async function runSelectorChecks(page, checks, chalk) {
 
 // ─── Dedicated nextActionFilter run path (2nd / 3rd Attempt) ─────────────────
 
-/**
- * Poll for smartlist-card buttons after Apply.
- * Returns an array of element handles (may be empty after timeout).
- *
- * Polls every 500 ms for up to totalMs milliseconds.
- * Logs the count on every attempt.
- */
-async function pollForSmartListCards(page, totalMs = 10000) {
-  const interval   = 500;
-  const maxPolls   = Math.ceil(totalMs / interval);
-
-  for (let i = 1; i <= maxPolls; i++) {
-    const cards = await page.$$(SELECTORS.smartListCard).catch(() => []);
-    logger.info(`Smart Lists cards poll ${i}/${maxPolls}: found ${cards.length}`);
-    if (cards.length > 0) return cards;
-    await page.waitForTimeout(interval);
-  }
-
-  return [];
-}
-
-/**
- * Open the first available smartlist-card.
- * Prefers button[data-testid="smartlist-card-0"]; falls back to the first
- * card in the general button[data-testid^="smartlist-card-"] set.
- */
-async function openFirstSmartListCard(page) {
-  // Try the specific card-0 selector first (most reliable).
-  let card = await page.$(SELECTORS.smartListCardFirst).catch(() => null);
-
-  if (card) {
-    logger.info('Opening first Smart Lists client via smartlist-card-0');
-  } else {
-    // Fall back to whichever card comes first in DOM order.
-    const cards = await page.$$(SELECTORS.smartListCard).catch(() => []);
-    if (cards.length === 0) {
-      throw new Error(
-        'No Smart Lists cards found when attempting to open first client.\n' +
-        `Selector: ${SELECTORS.smartListCard}`
-      );
-    }
-    card = cards[0];
-    logger.info('Opening first visible Smart Lists card');
-  }
-
-  await card.scrollIntoViewIfNeeded();
-  await card.click();
-}
-
-/**
- * Run the full 2nd / 3rd Attempt workflow for a single client.
- *
- * Called after the smartlist-card has already been clicked and the
- * conversation view is open.
- *
- * Flow:
- *   1. Focus textarea#message-input (fallback: textarea[placeholder="Write a message"])
- *   2. Type the configured direct message
- *   3. Verify Send button is enabled
- *   4. Dry: log; Live: click Send
- *   5. Return to smart list
- */
-
-/**
- * Verify the Smart Lists panel still shows filtered results.
- * If cards are gone (page drifted after View Account / back-nav), re-navigate
- * back to the correct filtered list.
- *
- * Called after every client so the loop never silently falls into Inbox or
- * an unfiltered conversation view.
- */
+// A failed light probe is not a failed customer. Recover only navigation,
+// never the previous card action. Full navigation has its own readiness gate.
 async function restoreSmartListsContextIfNeeded(page, listName) {
-  await waitForSessionTransition(page);
-  logger.info(`[SMARTLIST_RESTORE_SHARED] checking list context for "${listName}"`);
-
-  // Fast path: cards are still in the left panel — no action needed.
-  const cards = await page.$$(SELECTORS.smartListCard).catch(() => []);
-  if (cards.length > 0) {
-    logger.info('[NEXT_ACTION_SHARED_RESTORE_SUCCESS] Smart Lists panel already showing results');
-    return;
+  let snapshot = await waitForClientListReady(page, 'nextActionFilter', listName, 1800);
+  if (snapshot.state === 'unknown' && ['loading', 'unstable'].includes(snapshot.reason)) {
+    // Let an actual in-flight list update settle before reapplying the filter.
+    snapshot = await waitForClientListReady(page, 'nextActionFilter', listName, 8200);
   }
-
-  logger.info('[NEXT_ACTION_SHARED_RESTORE_SMARTLISTS] Smart Lists cards gone — attempting recovery');
-  logger.info('[SHARED_RECOVERY_PATH] entering shared restore path');
-
-  // Light recovery: Smart Lists tab still visible → click it
-  // (happens when we drifted within Conversations but the tab is still mounted)
-  try {
-    const tab = await page.$(SELECTORS.smartListsTab);
-    if (tab && await tab.isVisible().catch(() => false)) {
-      await tab.click();
-      await page.waitForTimeout(600);
-      const afterTab = await page.$$(SELECTORS.smartListCard).catch(() => []);
-      if (afterTab.length > 0) {
-        logger.info('[NEXT_ACTION_SHARED_RESTORE_SUCCESS] Smart Lists restored via tab click');
-        return;
-      }
-    }
-  } catch { /* fall through to full re-nav */ }
-
-  // Full re-navigation: Conversations → Smart Lists → filter → Apply
-  logger.info('[NEXT_ACTION_SHARED_RESTORE_SMARTLISTS] full re-navigation required');
-  await navigateToSmartList(page, listName);
-  logger.info('[NEXT_ACTION_SHARED_RESTORE_SUCCESS] Smart Lists restored via full re-navigation');
+  if (snapshot.state !== 'unknown') return snapshot;
+  logger.info('[NEXT_ACTION_SHARED_RESTORE_SMARTLISTS] verifying filtered list via full navigation');
+  const restored = await navigateToSmartList(page, listName);
+  if (!restored || restored.state === 'unknown') throw listVerificationError(restored?.reason || 'unreadable');
+  logger.info('[NEXT_ACTION_SHARED_RESTORE_SUCCESS] verified ' + restored.state);
+  return restored;
 }
 
-/**
- * Assert that the page is still in the correct Smart Lists context.
- * For nextActionFilter lists: verifies smartlist-card buttons are present.
- * Delegates recovery to restoreSmartListsContextIfNeeded if context is gone.
- *
- * Logs [LIST_ASSERT_START] and [LIST_ASSERT_SUCCESS].
- */
 async function assertCorrectListContext(page, listName) {
-  logger.info(`[LIST_ASSERT_START] asserting list context for "${listName}"`);
-  const listConfig = config.lists[listName];
-  if (!listConfig) {
-    logger.warn(`[LIST_ASSERT_START] unknown list "${listName}" — skipping assertion`);
-    return;
-  }
-  if (listConfig.navMode !== 'nextActionFilter') return; // 1st Attempt manages its own context
-
-  const cards = await page.$$(SELECTORS.smartListCard).catch(() => []);
-  if (cards.length > 0) {
-    logger.info(`[LIST_ASSERT_SUCCESS] list context verified — ${cards.length} card(s) present`);
-    return;
-  }
-
-  logger.warn(`[LIST_ASSERT_START] list context lost for "${listName}" — recovering`);
-  await restoreSmartListsContextIfNeeded(page, listName);
-  logger.info(`[LIST_ASSERT_SUCCESS] list context restored for "${listName}"`);
+  if (config.lists[listName]?.navMode !== 'nextActionFilter') return;
+  return restoreSmartListsContextIfNeeded(page, listName);
 }
-
 /**
  * Click the "View Account" link/button from a Smart Lists conversation card.
  * Tries stable selectors first; falls back to the DOM-path as a last resort.
@@ -4078,9 +3952,16 @@ async function clickViewAccount(page) {
       }
       if (ready.length > 1) break;
       if (ready.length === 1) {
+        // Keep any explicit account binding private and compare it with the
+        // live profile after navigation. The bridge's cached URL may lag a SPA.
+        const intent = await ready[0].evaluate(el => ({
+          url: el.closest('a[href]')?.href || '',
+          account: el.closest('[data-account-id]')?.getAttribute('data-account-id') || '',
+          contact: el.closest('[data-contact-id]')?.getAttribute('data-contact-id') || '',
+        }));
         if (!await activateControl(ready[0])) throw new Error('View Account is hidden, disabled or covered');
         logger.info('Clicked View Account');
-        return;
+        return intent;
       }
     }
     await page.waitForTimeout(200);
@@ -4110,17 +3991,13 @@ async function clickViewAccount(page) {
  * Recover only the captured profile. Reopening the first card in a refreshed
  * list can silently select another account.
  */
-async function performFullSmsLineRecovery(page, accountProfileUrl) {
-  if (accountProfileUrl && !accountProfileUrl.startsWith('about:')) {
-    try {
-      await page.goto(accountProfileUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
-      await page.waitForTimeout(800);
-      const btns = await querySmsLinesGlobally(page);
-      if (btns.length > 0) return btns;
-    } catch { /* ignore */ }
-  }
-
-  return [];
+async function performFullSmsLineRecovery(page, binding) {
+  if (!binding?.keys.size || binding.invalid || !smsRouteAccount(binding.profile.url)) return [];
+  try {
+    await page.goto(binding.profile.url, { waitUntil: 'domcontentloaded', timeout: 8000 });
+    await page.waitForTimeout(800);
+    return await restoredSmsControls(page, binding);
+  } catch { return []; }
 }
 
 async function dismissOneSignalOverlay(page) {
@@ -4134,7 +4011,7 @@ async function dismissOneSignalOverlay(page) {
   } catch { /* non-fatal — page may not support evaluate */ }
 }
 
-async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mode, delayProfile, listName) {
+async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mode, delayProfile, listName, cardTarget) {
   logger.info(`[NEXT_ACTION_SHARED_FALLBACK_START] listName="${listName}" client=${clientNum}`);
   logger.info('Direct-message flow blocked — opening View Account');
   await dismissOneSignalOverlay(page);
@@ -4143,8 +4020,9 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
   // screen).  In that state there is no View Account control to click.  Do
   // not turn a missing fallback control into a fatal client failure: restore
   // the list and record a safe, non-DNC skip so the run can continue.
+  let accountIntent;
   try {
-    await clickViewAccount(page);
+    accountIntent = await clickViewAccount(page);
   } catch (viewAccountErr) {
     logger.warn(
       `[NEXT_ACTION_ACCOUNT_VIEW_UNAVAILABLE] client=${clientNum} — ${viewAccountErr.message}; restoring Smart Lists and skipping safely`
@@ -4155,10 +4033,6 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
   }
   await page.waitForTimeout(600);
-
-  // Capture account profile URL immediately for reliable restoration.
-  const accountProfileUrl = page.url();
-  logger.info(`[SMS_LINE_PROFILE_URL_CAPTURED] url=${accountProfileUrl}`);
 
   let lineAttempts       = 0; // number of lines actually entered the attempt body
   let cooldownBlockedCount = 0; // lines skipped because of recent-contact cooldown
@@ -4171,6 +4045,10 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
   // ── Initial SMS line scan ─────────────────────────────────────────────────
   logger.info('[NEXT_ACTION_SHARED_SMS_SCAN] scanning SMS lines after View Account');
   let enabledLines        = await keySmsLineHandles(await querySmsLinesGlobally(page));
+  const smsBinding = bindSmsProfile(enabledLines, accountIntent, cardTarget);
+  if (enabledLines.length && !smsBinding) {
+    return { result: 'skipped', reason: SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
+  }
   const initialTotalLines = enabledLines.length;
   const initialKeys = new Set(enabledLines.map(line => line.key));
   // Lines we have SELECTED — prevents re-picking the same line and looping.
@@ -4215,7 +4093,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.info(`[SMS_LINE_ATTEMPTED_SET] attempted=${lineAttempts} total=${initialTotalLines}`);
       logger.info('[SMS_LINE_FULL_RECOVERY_START]');
 
-      enabledLines = await keySmsLineHandles(await performFullSmsLineRecovery(page, accountProfileUrl));
+      enabledLines = await keySmsLineHandles(await performFullSmsLineRecovery(page, smsBinding));
       lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
 
       if (enabledLines.length === 0) {
@@ -4236,52 +4114,38 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     attemptedKeys.add(target.key);
     lineAttempts++;
     const lineNum = lineAttempts;
-    logger.info(`[SMS_LINE_ATTEMPT] line=${lineNum} total=${initialTotalLines} key=${target.key}`);
+    logger.info(`[SMS_LINE_ATTEMPT] line=${lineNum} total=${initialTotalLines}`);
     logger.info(`[SMS_LINE_ATTEMPT_START] line=${lineNum} total=${initialTotalLines} client=${clientNum}`);
 
     // ── A. Click line button ────────────────────────────────────────────────
     const btn = target.handle;
 
-    // Log click target for diagnostics before touching anything
-    let bboxStr = '(unavailable)';
-    try {
-      const bbox = await btn.boundingBox();
-      if (bbox) bboxStr = `x=${Math.round(bbox.x)},y=${Math.round(bbox.y)},w=${Math.round(bbox.width)},h=${Math.round(bbox.height)}`;
-    } catch { /* stale handle — continue to click attempt */ }
-    logger.info(`[SMS_LINE_CLICK_TARGET] line=${lineNum} selector=${SELECTORS.smsButton} bbox=${bboxStr}`);
-
-    let clickOk = false;
+    logger.info(`[SMS_LINE_CLICK_TARGET] line=${lineNum}`);
     logger.info(`[SMS_LINE_CLICK_SAFE_START] line=${lineNum}`);
     try {
-      // Use btn.evaluate() — avoids passing the handle as a page.evaluate() argument
-      // which triggers circular-JSON serialization in the EmbeddedPage/EmbeddedKeyboard
-      // implementation (the handle's _page → keyboard → _page cycle).
-      await btn.evaluate(el => el.scrollIntoView({ block: 'nearest', behavior: 'instant' }));
-      await page.waitForTimeout(150);
-      await highlightClickTarget(page, btn, 500);
-      logger.info(`[CLICK_TARGET_HIGHLIGHT] type=sms-line displayLine=${lineNum} key=${target.key}`);
-      await openSmsControl(btn);
-      clickOk = true;
+      await openSmsControl(page, btn, true);
       // NOTE: entering the line is confirmed further down, not here. A
       // dispatched click only proves JavaScript fired an event — not that
       // Statflo opened the SMS line.
       logger.info(`[SMS_LINE_CLICK_SAFE_DONE] line=${lineNum}`);
       logger.info(`[SMS_LINE_CLICK_FIRED] line=${lineNum}`);
     } catch (clickErr) {
-      logger.warn(`[SMS_LINE_CLICK_ERROR] line=${lineNum} error="${clickErr.message}" — re-querying enabled SMS buttons`);
-      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
+      logger.warn(`[SMS_LINE_CLICK_ERROR] line=${lineNum}`);
+      if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
+      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding, false));
       lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
       logger.info(`[SMS_LINE_REQUERY_AFTER_RESTORE] total=${enabledLines.length} untried=${enabledLines.filter(l => !attemptedKeys.has(l.key)).length}`);
       continue;
     }
 
-    if (!clickOk) continue;
     await page.waitForTimeout(400);
 
     // ── B. Wait for composer ────────────────────────────────────────────────
     logger.info(`[SMS_COMPOSER_WAIT_AFTER_LINE_CLICK_START] line=${lineNum}`);
     logger.info(`[NEXT_ACTION_SHARED_COMPOSER_WAIT] waiting for composer on line ${lineNum}`);
-    const composerResult = await waitForComposerAfterSmsLineClick(page, 13000);
+    const composerResult = await waitForComposerAfterSmsLineClick(page, 13000, target);
+    if (composerResult.reason === 'identity-changed') break;
+    if (composerResult.reason === 'blocked') return { result: 'skipped', reason: SKIP_REASONS.HOLD_UNVERIFIED };
     logger.info(`[SMS_COMPOSER_WAIT_AFTER_LINE_CLICK_RESULT] line=${lineNum} found=${composerResult.found} blockedByRecentContact=${composerResult.blockedByRecentContact ?? false}`);
 
     // ── Confirm the line actually opened ────────────────────────────────────
@@ -4291,11 +4155,11 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     // neither — it is automation/UI uncertainty, and treating it as a tried
     // line let a client whose lines all silently failed to open fall through
     // to an account-wide DNC with no positive evidence of anything.
-    if (composerResult.found || composerResult.blockedByRecentContact) {
+    if (!target.ambiguous && (composerResult.found || composerResult.blockedByRecentContact)) {
       enteredKeys.add(target.key);
     } else {
       if (composerResult.reason === 'timeout') composerTimedOut = true;
-      logger.warn(`[SMS_LINE_NOT_CONFIRMED_OPEN] line=${lineNum} key=${target.key} — click dispatched but no composer and no block verdict; not counted as tried`);
+      logger.warn(`[SMS_LINE_NOT_CONFIRMED_OPEN] line=${lineNum} — insufficient evidence of a distinct open line`);
     }
 
     if (!composerResult.found) {
@@ -4309,13 +4173,14 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
         logger.warn(`[SMS_LINE_DNC_SKIPPED] line=${lineNum} client=${clientNum} — ${composerResult.blockDetails || 'detected by composer wait'} — skipping this line, checking next`);
       } else if (composerResult.blockedByRecentContact) {
         cooldownBlockedCount++;
-        logger.warn(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineNum} client=${clientNum} — recent-contact block detected by composer wait`);
-        logger.warn(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineNum} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
+        logger.info(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineNum} client=${clientNum} — recent-contact block detected by composer wait`);
+        logger.info(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineNum} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
       }
       logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineNum} result=${composerResult.blockedByRecentContact ? (composerResult.blockKind === 'dnc' ? 'dnc' : 'cooldown') : 'no-composer'}`);
       logger.warn(`[SMS_LINE_TRY_NEXT] line=${lineNum} — no composer; restoring account profile and trying next line`);
       logger.info(`[SMS_LINE_NEXT_AVAILABLE_SEARCH] line=${lineNum} looking for next enabled line after failure`);
-      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
+      if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
+      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding));
       lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
       logger.info(`[SMS_LINE_REQUERY_AFTER_RESTORE] total=${enabledLines.length} untried=${enabledLines.filter(l => !attemptedKeys.has(l.key)).length}`);
       if (enabledLines.some(l => !attemptedKeys.has(l.key))) {
@@ -4346,7 +4211,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
           logger.info(`[SMS_LINE_PREMADE_TOP_FOUND] line=${lineNum}`);
           premadeOk = true;
         }
-      } catch { /* fall through to Chat Starter */ }
+      } catch (err) { if (err.isRecentMessage) throw err; /* fall through to Chat Starter */ }
 
       if (!premadeOk) {
         try {
@@ -4355,13 +4220,14 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
             logger.info(`[SMS_LINE_PREMADE_BOTTOM_FOUND] line=${lineNum}`);
             premadeOk = true;
           }
-        } catch { /* both premade flows failed */ }
+        } catch (err) { if (err.isRecentMessage) throw err; /* both premade flows failed */ }
       }
 
       if (!premadeOk) {
         logger.warn(`[SMS_LINE_PREMADE_FLOW_FAILED] line=${lineNum} client=${clientNum} — no premade option clicked`);
-        enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
-      lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
+        if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
+        enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding));
+        lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
         logger.info(`[SMS_LINE_REQUERY_AFTER_RESTORE] total=${enabledLines.length} untried=${enabledLines.filter(l => !attemptedKeys.has(l.key)).length}`);
         composerFound = false;
         continue;
@@ -4375,8 +4241,9 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       if (!premadeSendReady) {
         logger.warn(`[SMS_LINE_PREMADE_SEND_READY] line=${lineNum} sendReady=false`);
         logger.warn(`[SMS_SEND_READY_FALSE_AFTER_SETTLE] line=${lineNum} client=${clientNum}`);
-        enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
-      lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
+        if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
+        enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding));
+        lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
         logger.info(`[SMS_LINE_REQUERY_AFTER_RESTORE] total=${enabledLines.length} untried=${enabledLines.filter(l => !attemptedKeys.has(l.key)).length}`);
         if (enabledLines.some(l => !attemptedKeys.has(l.key))) {
           logger.info(`[SMS_LINE_NEXT_AVAILABLE_FOUND] available=${enabledLines.filter(l => !attemptedKeys.has(l.key)).length}`);
@@ -4392,7 +4259,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.info(`[POST_DNC_SEND_CLICK] clicking Send (premade) on line ${lineNum}`);
       logger.info('[MODE] LIVE');
       // No duplicate-text check for premade flows — no template text to compare.
-      await clickSend(page, undefined, premadeTarget);
+      await clickSend(page, undefined, premadeTarget, target.destination);
       logger.info(`[SMS_LINE_PREMADE_SEND_SUCCESS] line=${lineNum}`);
       logger.info(`[SMS_LINE_SEND_CLICKED] line=${lineNum}`);
       const premadeConfirmed = await waitForMessageDeliveryConfirmation(page, 10000);
@@ -4420,11 +4287,13 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.info(`[NEXT_ACTION_SHARED_TEXTAREA_FILLED] message filled on line ${lineNum}`);
       logger.info(`[SMS_LINE_MESSAGE_PASTED] len=${listConfig.text?.length ?? 0} line=${lineNum}`);
     } catch (fillErr) {
+      if (fillErr.isRecentMessage) throw fillErr;
       logger.error(`[POST_DNC_FAILURE_REASON] fill failed on line ${lineNum}: ${fillErr.message}`);
       // Composer WAS found — this is an automation error, not a "no SMS lines" condition.
       // Set fillFailed so the post-loop code skips DNC and returns 'skipped' instead.
       fillFailed = true;
-      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
+      if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
+      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding));
       lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
       logger.info(`[SMS_LINE_REQUERY_AFTER_RESTORE] total=${enabledLines.length} untried=${enabledLines.filter(l => !attemptedKeys.has(l.key)).length}`);
       composerFound = false;
@@ -4451,7 +4320,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
           logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum} line=${lineNum}: skipping send — last message already matches template`);
           return matchingMessageSkip();
         } else {
-          await clickSend(page, listConfig.text);
+          await clickSend(page, listConfig.text, undefined, target.destination);
           logger.info(`[SMS_LINE_SEND_CLICKED] line=${lineNum}`);
           const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
           if (confirmed) {
@@ -4479,9 +4348,9 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
         logger.warn(`[SMS_LINE_DNC_SKIPPED] line=${lineNum} client=${clientNum} — ${cooldown.details} — skipping this line, checking next`);
       } else if (cooldown.blocked) {
         cooldownBlockedCount++;
-        logger.warn(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineNum} client=${clientNum} — ${cooldown.details}`);
-        logger.warn(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineNum} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
-        logger.warn(`[SMS_SEND_BLOCKED_COOLDOWN_DETECTED] line=${lineNum}`);
+        logger.info(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineNum} client=${clientNum} — ${cooldown.details}`);
+        logger.info(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineNum} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
+        logger.info(`[SMS_SEND_BLOCKED_COOLDOWN_DETECTED] line=${lineNum}`);
       } else {
         uncertainBlockedCount++;
         logger.warn(`[SMS_SEND_BLOCKED_SELECTOR_UNCERTAIN] line=${lineNum} — Send not enabled but no cooldown block detected`);
@@ -4491,7 +4360,8 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineNum} result=${cooldown.blocked ? 'cooldown' : 'disabled'}`);
       logger.warn(`[SMS_LINE_TRY_NEXT] line=${lineNum} — Send blocked (cooldown/too-soon) — trying next line`);
       logger.info(`[SMS_LINE_NEXT_AVAILABLE_SEARCH] line=${lineNum} looking for next enabled line after send-blocked`);
-      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
+      if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
+      enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding));
       lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
       logger.info(`[SMS_LINE_REQUERY_AFTER_RESTORE] total=${enabledLines.length} untried=${enabledLines.filter(l => !attemptedKeys.has(l.key)).length}`);
       if (enabledLines.some(l => !attemptedKeys.has(l.key))) {
@@ -4511,7 +4381,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum} line=${lineNum}: skipping send — last message already matches template`);
       return matchingMessageSkip();
     } else {
-      await clickSend(page, listConfig.text);
+      await clickSend(page, listConfig.text, undefined, target.destination);
       logger.info(`[SMS_LINE_SEND_CLICKED] line=${lineNum}`);
       const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
       if (confirmed) {
@@ -4556,6 +4426,12 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
   // "attempted === detected" and let the DNC write through with neither line
   // ever opened. Ambiguous identity is refused for the same reason — tallies
   // built from colliding keys can count one physical line twice.
+  if (initialTotalLines === 1 && cooldownBlockedCount === 1 && lineAttempts === 1) {
+    // One response to one fresh click does not require proving distinctness
+    // across multiple lines. No retry or account-wide DNC is authorized.
+    await returnToList(page, listName).catch(() => {});
+    return { result: 'skipped', reason: SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE };
+  }
   if (initialTotalLines > 0 && (enteredKeys.size < initialTotalLines || lineIdentityAmbiguous)) {
     resultReason = composerTimedOut && !lineIdentityAmbiguous
       ? SKIP_REASONS.COMPOSER_TIMEOUT : SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED;
@@ -4631,6 +4507,16 @@ class DraftChangedError extends Error {
   constructor() { super(SKIP_REASONS.DRAFT_CHANGED); this.isDraftChanged = true; }
 }
 
+// Same hard non-dispatch stop as a replaced draft; never route this through
+// View Account or attempt a different line, even in Everyone mode.
+class SendTargetChangedError extends DraftChangedError {
+  constructor() {
+    super();
+    this.name = 'SEND_TARGET_CHANGED';
+    observe('send_target_changed');
+  }
+}
+
 // Sentinel error class — send was clicked but delivery unconfirmed.
 // Do NOT retry, do NOT DNC, do NOT try another line — skip client safely.
 class UncertainSendError extends Error {
@@ -4639,6 +4525,15 @@ class UncertainSendError extends Error {
 
 // Sentinel: Statflo hold-on / wait-for-reply block detected on an SMS line.
 // Skip the line/client without DNC — never counts as a failure.
+class RecentMessageError extends Error {
+  constructor() {
+    super(SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE);
+    this.isRecentMessage = true;
+    observe('sms_cooldown');
+    logger.info('[SMS_COOLDOWN_DETECTED] This line was already messaged recently.');
+  }
+}
+
 class HoldOnBlockError extends Error {
   constructor(msg = 'HOLD_ON_BLOCK') { super(msg); this.isHoldOnBlock = true; }
 }
@@ -4651,30 +4546,59 @@ class BrowserClosedError extends Error {
 
 // Bound the direct lookup before trying View Account. Record just the final
 // state, not one event per poll.
-async function findDirectComposer(page, timeoutMs = 10000) {
+async function findDirectComposer(page, timeoutMs = 10000, cardTarget) {
   const start = Date.now();
-  let field;
+  let field, wrongRecipient = false;
   do {
     field = await probeComposer(page);
     if (field.handle) {
+      const destination = await readSmsDestination(page, field.handle);
+      // A click can leave the previous thread fully interactive while the SPA
+      // loads. Wait for the selected identity before even focusing the draft.
+      if ((cardTarget?.account || cardTarget?.contact) && !sameSmsContact(cardTarget, destination)) {
+        wrongRecipient = true;
+        await page.waitForTimeout(200);
+        continue;
+      }
+      const routeAccount = smsRouteAccount(destination?.url);
+      if (!destination || (destination.account && routeAccount &&
+          destination.account !== routeAccount)) throw new SendTargetChangedError();
+      if (routeAccount && !destination.account) destination.account = routeAccount;
       observe('composer_ready');
-      return field;
+      return { ...field, destination };
+    }
+    // A restriction can replace the entire editor. Check during the wait,
+    // before a toast can disappear. Never assign the prior conversation's
+    // notice to a different card while the selected thread is still loading.
+    if (await smsNoticeKind(page) === 'cooldown') {
+      if (!cardTarget?.account && !cardTarget?.contact) throw new RecentMessageError();
+      const owner = await findReadyControl(page, [
+        '[data-testid="conversation-panel"]', '[data-testid="chat-view"]', ...SELECTORS.viewAccountLink,
+      ]);
+      const current = owner ? await readSmsDestination(page, owner)
+        : { url: await page.evaluate(() => document.location?.href).catch(() => '') || page.url() };
+      if (sameSmsContact(cardTarget, current)) throw new RecentMessageError();
+      wrongRecipient = true;
     }
     await page.waitForTimeout(200);
   } while (Date.now() - start < timeoutMs);
+  if (wrongRecipient) throw new SendTargetChangedError();
   observe('composer_' + field.state);
   const elapsed = Date.now() - start;
   logger.warn(`[DIRECT_MESSAGE_COMPOSER_NOT_FOUND_AFTER_STRONG_WAIT] waited ${elapsed}ms — falling back to View Account`);
   throw new DncFallbackNeeded();
 }
 
-async function runNextActionAttemptShared(page, clientNum, listConfig, mode, delayProfile) {
+async function runNextActionAttemptShared(page, clientNum, listConfig, mode, delayProfile, primary) {
   logger.info(`[PLATFORM_SHARED_FLOW] platform=${process.platform} attempt=2nd/3rd engine=runNextActionAttemptShared client=${clientNum}`);
   logger.info('[DIRECT_MESSAGE_FLOW_START]');
 
-  const { handle: textarea, selector: matchedSelector } = await findDirectComposer(page, 10000);
+  const { handle: textarea, selector: matchedSelector, destination } =
+    await findDirectComposer(page, 10000, primary?.cardTarget);
+  if (primary) primary.destination = destination;
   logger.info(`[DIRECT_COMPOSER_FOUND] selector=${matchedSelector}`);
 
+  if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
   await textarea.scrollIntoViewIfNeeded();
   await textarea.click();
 
@@ -4689,6 +4613,7 @@ async function runNextActionAttemptShared(page, clientNum, listConfig, mode, del
   // try the next available SMS line on this client.
   const sendReady = refreshedSendReady || await pollSendEnabled(page, 2000);
   if (!sendReady) {
+    if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
     logger.warn('Send unavailable after typing — checking the account for eligible lines');
     throw new DncFallbackNeeded();
   }
@@ -4700,7 +4625,7 @@ async function runNextActionAttemptShared(page, clientNum, listConfig, mode, del
     logger.info(`[NEXT_ACTION_SHARED_RESULT] platform=${process.platform} client=${clientNum} result=duplicate-skipped`);
     return matchingMessageSkip();
   } else {
-    await clickSend(page, listConfig.text);
+    await clickSend(page, listConfig.text, undefined, destination);
     logger.info('[DIRECT_SEND_CLICKED]');
     const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
     if (confirmed) {
@@ -4734,6 +4659,7 @@ const processNextActionClient = runNextActionAttemptShared;
  */
 async function focusAndFillComposerAfterDnc(page, messageText) {
   const { handle: textarea, selector: SELECTOR } = await findDirectComposer(page, 8000);
+  if (await smsNoticeKind(page) === 'cooldown') throw new RecentMessageError();
   if (await textarea.evaluate(el => el.isContentEditable || el.tagName === 'INPUT')) {
     if (!await refreshComposerInputSignals(page, SELECTOR, messageText)) throw new DncFallbackNeeded();
     return;
@@ -4853,6 +4779,7 @@ async function processNextActionClientAfterDnc(page, clientNum, listConfig, mode
   try {
     await focusAndFillComposerAfterDnc(page, listConfig.text);
   } catch (err) {
+    if (err.isRecentMessage) throw err;
     logger.error(`[POST_DNC_FAILURE_REASON] fill failed: ${err.message}`);
     throw new DncFallbackNeeded();
   }
@@ -4884,26 +4811,6 @@ async function processNextActionClientAfterDnc(page, clientNum, listConfig, mode
   }
 }
 
-async function confirmedEmptySmartList(page) {
-  // An empty DOM, a failed probe, and a spinner are not empty results.
-  for (let pass = 0; pass < 2; pass++) {
-    if (pass) await page.waitForTimeout(300);
-    const empty = await page.evaluate(selectors => {
-      const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility === 'visible';
-      const tab = document.querySelector(selectors.smartListsTab);
-      if (!visible(tab) || tab.getAttribute('aria-selected') !== 'true' ||
-          document.querySelector(selectors.smartListCard)) return false;
-      const panel = document.getElementById(tab.getAttribute('aria-controls'));
-      if (!visible(panel) || panel.matches('[aria-busy=true]') ||
-          panel.querySelector('[aria-busy=true], [role=progressbar]')) return false;
-      return Array.from(panel.querySelectorAll('[role=status], [data-testid*="empty"], p'))
-        .some(el => visible(el) && /^no (?:matching )?(?:results|accounts|contacts|conversations|clients)(?: found)?[.!]?$/i.test(el.innerText.trim()));
-    }, SELECTORS).catch(() => false);
-    if (!empty) return false;
-  }
-  return true;
-}
-
 /**
  * Complete run loop for nextActionFilter lists (2nd / 3rd Attempt).
  *
@@ -4923,6 +4830,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
   let lastOutcome = null;
   const maxDisplay = maxClients === Infinity ? '∞' : maxClients;
   let repeatedScans = 0;
+  runConfig.processedClients ??= new Set();
 
   logger.info(`[RUN_START] list="${runConfig.list}" target=${maxDisplay}`);
 
@@ -4938,131 +4846,81 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       break;
     }
 
+    let snapshot;
     try {
-      await waitForSessionTransition(page);
+      snapshot = await assertCorrectListContext(page, runConfig.list);
     } catch (err) {
       if (page.isClosed()) stats._browserClosed = true;
       else stats._runError = err.runReason || 'smartlist-recovery-failed-before-exhaustion';
       logger.warn('[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] Cannot verify the current Smart Lists page');
       break;
     }
-    const cards = await pollForSmartListCards(page, 10000);
-
-    logger.info(`[RUN_LOOP] list="${runConfig.list}" client=${stats.processed + 1}/${maxDisplay} cards=${cards.length} sent=${stats.messaged} dnc=${stats.dnc} skip=${stats.skipped} dupSkip=${stats.duplicateSkipped} fail=${stats.failed} consErr=${consecutiveErrors} prevOutcome=${lastOutcome ?? 'none'}`);
-
-    if (cards.length === 0) {
-      // Before declaring the list exhausted, restore Smart List context in case the page
-      // drifted to an account/profile view (e.g. after a failed/DNC navigation).
-      logger.warn('[RUN_CARDS_ZERO] cards=0 — restoring Smart List context before declaring exhausted');
-      try {
-        await restoreSmartListsContextIfNeeded(page, runConfig.list);
-      } catch (restoreErr) {
-        stats._runError = restoreErr.runReason || 'smartlist-recovery-failed-before-exhaustion';
-        logger.error(
-          `[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] could not verify Smart Lists before exhaustion — ${restoreErr.message}`,
-          restoreErr,
-        );
-        break;
-      }
-      const retryCards = await page.$$(SELECTORS.smartListCard).catch(() => []);
-      if (retryCards.length === 0) {
-        if (await confirmedEmptySmartList(page)) {
-          logger.info('[RUN_LOOP_LIST_EXHAUSTED_CONFIRMED] Smart Lists shows a stable empty state');
-        } else {
-          stats._runError = 'smartlist-exhaustion-unverified';
-          logger.warn('[SMARTLIST_EXHAUSTION_UNVERIFIED] No cards and no confirmed empty state');
-        }
-        break;
-      }
-      logger.info(`[RUN_CARDS_RECOVERED] found ${retryCards.length} card(s) after context restore — continuing`);
+    if (snapshot?.state === 'empty') {
+      logger.info('[RUN_LOOP_LIST_EXHAUSTED_CONFIRMED] Smart Lists shows a stable filtered empty state');
+      break;
     }
+    if (snapshot?.state !== 'populated') {
+      stats._runError = listVerificationError(snapshot?.reason || 'unreadable').runReason;
+      break;
+    }
+    logger.info('[RUN_LOOP] cards=' + snapshot.count + ' processed=' + stats.processed + ' sent=' + stats.messaged);
 
-    logger.info('Scanning visible Smart List cards for next unprocessed client');
-
-    // Hoisted so the catch block can add the client to processedClients on error.
     let cardClientName = '';
-
     try {
-      await assertCorrectListContext(page, runConfig.list);
-
-      // Scan ALL visible cards and pick the first one not yet processed this run.
-      const allCards = await getSmartListCards(page);
-      const cardNames = await Promise.all(
-        allCards.map(c =>
-          c.textContent()
-            .then(t => normalizeClientName(t?.split('\n')[0] || ''))
-            .catch(() => '')
-        )
-      );
-
-      logger.info(`[CLIENT_CARD_SELECTION_SCAN] visible=${allCards.length}`);
-
+      const label = listConfig.label || runConfig.list;
+      const cardNames = await readVerifiedCardNames(page, label, snapshot, runConfig.processedClients);
+      logger.info('[CLIENT_CARD_SELECTION_SCAN] visible=' + cardNames.length);
       let selectedIdx = -1;
-      for (let i = 0; i < allCards.length; i++) {
-        const n = cardNames[i];
-        if (!n) continue;
-        if (runConfig.processedClients?.has(n)) {
-          logger.info(`[CLIENT_CARD_SKIPPED_ALREADY_SEEN] index=${i} name="${n}"`);
-          logger.info(`[SESSION_CLIENT_ALREADY_SEEN] name="${n}"`);
-        } else {
-          selectedIdx = i;
-          break;
-        }
+      for (let i = 0; i < cardNames.length; i++) {
+        const name = cardNames[i];
+        if (name && !runConfig.processedClients.has(name)) { selectedIdx = i; break; }
       }
 
       if (selectedIdx < 0) {
-        // Cards can change asynchronously. Rescan without reopening any
-        // client or inferring that the entire list has been exhausted.
+        const allKnown = cardNames.length > 0 && cardNames.every(Boolean);
+        observe(allKnown ? 'list_already_seen' : 'list_card_changed');
         if (++repeatedScans <= 2) {
           await page.waitForTimeout(500);
           continue;
         }
-        const allKnown = cardNames.length > 0 && cardNames.every(Boolean);
         stats._runError = allKnown ? 'smartlist-visible-already-processed' : 'smartlist-exhaustion-unverified';
         logger.warn(allKnown
           ? '[CLIENT_ALL_VISIBLE_ALREADY_PROCESSED] No unseen visible cards after recheck; end of list not confirmed'
           : '[SMARTLIST_EXHAUSTION_UNVERIFIED] Could not identify all visible cards');
         break;
       }
-      repeatedScans = 0;
-
-      cardClientName = cardNames[selectedIdx];
-      logger.info(`[CLIENT_CARD_SELECTED] index=${selectedIdx} name="${cardClientName}"`);
-
-      // For index 0 use the reliable first-card opener; for deeper indices click
-      // the element handle directly (cards array is fresh — handles are not stale).
-      if (selectedIdx === 0) {
-        await openFirstSmartListCard(page);
-      } else {
-        try {
-          await allCards[selectedIdx].scrollIntoViewIfNeeded();
-          await allCards[selectedIdx].click();
-        } catch (cardClickErr) {
-          // Handle stale element (SPA re-rendered between scan and click)
-          logger.warn(`[CLIENT_CARD_CLICK_STALE] index=${selectedIdx} name="${cardClientName}" — ${cardClickErr.message}; retrying via fresh query`);
-          const freshCards = await getSmartListCards(page);
-          if (selectedIdx >= freshCards.length) {
-            logger.warn(`[EVERYONE_LINE_SKIPPED] index=${selectedIdx} reason=card-gone-after-stale`);
-            continue;
-          }
-          await freshCards[selectedIdx].scrollIntoViewIfNeeded();
-          await freshCards[selectedIdx].click();
-        }
+      // Electron handles are index-based. Revalidate the exact node, key,
+      // active panel and filter in the same renderer turn as the click.
+      const clicked = await clickVerifiedSmartCard(page, label, snapshot, selectedIdx, cardNames[selectedIdx]);
+      if (!clicked || clicked.aliases?.some(alias => runConfig.processedClients.has(alias))) {
+        observe('list_card_changed');
+        if (++repeatedScans <= 2) continue;
+        stats._runError = listVerificationError('card_changed').runReason;
+        break;
       }
+      repeatedScans = 0;
+      cardClientName = cardNames[selectedIdx];
+      // Remember every alias before any send can occur, even if its bridge
+      // response is lost and the list returns with a different primary key.
+      for (const alias of clicked.aliases || []) runConfig.processedClients.add(alias);
+      logger.info('[CLIENT_CARD_SELECTED] index=' + selectedIdx);
       // Short fixed pause — runNextActionAttemptShared polls the textarea itself.
       await safeWait(page, 400);
 
       let outcome;
       try {
+        if (clicked.blocked) throw new SendTargetChangedError();
         // ── Primary: direct-message flow (or Everyone Mode) ───────────────
         logger.info(`[NEXT_ACTION_SHARED_FLOW_START] client=${stats.processed + 1} list="${runConfig.list}" prevOutcome=${lastOutcome ?? 'none'}`);
         if (runConfig.everyoneMode === 'next') {
-          outcome = await runNextActionEveryoneMode(page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list);
+          outcome = await runNextActionEveryoneMode(page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list, clicked.target);
         } else {
-          outcome = await runNextActionAttemptShared(page, stats.processed + 1, listConfig, mode, delayProfile) ?? 'messaged';
+          outcome = await runNextActionAttemptShared(page, stats.processed + 1, listConfig, mode, delayProfile, { cardTarget: clicked.target }) ?? 'messaged';
         }
       } catch (innerErr) {
-        if (innerErr.isDraftChanged) {
+        if (innerErr.isRecentMessage) {
+          outcome = { result: 'skipped', reason: SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE };
+        } else if (innerErr.isDraftChanged) {
           outcome = { result: 'skipped', reason: innerErr.message };
         } else if (innerErr.isUncertainSend) {
           // Send was clicked but delivery unconfirmed — skip safely, never retry or DNC.
@@ -5070,7 +4928,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         } else if (innerErr.isDncFallback) {
           // ── Fallback: View Account → inspect lines → DNC decision ────────
           outcome = await handleNextActionMultiLineFallback(
-            page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list
+            page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list, clicked.target
           );
         } else {
           throw innerErr; // genuine error — re-throw to outer catch
@@ -5112,9 +4970,15 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       // The customer outcome is final before navigation recovery begins. A
       // confirmed send must never be reclassified as a failed customer merely
       // because Statflo's sidebar or Smart Lists page failed to reopen.
+      if (stats.processed >= maxClients) break;
       try {
-        await restoreSmartListsContextIfNeeded(page, runConfig.list);
+        const restored = await restoreSmartListsContextIfNeeded(page, runConfig.list);
+        if (restored.state === 'empty') {
+          logger.info('[RUN_LOOP_LIST_EXHAUSTED_CONFIRMED] Smart Lists shows a stable filtered empty state');
+          break;
+        }
       } catch (restoreErr) {
+        if (page.isClosed()) { stats._browserClosed = true; break; }
         stats._runError = 'smartlist-recovery-failed-after-outcome';
         if (restoreErr.runReason) stats._runError = restoreErr.runReason;
         logger.error(
@@ -5135,6 +4999,11 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         logger.info(`[RUN_STOPPED_PAGE_CLOSED] processed=${stats.processed} sent=${stats.messaged}`);
         break;
       }
+      if (err.runReason) {
+        stats._runError = err.runReason;
+        logger.warn('[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] Run interrupted before the next verified action');
+        break;
+      }
       // Remember the client on error paths too so we don't re-click it.
       if (cardClientName) {
         runConfig.processedClients?.add(cardClientName);
@@ -5142,14 +5011,15 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       }
 
       let finalOutcome = 'result=failed';
-      if (err.isUncertainSend || err.isDraftChanged) {
+      if (err.isUncertainSend || err.isDraftChanged || err.isRecentMessage) {
         // A custom draft changed or UncertainSendError escaped from handleNextActionMultiLineFallback — safe skip, not a failure.
-        if (!err.isDraftChanged) logger.warn(`[UNCERTAIN_SEND_SKIP_CLIENT] client=${stats.processed + 1}: uncertain send in fallback path — skipping safely`);
-        await restoreSmartListsContextIfNeeded(page, runConfig.list).catch(() => {});
+        if (err.isUncertainSend) logger.warn(`[UNCERTAIN_SEND_SKIP_CLIENT] client=${stats.processed + 1}: uncertain send in fallback path — skipping safely`);
+        // Record the uncertain outcome first. The next iteration owns recovery.
         stats.processed++;
         stats.skipped++;
         stats.skipReasons ??= {};
-        const reason = err.isDraftChanged ? SKIP_REASONS.DRAFT_CHANGED : SKIP_REASONS.SEND_STATE_UNCERTAIN;
+        const reason = err.isRecentMessage ? SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE :
+          err.isDraftChanged ? SKIP_REASONS.DRAFT_CHANGED : SKIP_REASONS.SEND_STATE_UNCERTAIN;
         finalOutcome = 'result=skipped reason=' + reason;
         stats.skipReasons[reason] = (stats.skipReasons[reason] ?? 0) + 1;
         logger.info(`[RUN_SKIP_REASON] reason=${reason} total=${stats.skipReasons[reason]}`);

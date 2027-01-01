@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, Copy, Download, LifeBuoy, Check } from 'lucide-react';
 import { useRouter } from 'next/navigation';
+import { runInterruption } from '@/lib/runInterruption';
 
 interface Run {
   id: string;
@@ -12,7 +13,10 @@ interface Run {
   status: string;
   sent_count: number;
   skipped_count: number;
+  skipLabel: string | null;
   failed_count: number;
+  dnc_count: number;
+  duplicate_skipped_count: number;
   raw_log_sanitized: string | null;
   app_version: string | null;
   platform: string | null;
@@ -25,7 +29,10 @@ function buildSummary(run: Run): string {
     `List: ${run.list_name ?? 'Unknown'}`,
     `Mode: ${run.mode ?? 'Unknown'}`,
     `Status: ${run.status}`,
-    `Sent: ${run.sent_count}  Skipped: ${run.skipped_count}  Failed: ${run.failed_count}`,
+    runInterruption(run)?.summary,
+    run.skipLabel,
+    `Sent: ${run.sent_count}  Skipped (incl. DNC): ${run.skipped_count}  Failed clients: ${run.failed_count}`,
+    `DNC: ${run.dnc_count}  Duplicate rows ignored: ${run.duplicate_skipped_count}`,
     run.app_version ? `App version: ${run.app_version}` : '',
     run.platform    ? `Platform: ${run.platform}` : '',
     '',
@@ -78,7 +85,7 @@ export default function RunHistory({ runs }: { runs: Run[] }) {
       app_version:       run.app_version,
       platform:          run.platform,
       summary:           buildSummary(run),
-      subject:           `StatfloBot run issue — ${run.list_name ?? 'Unknown list'} / ${run.mode ?? 'Unknown mode'}`,
+      subject:           `StatfloBot run report — ${run.list_name ?? 'Unknown list'} / ${run.mode ?? 'Unknown mode'}`,
       listName:          run.list_name,
     }));
     router.push('/support?attachRun=1');
@@ -88,7 +95,8 @@ export default function RunHistory({ runs }: { runs: Run[] }) {
     <div className="space-y-2">
       {runs.map(run => {
         const isExpanded = expandedId === run.id;
-        const hasProblem = run.failed_count > 0
+        const interruption = runInterruption(run);
+        const hasProblem = !!interruption || run.failed_count > 0
           || ['error', 'failed', 'browser_closed', 'completed_with_errors'].includes(run.status);
 
         return (
@@ -113,7 +121,9 @@ export default function RunHistory({ runs }: { runs: Run[] }) {
                 <p className="text-xs text-slate-500 mt-0.5">
                   {new Date(run.created_at).toLocaleString()}
                   {' · '}
-                  <span style={{ color: '#86efac' }}>{run.sent_count} sent</span>
+                  {interruption
+                    ? <span className="text-amber-300">{interruption.categoryLabel} · {interruption.summary}</span>
+                    : <span style={{ color: '#86efac' }}>{run.sent_count} sent</span>}
                   {run.skipped_count > 0 && (
                     <span className="text-slate-400"> · {run.skipped_count} skipped</span>
                   )}
@@ -121,6 +131,7 @@ export default function RunHistory({ runs }: { runs: Run[] }) {
                     <span style={{ color: '#f87171' }}> · {run.failed_count} failed</span>
                   )}
                 </p>
+                {run.skipLabel && <p className="text-xs text-slate-300 mt-1">{run.skipLabel}</p>}
               </div>
               {isExpanded
                 ? <ChevronUp  size={14} className="text-slate-500 shrink-0" />

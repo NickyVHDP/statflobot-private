@@ -1,5 +1,5 @@
 import { parseFeedbackDescription } from '@/lib/skipFeedback';
-import { isValidReportReference, MAX_DESCRIPTION_CHARS, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
+import { isValidReportReference, MAX_DESCRIPTION_CHARS, redactDiagnosticText } from '@/lib/supportReports';
 import type { createServiceClient } from '@/lib/supabase/server';
 
 type Run = { id: string; user_id: string; skipped_count: number };
@@ -26,7 +26,7 @@ function readObservation(report: FeedbackReport) {
   if (!observation) return null;
   return {
     answer: observation.answer,
-    note: sanitizeSupportDiagnosticText(observation.note).trim().slice(0, 1000) || null,
+    note: redactDiagnosticText(observation.note, { freeText: true, maskContact: true }).trim().slice(0, 1000) || null,
     reference: isValidReportReference(report.reference) ? report.reference.trim() : null,
     createdAt: report.created_at,
   };

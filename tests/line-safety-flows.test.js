@@ -14,7 +14,10 @@ const engine = new vm.Script(fs.readFileSync(path.join(__dirname, '../src/statfl
 // Exercise the actual client dispatchers, line discovery, identity-based walk,
 // retry/skip logic and Send boundary. Only the simulated page sees clicks. No
 // production configuration, credentials, logger, browser or network is loaded.
-async function run(list, everyone, states, { anonymous = false, direct = false, reorder = false, failRestore = false } = {}) {
+async function run(list, everyone, states, {
+  anonymous = false, direct = false, reorder = false, failRestore = false, switchProfile = false, conflictingAccount = false,
+  aliasScans, directNotice = '', directNumber = '', cardTarget,
+} = {}) {
   const first = list === '1st Attempt';
   const processedClients = new Set();
   const opened = [];
@@ -22,11 +25,13 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
   const writes = [];
   const checks = [];
   let active = -1;
+  let onProfile = false;
+  let profileUrl = 'https://example.invalid/accounts/fixture';
   let openedAt = 0;
   let refreshed = false;
   let now = 0;
   const noop = async () => {};
-  const state = () => states[direct && active < 0 ? 0 : active];
+  const state = () => states[direct && !onProfile && active < 0 ? 0 : active];
   const premade = () => state()?.startsWith('premade-');
   const blocked = () => ['dnc', 'cooldown'].includes(state());
   const config = {
@@ -70,7 +75,12 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
   };
   const textarea = {
     isConnected: true, tagName: 'TEXTAREA', value: '', ownerDocument: document,
-    getBoundingClientRect: () => ({ width: 160, height: 32 }), closest: () => null,
+    getBoundingClientRect: () => ({ width: 160, height: 32 }),
+    closest: selector => {
+      if (conflictingAccount && selector === '[data-account-id]') return { getAttribute: () => 'other' };
+      if (!onProfile && directNumber && selector === '[data-phone]') return { getAttribute: () => directNumber };
+      return null;
+    },
     matches: selector => selector.includes('textarea'), getAttribute: () => null,
   };
   const composer = {
@@ -118,12 +128,13 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
     };
   });
   const page = {
-    url: () => 'https://example.invalid/accounts/fixture', isClosed: () => false,
+    url: () => profileUrl, isClosed: () => false,
     mouse: { click: async () => opened.push('coordinate fallback') },
     waitForTimeout: async ms => { now += ms; },
     locator: () => ({ nth: () => client, count: async () => 1 }),
     goto: async () => {
       if (failRestore && sends.length) throw new Error('fixture: profile missing');
+      if (switchProfile && opened.length) profileUrl = 'https://example.invalid/accounts/other';
       active = -1;
     }, goBack: async () => { active = -1; },
     waitForSelector: async selector => (await page.$$(selector))[0] || null,
@@ -133,7 +144,8 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
       if (selector === selectors.accountDetailsButton) return [{ isVisible: async () => true }];
       if (state() === 'timeout' || (state() === 'slow' && now - openedAt < 14000)) return [];
       if (state() && !blocked() && !premade() && selector === '#message-input') return [composer];
-      if (premade() && selector === selectors.premadeCardItem[0]) return [{ isVisible: async () => true }];
+      if (premade() && selector === selectors.premadeCardItem[0]) return [{ isVisible: async () => true,
+        evaluate: async (fn, arg) => fn({ isConnected: true, ownerDocument: document, closest: () => null }, arg) }];
       if (selector === selectors.smsButton) {
         if (reorder && opened.length) return [...lines].reverse();
         // Previously attempted lines disappear from the enabled list after
@@ -144,13 +156,14 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
     },
     evaluate: async (fn, dispatch) => {
       if (fn !== readiness.inspectSend) return fn(dispatch);
+      if (state() === 'cooldown-on-poll' || (dispatch && state() === 'cooldown-at-click')) return 'cooldown';
       if (state() === 'premade-disabled') return 'disabled';
       if (state() === 'duplicate-after-refresh' && !refreshed) return 'disabled';
       if (dispatch) {
         // Simulate replacement after the last polling check, at the atomic
         // compare-and-click boundary. A mismatch must not record a click.
         if (state() === 'changed-draft') textarea.value = 'unexpected replacement';
-        if (typeof dispatch === 'object' && dispatch.expectedText !== textarea.value) return 'mismatch';
+        if (typeof dispatch === 'object' && !dispatch.premade && dispatch.expectedText !== textarea.value) return 'mismatch';
         sends.push(active);
         if (state() === 'interrupted') throw new Error('bridge interrupted after click');
       }
@@ -159,10 +172,20 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
   };
 
   Object.assign(context, {
+    waitForClientListReady: async () => ({ state: 'populated', count: 1, keys: ['fixture'] }),
+    probeSmartList: async (_page, _label, { action, key }) => {
+      const aliases = aliasScans?.[sends.length ? 1 : 0] || ['fixture'];
+      if (action === 'names') return { state: 'populated', names: [aliases[0]], aliases: [aliases] };
+      assert.equal(action, 'click');
+      assert.equal(key, aliases[0]);
+      return { state: 'clicked', aliases, target: cardTarget };
+    },
     waitForClientDetailReady: noop, waitForEveryoneModeReady: noop, highlightClickTarget: noop,
-    returnToSmartListsDirect: noop, returnToList: noop, clickViewAccount: noop,
+    returnToSmartListsDirect: noop, returnToList: noop,
+    clickViewAccount: async () => { checks.push('View Account'); onProfile = true; },
     waitForFirstAttemptMessageUiReady: async () => blocked() || state() === 'hold' ? 'holdOn' : 'sendEnabled',
     detectSmsBlockedOrCooldownState: async () => ({ blocked: blocked(), kind: state() }),
+    smsNoticeKind: async () => direct && !onProfile && directNotice ? directNotice : blocked() ? state() : '',
     runTopPremadeFlow: async () => true,
     focusAndFillComposerAfterDnc: async (page, text) => composer.fill(text),
     refreshComposerInputSignals: async () => { refreshed = true; return true; },
@@ -174,13 +197,14 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
     logDncActivity: async () => { writes.push(active); return true; },
   });
 
-  const options = { list, mode: 'live', maxClients: 1, delayProfile: 'normal',
+  const options = { list, mode: 'live', maxClients: aliasScans ? 2 : 1, delayProfile: 'normal',
     processedClients, everyoneMode: everyone ? (first ? 'first' : 'next') : null };
   let outcome;
   if (first) {
     outcome = await bot.processClient(page, 0, options);
   } else {
     const stats = await bot.runNextActionList(page, options);
+    if (aliasScans) assert.equal(stats._runError, 'smartlist-visible-already-processed');
     assert.equal(stats.processed, 1);
     assert.equal(stats.failed, 0);
     assert.equal(stats.dnc, 0);
@@ -188,15 +212,116 @@ async function run(list, everyone, states, { anonymous = false, direct = false, 
     outcome = { result: stats.messaged ? 'messaged' : 'skipped', reason: Object.keys(stats.skipReasons || {})[0] };
   }
   assert.deepEqual(writes, [], 'must never create an All Channels activity');
-  assert.equal(processedClients.size, 1, 'must not retry a processed client');
+  assert.equal(processedClients.size, aliasScans?.[0].length ?? 1, 'remember all aliases for the processed client');
   return { opened, sends, result: outcome.result ?? outcome, reason: outcome.reason, refreshed, checks };
 }
+
+test('direct cooldown with or without an editor never reopens an unidentified blocked number', async () => {
+  for (const list of ['2nd Attempt', '3rd Attempt']) {
+    for (const everyone of [false, true]) {
+      for (const state of ['eligible', 'cooldown']) {
+        const result = await run(list, everyone, [state], {
+          direct: true, directNotice: 'cooldown', cardTarget: { account: 'fixture' },
+        });
+        assert.equal(result.reason, 'SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE');
+        assert.equal(result.refreshed, false);
+        assert.deepEqual(result.checks, []);
+        assert.deepEqual(result.sends, []);
+      }
+    }
+  }
+});
+
+test('late direct cooldown does not become a successful send or trigger a profile retry', async () => {
+  for (const everyone of [false, true]) {
+    for (const state of ['cooldown-on-poll', 'cooldown-at-click']) {
+      const result = await run('2nd Attempt', everyone, [state], { direct: true });
+      assert.equal(result.reason, 'SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE');
+      assert.deepEqual(result.checks, []);
+      assert.deepEqual(result.sends, []);
+    }
+  }
+});
+
+test('a different account’s cooldown is not attributed to the selected card', async () => {
+  for (const everyone of [false, true]) {
+    for (const state of ['eligible', 'cooldown']) {
+      const result = await run('3rd Attempt', everyone, [state], {
+        direct: true, directNotice: 'cooldown', cardTarget: { account: 'other' },
+      });
+      assert.equal(result.reason, 'SKIPPED_DRAFT_CHANGED');
+      assert.deepEqual(result.checks, []);
+      assert.deepEqual(result.sends, []);
+    }
+  }
+});
+
+test('Everyone excludes a verified direct cooldown even when it disappears on View Account', async () => {
+  const options = { direct: true, directNotice: 'cooldown' };
+  // The direct thread was the second row; only the first may be attempted.
+  const other = await run('3rd Attempt', true, ['eligible', 'eligible'], { ...options, directNumber: '2025550101' });
+  assert.deepEqual(other.opened, [0]);
+  assert.deepEqual(other.sends, [0]);
+  const both = await run('3rd Attempt', true, ['eligible', 'cooldown'], { ...options, directNumber: '2025550100' });
+  assert.deepEqual(both.opened, [1]);
+  assert.deepEqual(both.sends, []);
+  assert.equal(both.reason, 'SKIPPED_ALL_LINES_RECENTLY_MESSAGED');
+});
+
+test('an interrupted Send cannot be retried when the same Smart List card changes primary key', async () => {
+  for (const everyone of [false, true]) {
+    for (const direct of [false, true]) {
+      for (const aliasScans of [
+        [['data-account-id:fixture', 'fixture'], ['fixture']],
+        [['fixture'], ['data-account-id:fixture', 'fixture']],
+        [['data-account-id:fixture', 'data-contact-id:a', 'fixture'], ['data-contact-id:a', 'new preview']],
+      ]) {
+        const result = await run('3rd Attempt', everyone, ['interrupted'], { direct, aliasScans });
+        assert.equal(result.reason, 'SKIPPED_SEND_STATE_UNCERTAIN');
+        assert.deepEqual(result.sends, [direct ? -1 : 0]);
+      }
+    }
+  }
+});
 
 test('Everyone remembers a confirmed send even if the next account view fails to load', async () => {
   const result = await run('1st Attempt', true, ['eligible', 'eligible'], { failRestore: true });
   assert.deepEqual(result.opened, [0]);
   assert.deepEqual(result.sends, [0]);
   assert.equal(result.result, 'messaged');
+});
+
+test('first-attempt restore cannot use a different account with the same remaining number', async () => {
+  for (const everyone of [false, true]) {
+    const result = await run('1st Attempt', everyone, ['dnc', 'eligible'], { switchProfile: true });
+    assert.deepEqual(result.opened, [0]);
+    assert.deepEqual(result.sends, []);
+  }
+});
+
+test('direct URL and explicit account conflict is a non-dispatch stop for both modes', async () => {
+  for (const everyone of [false, true]) {
+    const result = await run('3rd Attempt', everyone, ['eligible', 'eligible'], { direct: true, conflictingAccount: true });
+    assert.equal(result.reason, 'SKIPPED_DRAFT_CHANGED');
+    assert.deepEqual(result.sends, []);
+    assert.deepEqual(result.opened, []);
+  }
+});
+
+test('Everyone never assumes a confirmed, unidentified direct recipient was profile row zero', async () => {
+  const result = await run('3rd Attempt', true, ['eligible', 'eligible'], { direct: true });
+  assert.deepEqual(result.opened, []);
+  assert.deepEqual(result.sends, [-1], 'only the original direct send');
+  assert.equal(result.result, 'messaged');
+});
+
+test('3rd Attempt normal cannot reidentify ambiguous rows after a timeout or block', async () => {
+  for (const first of ['timeout', 'dnc']) {
+    const result = await run('3rd Attempt', false, [first, 'eligible'], { anonymous: true });
+    assert.deepEqual(result.opened, [0]);
+    assert.deepEqual(result.sends, []);
+    assert.equal(result.result, 'skipped');
+  }
 });
 
 for (const list of ['1st Attempt', '2nd Attempt', '3rd Attempt']) {

@@ -97,7 +97,7 @@ async function checkAndLockIdentity(detectedRaw, { dashboardPort, botDataDir } =
     return { allowed: false, reason: 'no-email-detected' };
   }
 
-  logger.info(`[STATFLO_IDENTITY_CHECK] raw="${detectedRaw}" key="${identityKey}" port=${dashboardPort ?? 'n/a'}`);
+  logger.info('[STATFLO_IDENTITY_CHECK]');
 
   // 1. Try dashboard server (has the JWT, can call cloud API)
   if (dashboardPort) {
@@ -111,15 +111,15 @@ async function checkAndLockIdentity(detectedRaw, { dashboardPort, botDataDir } =
       const data = await res.json().catch(() => ({}));
 
       if (res.status === 409 || data.allowed === false) {
-        logger.warn(`[STATFLO_IDENTITY_MISMATCH_BLOCKED] locked="${data.lockedKey ?? '?'}" current="${identityKey}"`);
+        logger.warn('[STATFLO_IDENTITY_MISMATCH_BLOCKED]');
         return { allowed: false, reason: data.reason ?? 'mismatch', lockedKey: data.lockedKey };
       }
 
       if (res.ok && data.allowed !== false) {
         const action = data.action ?? 'matched';
-        logger.info(`[STATFLO_IDENTITY_CHECK] server result: action=${action} lockedKey=${data.lockedKey ?? identityKey}`);
+        logger.info('[STATFLO_IDENTITY_CHECK] allowed=true');
         if (action === 'locked' || action === 'local-lock') {
-          logger.info(`[STATFLO_IDENTITY_LOCK_CREATED] username=${identityKey}`);
+          logger.info('[STATFLO_IDENTITY_LOCK_CREATED]');
         }
         writeLocalIdentity(botDataDir, detectedRaw, identityKey);
         return { allowed: true, action, lockedKey: data.lockedKey ?? identityKey };
@@ -136,16 +136,16 @@ async function checkAndLockIdentity(detectedRaw, { dashboardPort, botDataDir } =
 
   if (!localKey) {
     writeLocalIdentity(botDataDir, detectedRaw, identityKey);
-    logger.info(`[STATFLO_IDENTITY_LOCK_CREATED] username=${identityKey} (local fallback)`);
+    logger.info('[STATFLO_IDENTITY_LOCK_CREATED] source=local');
     return { allowed: true, action: 'local-lock', lockedKey: identityKey };
   }
 
   if (localKey === identityKey) {
-    logger.info(`[STATFLO_IDENTITY_CHECK] matched local key=${identityKey}`);
+    logger.info('[STATFLO_IDENTITY_CHECK] source=local allowed=true');
     return { allowed: true, action: 'local-match', lockedKey: identityKey };
   }
 
-  logger.warn(`[STATFLO_IDENTITY_MISMATCH_BLOCKED] locked="${localKey}" current="${identityKey}"`);
+  logger.warn('[STATFLO_IDENTITY_MISMATCH_BLOCKED]');
   return { allowed: false, reason: 'local-mismatch', lockedKey: localKey };
 }
 

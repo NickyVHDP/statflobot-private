@@ -110,8 +110,8 @@ export async function POST(req: NextRequest) {
 
   const { data: saved, error } = await svc.from('bot_runs').insert({
     user_id:           user.id,
-    list_name:         list_name  ? redactDiagnosticText(list_name).slice(0, 200)  : null,
-    mode:              mode       ? redactDiagnosticText(mode).slice(0, 50)        : null,
+    list_name:         list_name  ? redactDiagnosticText(list_name, { freeText: true }).slice(0, 200)  : null,
+    mode:              mode       ? redactDiagnosticText(mode, { freeText: true }).slice(0, 50)        : null,
     status:            normalizedStatus,
     sent_count:        Math.max(0, Number(sent_count)    || 0),
     skipped_count:     Math.max(0, Number(skipped_count) || 0),
@@ -120,13 +120,13 @@ export async function POST(req: NextRequest) {
     duplicate_skipped_count: Math.max(0, Number(duplicate_skipped_count) || 0),
     skip_reasons:      normalizeSkipReasons(skip_reasons),
     raw_log_sanitized: raw_log_sanitized
-      ? sanitizeSupportDiagnosticText(raw_log_sanitized).slice(0, MAX_LOG_BYTES)
+      ? sanitizeSupportDiagnosticText(raw_log_sanitized, MAX_LOG_BYTES)
       : null,
     // Current desktop builds send the version Electron is actually running.
     // Keep the body fallback only for historical clients that predate the
     // runtime-version header; never let it override a valid runtime value.
-    app_version: runtimeVersion || (app_version ? redactDiagnosticText(app_version).slice(0, 50) : null),
-    platform:    platform    ? redactDiagnosticText(platform).slice(0, 50)    : null,
+    app_version: runtimeVersion || (app_version ? redactDiagnosticText(app_version, { freeText: true }).slice(0, 50) : null),
+    platform:    platform    ? redactDiagnosticText(platform, { freeText: true }).slice(0, 50)    : null,
   }).select('id').single();
 
   if (error) {

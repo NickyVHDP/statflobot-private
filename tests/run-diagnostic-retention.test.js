@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { sanitizeLog } = require('../src/run-reporter');
+const { redactDiagnosticLine, redactDiagnosticText } = require('../src/diagnostic-privacy');
 
 function excerpt(t, entries) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statflobot-diagnostic-retention-'));
@@ -22,6 +23,61 @@ function excerpt(t, entries) {
 const successes = count => Array.from({ length: count }, (_, i) => ({
   level: 'info', msg: `[RUN_CLIENT_DONE] clientIdx=${i} result=messaged ${'x'.repeat(110)}`,
 }));
+
+test('two accepted sends keep separate ordered SMS checks and terminal evidence through historical reads and email caps', async t => {
+  const { runEvidence, runPositions } = await import('../monetization/web/lib/reliability.ts');
+  const { sanitizeSupportDiagnosticText } = await import('../monetization/web/lib/supportReports.ts');
+  const entry = msg => ({ level: 'info', msg: redactDiagnosticLine(msg) });
+  const accepted = n => [
+    '[NEXT_ACTION_SHARED_FALLBACK_START] client=' + n,
+    '[SMS_PROBE_START]', '[CONTROL_OBSERVATION] sms_dispatched',
+    '[CONTROL_OBSERVATION] sms_no_composer',
+    '[SMS_PROBE_START]', '[CONTROL_OBSERVATION] sms_dispatched',
+    '[CONTROL_OBSERVATION] composer_ready', '[SEND_BUTTON_CLICKED]',
+    '[SEND_STARTED_FAST] accepted', '[RUN_CLIENT_DONE] processed=' + n + '/∞ result=messaged',
+  ].map(entry);
+  const text = excerpt(t, [
+    ...accepted(1), ...successes(700), ...accepted(2),
+    entry('[CONTROL_OBSERVATION] list_missing_panel'),
+    entry('[STATFLO_LOGIN_USERNAME_CAPTURED] raw=PrivateAlias'),
+    entry('[EMBEDDED_ADAPTER] cachedUrl=https://fixture.invalid/auth#code=example'),
+    entry('[RUN_RESULT] status=incomplete reason=smartlist-exhaustion-unverified'),
+    ...successes(700),
+  ]);
+  const historic = text + '\n[INFO] [STATFLO_LOGIN_USERNAME_CAPTURED] raw=PrivateAlias\n' +
+    '[INFO] [RUN_LOOP] client=PrivateContact https://fixture.invalid/?session_state=example\n'.repeat(400);
+  for (const copy of [text, redactDiagnosticText(historic), sanitizeSupportDiagnosticText(historic, 3500)]) {
+    assert.doesNotMatch(copy, /PrivateAlias|PrivateContact|example|fixture\.invalid/);
+    assert.equal(runPositions(copy).groups[0].positions, '1–2');
+    const data = runEvidence(copy);
+    assert.equal(data.stop, 'smartlist-exhaustion-unverified');
+    assert.equal(data.omitted, 0);
+    const acceptedRows = data.rows.filter(row => row.label.includes('Send accepted'));
+    assert.deepEqual(acceptedRows.map(r => [r.client,r.attempt]), [[1,2],[2,2]]);
+    assert.ok(acceptedRows.every(r => /delivery not verified/.test(r.label)));
+    assert.deepEqual(data.rows.at(-1), { client:0, attempt:0, label:'No verified Smart Lists results panel' });
+  }
+  assert.equal(runEvidence(text.replace('list_missing_panel','PrivateAlias')), null);
+  assert.equal(runEvidence(text.replace('smartlist-exhaustion-unverified','PrivateAlias')), null);
+});
+
+test('ordered evidence is bounded and retains the latest stop without mislabeling DNC or missing sends', async t => {
+  const { runEvidence } = await import('../monetization/web/lib/reliability.ts');
+  const text = excerpt(t, [
+    ...Array.from({length:400}, (_,i) => ({level:'info', msg:'[CONTROL_OBSERVATION] ' + (i % 2 ? 'sms_offscreen' : 'sms_covered')})),
+    {level:'warn', msg:'[SMS_LINE_DNC_DETECTED]'},
+    {level:'warn', msg:'[DNC_WITHHELD_UNVERIFIED]'},
+    {level:'warn', msg:'[SEND_CONFIRMATION_TIMEOUT]'},
+    {level:'info', msg:'[CONTROL_OBSERVATION] list_filter_mismatch'},
+    {level:'info', msg:'[RUN_RESULT] status=incomplete reason=smartlist-exhaustion-unverified'},
+  ]);
+  const evidence = runEvidence(text);
+  assert.equal(evidence.omitted, 344);
+  assert.equal(evidence.rows.length, 60);
+  assert.deepEqual(evidence.rows.slice(-4).map(row => row.label),
+    ['Opt-out detected','DNC not logged','Send not confirmed · do not retry','Different attempt filter visible']);
+  assert.doesNotMatch(text, /dnc_saved|send_accepted/);
+});
 
 test('full-run probes survive truncation; only known aggregate counts are retained', t => {
   const text = excerpt(t, [

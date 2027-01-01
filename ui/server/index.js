@@ -472,7 +472,7 @@ let state = {
   lastDeviceReg: null,   // result of most recent registerDeviceAsync call
   lastRunLogsDir:  null, // logsDir used by the most recent bot spawn
   lastRunLogFile:  null, // exact log file path captured from bot stdout
-  lastRunStatus:   null, // 'complete' | 'stopped' | 'error'
+  lastRunStatus:   null, // 'complete' | 'stopped' | 'error' | 'incomplete' | 'sign_in_required'
   lastRunToken:       null, // JWT from most recent /api/start — used for identity lock
   lastRunUserId:      null, // authenticated account owning the active run
   lastRunBotDataDir:  null, // botDataRoot from most recent /api/start — used for identity file
@@ -500,8 +500,8 @@ function normalizeRunReportPayload(input = {}) {
     if (reasonCount > 0) skipReasons[reason] = reasonCount;
   }
   return {
-    list_name: input.list_name ? redactDiagnosticText(input.list_name).slice(0, 200) : null,
-    mode: input.mode ? redactDiagnosticText(input.mode).slice(0, 50) : null,
+    list_name: input.list_name ? redactDiagnosticText(input.list_name, { freeText: true }).slice(0, 200) : null,
+    mode: input.mode ? redactDiagnosticText(input.mode, { freeText: true }).slice(0, 50) : null,
     status: safeStatus,
     sent_count: count(input.sent_count),
     skipped_count: count(input.skipped_count),
@@ -571,6 +571,19 @@ function onDiagnosticLine(stream, consume) {
   });
 }
 
+// The bot can log a lock refusal on stderr or stdout. Surface the same
+// explanation either way, without copying login identifiers into the event.
+function notifyIdentityBlock(line) {
+  if (state.lastIdentityBlock) return;
+  const stop = line.includes('[BOT_FLOW_STOP_AFTER_LOGIN_REASON]');
+  const mismatch = line.includes('[STATFLO_IDENTITY_MISMATCH_BLOCKED]') ||
+    (stop && line.includes('identity=mismatch'));
+  if (!mismatch && !line.includes('[STATFLO_IDENTITY_UNKNOWN_BLOCKED]') &&
+      !(stop && line.includes('identity=unknown'))) return;
+  state.lastIdentityBlock = { reason: mismatch ? 'mismatch' : 'unknown', locked: null, current: null };
+  io.emit('run:identity_blocked', state.lastIdentityBlock);
+}
+
 function readLogFileSafe(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   try {
@@ -621,12 +634,12 @@ function parseStats(line) {
   // page text or the uploader's "skipped" total (which already includes DNC).
   const text = line.replace(/\x1b\[[0-9;]*m/g, '').trim()
     .replace(/^\[(?:INFO|WARN)\]\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\s+/, '');
-  const result = text.match(/^\[RUN_RESULT\] status=(completed|completed_with_errors|completed_no_sends|failed|stopped|browser_closed) reason=([a-z][a-z-]{0,79})$/);
+  const result = text.match(/^\[RUN_RESULT\] status=(completed|completed_with_errors|completed_no_sends|failed|stopped|browser_closed|incomplete|sign_in_required) reason=([a-z][a-z-]{0,79})$/);
   if (result) {
     if (state.stats.status) return false;
     state.stats.status = result[1];
     // Only expose known, customer-safe reason codes to the renderer.
-    if (result[1] === 'failed' && [
+    if (['failed', 'incomplete', 'sign_in_required'].includes(result[1]) && [
       'statflo-sign-in-required',
       'smartlist-visible-already-processed',
       'smartlist-exhaustion-unverified',
@@ -1042,7 +1055,7 @@ app.post('/api/start', async (req, res) => {
   // Helper: log to both boot log (console) AND dashboard log panel (io.emit)
   const _dashLog = (level, text) => {
     console.log(text);
-    io.emit('log', { timestamp: new Date().toISOString(), level, text });
+    io.emit('log', { timestamp: new Date().toISOString(), level, text: redactDiagnosticText(text) });
   };
 
   if (_isDesktop) {
@@ -1132,7 +1145,7 @@ app.post('/api/start', async (req, res) => {
   // ── Log exact embedded-mode env being passed to the bot subprocess ───────────
   const _spawnEnvText = `[SPAWN_ENV_DESKTOP] EMBEDDED_BROWSER_MODE=${botEnv.EMBEDDED_BROWSER_MODE ?? '(not set)'} EMBEDDED_BROWSER_WS_ENDPOINT=${botEnv.EMBEDDED_BROWSER_WS_ENDPOINT ?? '(not set)'} STATFLOBOT_DESKTOP=${botEnv.STATFLOBOT_DESKTOP ?? '(not set)'} DASHBOARD_ACCESS_VERIFIED=${botEnv.DASHBOARD_ACCESS_VERIFIED ?? '(not set)'}`;
   console.log(_spawnEnvText);
-  if (_isDesktop) io.emit('log', { timestamp: new Date().toISOString(), level: 'info', text: _spawnEnvText });
+  if (_isDesktop) io.emit('log', { timestamp: new Date().toISOString(), level: 'info', text: redactDiagnosticText(_spawnEnvText) });
 
   // ── Spawn — comprehensive diagnostics (visible in dashboard log panel) ────
   console.log(`[spawn] ── Windows/Mac parity check ──────────────────────────`);
@@ -1161,7 +1174,7 @@ app.post('/api/start', async (req, res) => {
   io.emit('log', {
     timestamp: new Date().toISOString(),
     level: 'info',
-    text: `[SPAWN] Starting bot: ${launchLine}`,
+    text: '[SPAWN] Starting bot',
   });
 
   if (_isDesktop) {
@@ -1182,7 +1195,7 @@ app.post('/api/start', async (req, res) => {
     `  RUFLO_DASHBOARD_PORT=${botEnv.RUFLO_DASHBOARD_PORT ?? '(not set)'}`,
   ].join('\n');
   console.log(_contractText);
-  io.emit('log', { timestamp: new Date().toISOString(), level: 'info', text: _contractText });
+  io.emit('log', { timestamp: new Date().toISOString(), level: 'info', text: redactDiagnosticText(_contractText) });
 
   // ── Final spawn contract assertion — last line of defence before spawn ───────
   // Verifies every required embedded var is present in botEnv.
@@ -1245,6 +1258,7 @@ app.post('/api/start', async (req, res) => {
   });
 
   state.activeProcess = child;
+  state.lastIdentityBlock = null;
 
   // Log PID immediately so we know the process actually started
   console.log(`[spawn] child pid: ${child.pid ?? '(no pid — spawn may have failed)'}`);
@@ -1267,13 +1281,10 @@ app.post('/api/start', async (req, res) => {
         // Capture the log file path the bot announces at startup.
         // Always resolve to absolute path so path-guard checks in Electron work correctly.
         if (!state.lastRunLogFile) {
-          const logFileMatch = line.match(/Log file\s*:\s*(.+\.log)/i);
+          const logFileMatch = line.match(/Log file\s*:\s*(run-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.log)$/i);
           if (logFileMatch) {
-            const _rawLogPath = logFileMatch[1].trim();
-            state.lastRunLogFile = path.isAbsolute(_rawLogPath)
-              ? _rawLogPath
-              : path.resolve(path.join(BOT_WORKING_DIR, _rawLogPath));
-            console.log(`[LOG_PATH_GUARD_ALLOWED] captured log file (resolved): ${state.lastRunLogFile}`);
+            state.lastRunLogFile = path.resolve(state.lastRunLogsDir, logFileMatch[1]);
+            console.log('[LOG_PATH_GUARD_ALLOWED] captured run log');
           }
         }
 
@@ -1288,28 +1299,7 @@ app.post('/api/start', async (req, res) => {
           io.emit('login:detected');
         }
 
-        // Detect identity mismatch — surface as error log + dedicated socket event
-        if (line.includes('[STATFLO_IDENTITY_MISMATCH_BLOCKED]')) {
-          const locked  = line.match(/locked=(\S+)/)?.[1] ?? null;
-          const current = line.match(/current=([^\s—]+)/)?.[1] ?? null;
-          state.lastIdentityBlock = { reason: 'mismatch', locked, current };
-          io.emit('log', { timestamp: new Date().toISOString(), level: 'error', text: line });
-          io.emit('run:identity_blocked', { reason: 'mismatch', locked, current, message: line });
-        } else if (line.includes('[STATFLO_IDENTITY_UNKNOWN_BLOCKED]')) {
-          const locked  = line.match(/locked=(?:"([^"]+)"|(\S+))/)?.[1] ?? line.match(/locked=(?:"([^"]+)"|(\S+))/)?.[2] ?? null;
-          state.lastIdentityBlock = { reason: 'unknown', locked, current: null };
-          io.emit('log', { timestamp: new Date().toISOString(), level: 'error', text: line });
-          io.emit('run:identity_blocked', { reason: 'unknown', locked, current: null, message: line });
-        }
-
-        // Belt-and-suspenders: also detect the explicit STOP reason line so the
-        // frontend modal fires even if the MISMATCH_BLOCKED line didn't parse.
-        if (line.includes('[BOT_FLOW_STOP_AFTER_LOGIN_REASON]') && line.includes('identity=mismatch') && !state.lastIdentityBlock) {
-          const locked  = line.match(/locked=(\S+)/)?.[1] ?? null;
-          const current = line.match(/detected=(\S+)/)?.[1] ?? null;
-          state.lastIdentityBlock = { reason: 'mismatch', locked, current };
-          io.emit('run:identity_blocked', { reason: 'mismatch', locked, current, message: line });
-        }
+        notifyIdentityBlock(line);
 
         // Count individual SMS sends for smsSent stat with dedup to handle duplicate stdout lines.
         // [EVERYONE_LINE_SENT] = one line in everyone mode; [SMS_SENT] = normal mode single send.
@@ -1340,6 +1330,7 @@ app.post('/api/start', async (req, res) => {
   onDiagnosticLine(child.stderr, line => {
       try {
         const timestamp = new Date().toISOString();
+        notifyIdentityBlock(line);
         console.error(`[stderr] ${line}`);
         io.emit('log', { timestamp, level: 'error', text: line });
         _spawnStderr.push(line);
@@ -1371,24 +1362,28 @@ app.post('/api/start', async (req, res) => {
       return;
     }
 
+    // A deliberate list stop exits nonzero. Preserve its final result across
+    // the close event and subsequent status resyncs, including its counts.
+    const interrupted = ['incomplete', 'sign_in_required'].includes(state.stats.status);
     let exitText = `Process exited — ${exitLabel}`;
-    if (code !== 0 && code !== null) {
+    if (!interrupted && code !== 0 && code !== null) {
       exitText += '. Check logs above for the startup error.';
     }
 
     io.emit('log', {
       timestamp: new Date().toISOString(),
-      level: code === 0 ? 'info' : 'error',
+      level: interrupted ? 'warn' : code === 0 ? 'info' : 'error',
       text: exitText,
     });
     state.runState = 'complete';
     state.loginState = null;
     state.activeProcess = null;
     state.pendingLaunchToken = null;
-    if (code !== 0) state.stats.status = 'failed';
-    state.lastRunStatus = state.stats.status === 'failed' ? 'error'
+    if (code !== 0 && !interrupted) state.stats.status = 'failed';
+    state.lastRunStatus = interrupted ? state.stats.status
+      : state.stats.status === 'failed' ? 'error'
       : ['stopped', 'browser_closed'].includes(state.stats.status) ? 'stopped' : 'complete';
-    if (state.lastRunStatus === 'error') {
+    if (interrupted || state.lastRunStatus === 'error') {
       writeFailureBundle(buildFailureBundle({ exitCode: code }));
     }
     // If we never captured a log file from stdout, fall back to newest in logsDir
@@ -1654,7 +1649,7 @@ async function proxyCloud(method, cloudPath, req, res) {
     };
     if (method !== 'GET' && req.body) {
       const body = cloudPath === '/api/runs/feedback' && typeof req.body.note === 'string'
-        ? { ...req.body, note: redactDiagnosticText(req.body.note) }
+        ? { ...req.body, note: redactDiagnosticText(req.body.note, { freeText: true }) }
         : req.body;
       opts.body = JSON.stringify(body);
     }
@@ -1874,7 +1869,15 @@ function getFailureBundlePath() {
 }
 
 function sanitizeFailureBundle(bundle) {
-  return JSON.parse(JSON.stringify(bundle, redactDiagnosticField));
+  const clean = JSON.parse(JSON.stringify(bundle, redactDiagnosticField));
+  // Regenerate the human-readable sections from scrubbed events and fixed
+  // wording. Never copy older prompts, paths, exception text or marker labels.
+  if (Array.isArray(bundle?.fatalMarkers)) {
+    clean.fatalMarkers = FATAL_MARKERS.filter(marker => bundle.fatalMarkers.includes(marker));
+    clean.likelyCause = classifyFailure(clean.fatalMarkers.map(marker => '[' + marker + ']').join(' '), clean);
+    clean.recommendedNextPrompt = generateDiagnosticPrompt(clean);
+  }
+  return clean;
 }
 
 function buildFailureBundle(options) {
@@ -1950,9 +1953,7 @@ function collectFailureBundle({ exitCode = null, error = null } = {}) {
       fatalMarkers,
       error,
     };
-    bundle.likelyCause              = classifyFailure(allLog, bundle);
-    bundle.recommendedNextPrompt    = generateDiagnosticPrompt(bundle);
-    _orig_console_log(`[DIAGNOSTICS_CAPTURE_SUCCESS] cause="${bundle.likelyCause}" markers=[${fatalMarkers.join(',')}] logReadError=${logReadError ?? 'none'}`);
+    _orig_console_log('[DIAGNOSTICS_CAPTURE_SUCCESS]');
     return bundle;
   } catch (e) {
     _orig_console_error(`[DIAGNOSTICS_CAPTURE_FAILED] buildFailureBundle threw: ${e.message}`);
@@ -2178,7 +2179,7 @@ function tailLog(content, maxChars = SUPPORT_LOG_MAX_CHARS) {
   const str = String(content ?? '');
   if (str.length <= maxChars) return { text: str, truncated: false };
   // Keep version and whole-run diagnostic counters even for a long support tail.
-  const header = str.match(/^\[INFO\] \[RUN_VERSION\] [^\n]*\n(?:\[INFO\] \[RUN_DIAGNOSTICS\] [^\n]*\n)?/)?.[0] ?? '';
+  const header = str.match(/^\[INFO\] \[RUN_VERSION\] [^\n]*\n(?:\[INFO\] \[RUN_(?:DIAGNOSTICS|EVIDENCE)\] [^\n]*\n){0,2}/)?.[0] ?? '';
   const notice = '…[earlier entries truncated]…\n';
   const budget = maxChars - header.length - notice.length;
   if (budget <= 0) return { text: header.slice(0, maxChars), truncated: true };
@@ -2229,7 +2230,7 @@ app.post('/api/support/report', async (req, res) => {
       ok: false, error: 'Please correct the highlighted fields.', fieldErrors, endpoint: '/api/support/report',
     });
   }
-  console.log(`[SUPPORT_FORM_SCHEMA_VALID] support report received from ${emailStr}`);
+  console.log('[SUPPORT_FORM_SCHEMA_VALID]');
 
   const selectedHistoryRunId = typeof historyRunId === 'string' && /^[0-9a-f-]{36}$/i.test(historyRunId)
     ? historyRunId
@@ -2239,7 +2240,8 @@ app.post('/api/support/report', async (req, res) => {
   const log = selectedHistoryRunId
     ? { content: null, file: `cloud-run-${selectedHistoryRunId}.txt`, available: false, reason: 'resolved privately by cloud' }
     : resolveLatestFailedLog();
-  if (log.reason) log.reason = redactDiagnosticText(log.reason);
+  const runVersion = log.available ? readRunVersion(log.content) : null;
+  if (log.reason) log.reason = redactDiagnosticText(log.reason, { freeText: true });
   if (log.content) log.content = redactDiagnosticText(log.content);
   if (log.available) {
     console.log(`[SUPPORT_REPORT_LOG_ATTACHED] logFile=${log.file ?? 'none'} lines=${log.content.split('\n').length}`);
@@ -2248,21 +2250,23 @@ app.post('/api/support/report', async (req, res) => {
   }
 
   const report = {
-    name:            redactDiagnosticText(name).trim() || null,
+    name:            redactDiagnosticText(name, { freeText: true }).trim() || null,
     contactEmail:    emailStr,
     accountEmail:    String(accountEmail ?? '').trim() || null,
-    subject:         redactDiagnosticText(subject).trim(),
-    description:     redactDiagnosticText(description).trim(),
+    subject:         redactDiagnosticText(subject, { freeText: true }).trim(),
+    description:     redactDiagnosticText(description, { freeText: true }).trim(),
     botErrorSummary: botErrorSummary ? redactDiagnosticText(botErrorSummary) : null,
-    logFile:         log.file ? path.basename(redactDiagnosticText(log.file)) : null,
+    logFile:         log.file ? redactDiagnosticText(path.basename(log.file), { freeText: true }) : null,
     logAvailable:    log.available,
     logUnavailableReason: log.reason,
-    runStatus:       redactDiagnosticText(runStatus ?? state.lastRunStatus) || null,
+    runStatus:       redactDiagnosticText(runStatus ?? state.lastRunStatus, { freeText: true }) || null,
+    runSentCount:    !selectedHistoryRunId && ['incomplete', 'sign_in_required'].includes(state.stats?.status)
+      && (!runStatus || runStatus === state.stats.status) ? state.stats.messaged : undefined,
     // Runtime truth beats a stale/missing renderer value. The attached run may
     // be older, so carry its recorded version separately instead of guessing.
     version:         normalizeAppVersion(SERVER_VERSION) || normalizeAppVersion(version) || 'unknown',
-    runVersion:      log.available ? readRunVersion(log.content) : null,
-    platform:        redactDiagnosticText(platform ?? process.platform),
+    runVersion,
+    platform:        redactDiagnosticText(platform ?? process.platform, { freeText: true }),
     timestamp:       new Date().toISOString(),
     historyRunId:    selectedHistoryRunId,
     submissionId:    typeof submissionId === 'string' ? submissionId : null,
@@ -2350,6 +2354,7 @@ app.post('/api/support/report', async (req, res) => {
       `<p><strong>Run app version:</strong> ${escapeHtml(report.runVersion || 'Unknown (not recorded in this run)')}</p>`,
       `<p><strong>Platform:</strong> ${escapeHtml(report.platform)}</p>`,
       `<p><strong>Run status:</strong> ${escapeHtml(report.runStatus ?? 'none')}</p>`,
+      ...(Number.isSafeInteger(report.runSentCount) ? [`<p>${report.runSentCount} sent; completion could not be verified.</p>`] : []),
       `<p><strong>Timestamp:</strong> ${escapeHtml(report.timestamp)}</p>`,
       `<p><strong>Log file:</strong> ${escapeHtml(report.logFile ?? 'none')}</p>`,
       '<hr/>',
@@ -2357,7 +2362,7 @@ app.post('/api/support/report', async (req, res) => {
       `<pre style="background:#f4f4f4;padding:12px;border-radius:4px;white-space:pre-wrap">${escapeHtml(report.description)}</pre>`,
       ...(report.botErrorSummary ? ['<h3>Recent bot errors</h3>',
         `<pre style="background:#f4f4f4;padding:12px;border-radius:4px;white-space:pre-wrap">${escapeHtml(report.botErrorSummary)}</pre>`] : []),
-      `<h3>Latest failed run log${logForEmail.truncated ? ' (truncated)' : ''}</h3>`,
+      `<h3>Run log${logForEmail.truncated ? ' (truncated)' : ''}</h3>`,
       `<pre style="background:#f4f4f4;padding:12px;border-radius:4px;font-size:11px;white-space:pre-wrap">${escapeHtml(logForEmail.text)}</pre>`,
     ].join('\n');
 
@@ -2521,7 +2526,7 @@ function getIdentityFile(botDataDir) {
 
 function readLocalStatfloIdentity(botDataDir) {
   const file = getIdentityFile(botDataDir);
-  console.log(`[IDENTITY_LOCK_LOAD_START] dir=${botDataDir ?? '(none)'} file=${file ?? '(none)'}`);
+  console.log('[IDENTITY_LOCK_LOAD_START]');
   if (!file) return null;
   try {
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -2529,7 +2534,7 @@ function readLocalStatfloIdentity(botDataDir) {
     const key = (data?.identityKey || data?.statfloEmail || '').trim().toLowerCase()
                   .replace(/@cellularsales\.com$/, '');
     if (key.length > 0) {
-      console.log(`[IDENTITY_LOCK_LOAD_SUCCESS] key=${key}`);
+      console.log('[IDENTITY_LOCK_LOAD_SUCCESS]');
       return key;
     }
     console.log(`[IDENTITY_LOCK_LOAD_MISSING] file exists but no valid key`);
@@ -2546,7 +2551,7 @@ function writeLocalStatfloIdentity(botDataDir, raw, identityKey) {
     console.warn(`[IDENTITY_LOCK_SAVE_START] no dir — write skipped`);
     return;
   }
-  console.log(`[IDENTITY_LOCK_SAVE_START] dir=${botDataDir} key=${identityKey}`);
+  console.log('[IDENTITY_LOCK_SAVE_START]');
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({
@@ -2554,7 +2559,7 @@ function writeLocalStatfloIdentity(botDataDir, raw, identityKey) {
       identityKey,
       lockedAt: new Date().toISOString(),
     }, null, 2), 'utf8');
-    console.log(`[IDENTITY_LOCK_SAVE_SUCCESS] key=${identityKey} → ${file}`);
+    console.log('[IDENTITY_LOCK_SAVE_SUCCESS]');
     // Verify persistence
     const readBack = (() => {
       try {
@@ -2563,7 +2568,7 @@ function writeLocalStatfloIdentity(botDataDir, raw, identityKey) {
                  .replace(/@cellularsales\.com$/, '') || null;
       } catch { return null; }
     })();
-    console.log(`[IDENTITY_LOCK_SAVE_VERIFY] readBack=${readBack ?? '(null)'}`);
+    console.log(`[IDENTITY_LOCK_SAVE_VERIFY] persisted=${readBack === identityKey}`);
   } catch (err) {
     console.warn(`[IDENTITY_LOCK_SAVE_FAILED] ${err.message}`);
   }
@@ -2587,7 +2592,7 @@ app.post('/api/internal/check-identity', async (req, res) => {
   const botDataDir = state.lastRunBotDataDir;
   const token      = state.lastRunToken;
 
-  console.log(`[IDENTITY_CHECK] key=${identityKey} raw="${raw}" botDataDir=${botDataDir ?? '(none)'} hasToken=${!!token}`);
+  console.log('[IDENTITY_CHECK]');
 
   // ── Cloud check ───────────────────────────────────────────────────────────
   if (CLOUD_API_URL && token) {
@@ -2601,16 +2606,16 @@ app.post('/api/internal/check-identity', async (req, res) => {
       const data = await cloudRes.json().catch(() => ({}));
 
       if (cloudRes.status === 409) {
-        console.log(`[IDENTITY_MISMATCH] locked=${data.lockedKey} attempted=${identityKey}`);
+        console.log('[IDENTITY_MISMATCH]');
         return res.json({ allowed: false, reason: 'mismatch', lockedKey: data.lockedKey });
       }
 
       if (cloudRes.ok) {
         const action = data.action ?? 'matched';
-        console.log(`[IDENTITY_CHECK] cloud result: action=${action} key=${identityKey}`);
+        console.log('[IDENTITY_CHECK]');
         writeLocalStatfloIdentity(botDataDir, raw, identityKey);
         if (action === 'locked') {
-          console.log(`[STATFLO_IDENTITY_LOCK_CREATED] username=${identityKey} (cloud)`);
+          console.log('[STATFLO_IDENTITY_LOCK_CREATED]');
         }
         return res.json({ allowed: true, action, lockedKey: identityKey });
       }
@@ -2626,16 +2631,16 @@ app.post('/api/internal/check-identity', async (req, res) => {
 
   if (!localKey) {
     writeLocalStatfloIdentity(botDataDir, raw, identityKey);
-    console.log(`[STATFLO_IDENTITY_LOCK_CREATED] username=${identityKey} (local fallback)`);
+    console.log('[STATFLO_IDENTITY_LOCK_CREATED]');
     return res.json({ allowed: true, action: 'local-lock', lockedKey: identityKey });
   }
 
   if (localKey === identityKey) {
-    console.log(`[IDENTITY_CHECK] local match key=${identityKey}`);
+    console.log('[IDENTITY_CHECK]');
     return res.json({ allowed: true, action: 'local-match', lockedKey: identityKey });
   }
 
-  console.log(`[IDENTITY_MISMATCH] locked=${localKey} attempted=${identityKey}`);
+  console.log('[IDENTITY_MISMATCH]');
   return res.json({ allowed: false, reason: 'local-mismatch', lockedKey: localKey });
 });
 
@@ -2649,12 +2654,11 @@ app.get('/api/identity', async (req, res) => {
 
   const userScopedDir  = getUserScopedDir(userId);
   const checkedPath    = userScopedDir ? path.join(userScopedDir, 'statflo-identity.json') : null;
-  console.log(`[IDENTITY_API_GET_START] userId=${userId ?? '(none)'} dir=${userScopedDir ?? '(none)'}`);
-  console.log(`[IDENTITY_LOCAL_PATH] ${checkedPath ?? '(none)'}`);
+  console.log('[IDENTITY_API_GET_START]');
 
   const localKey = readLocalStatfloIdentity(userScopedDir);
   if (localKey) {
-    console.log(`[IDENTITY_API_GET_RESULT] source=local key=${localKey}`);
+    console.log('[IDENTITY_API_GET_RESULT]');
     return res.json({ identityKey: localKey, source: 'local', checkedPath });
   }
 
@@ -2667,11 +2671,11 @@ app.get('/api/identity', async (req, res) => {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!r.ok) {
-      console.log(`[IDENTITY_API_GET_RESULT] source=missing (cloud ${r.status})`);
+      console.log('[IDENTITY_API_GET_RESULT]');
       return res.json({ identityKey: null, source: 'missing', checkedPath });
     }
     const data = await r.json();
-    console.log(`[IDENTITY_API_GET_RESULT] source=cloud key=${data.identityKey ?? null}`);
+    console.log('[IDENTITY_API_GET_RESULT]');
     return res.json({ identityKey: data.identityKey ?? null, source: 'cloud', checkedPath });
   } catch {
     console.log(`[IDENTITY_API_GET_RESULT] source=missing (cloud error)`);
@@ -2693,7 +2697,7 @@ app.post('/api/identity/set', async (req, res) => {
     return res.status(400).json({ error: 'Invalid Statflo username — use first.last format' });
   }
 
-  console.log(`[IDENTITY_API_SET_START] userId=${userId ?? '(none)'} raw="${raw}" key=${identityKey}`);
+  console.log('[IDENTITY_API_SET_START]');
 
   if (CLOUD_API_URL && token) {
     try {
@@ -2716,14 +2720,10 @@ app.post('/api/identity/set', async (req, res) => {
 
   const userScopedDir = getUserScopedDir(userId);
   const savedPath     = userScopedDir ? path.join(userScopedDir, 'statflo-identity.json') : null;
-  console.log(`[IDENTITY_LOCAL_PATH] ${savedPath ?? '(none)'}`);
-  console.log(`[IDENTITY_LOCK_ALLOWED_DIR] POST /api/identity/set userId=${userId ?? '(none)'} dir=${userScopedDir ?? '(none)'}`);
   writeLocalStatfloIdentity(userScopedDir, raw, identityKey);
 
   const persisted = !!readLocalStatfloIdentity(userScopedDir);
-  console.log(`[IDENTITY_LOCAL_READ_BACK] persisted=${persisted} key=${persisted ? identityKey : '(null)'}`);
-  console.log(`[IDENTITY_API_SET_RESULT] key=${identityKey} persisted=${persisted} savedPath=${savedPath ?? '(none)'}`);
-  console.log(`[IDENTITY_SET] saved identity key=${identityKey} userId=${userId}`);
+  console.log(`[IDENTITY_LOCAL_READ_BACK] persisted=${persisted}`);
   return res.json({ ok: true, identityKey, persisted, savedPath });
 });
 

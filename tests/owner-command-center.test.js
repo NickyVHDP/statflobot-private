@@ -300,7 +300,8 @@ test('the user run view shows usage, account identity and reliability signals', 
   assert.match(reviewPanel, /Failures · last 24h/);
   assert.match(reviewPanel, /the usual day/);
   assert.match(reviewPanel, /Latest version seen per user/);
-  assert.match(reviewPanel, /run\.lockedUsername \|\| run\.actorName \|\| run\.actorEmail/);
+  assert.match(reviewPanel, /run\.actorName \|\| run\.actorEmail/);
+  assert.doesNotMatch(reviewPanel, /lockedUsername/);
   assert.match(reviewPanel, /summarizeReliability/);
 });
 

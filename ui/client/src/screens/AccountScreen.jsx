@@ -601,6 +601,8 @@ export default function AccountScreen({ user, account, backendDown, onSignOut, o
                     label="Last run"
                     value={
                       lastRunStatus === 'complete' ? 'Completed' :
+                      lastRunStatus === 'incomplete' ? 'Incomplete' :
+                      lastRunStatus === 'sign_in_required' ? 'Sign-in required' :
                       lastRunStatus === 'stopped'  ? 'Stopped'   :
                       (lastRunStatus ?? '—')
                     }

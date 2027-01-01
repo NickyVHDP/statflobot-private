@@ -469,7 +469,7 @@ async function waitForManualLogin(page) {
       logger.info('[STATFLO_AUTH_PAGE_CONFIRMED] page URL is on authenticated Statflo route');
       logger.success('Login confirmed — accounts page detected');
       if (capturedLoginUsername) {
-        logger.info(`[STATFLO_LOGIN_USERNAME_CAPTURED] raw=${capturedLoginUsername}`);
+        logger.info('[STATFLO_LOGIN_USERNAME_CAPTURED]');
       }
       // Settle delay: Okta writes idToken/accessToken to localStorage AFTER the
       // final redirect lands on /accounts. Waiting here ensures detectStatfloIdentity
@@ -596,8 +596,7 @@ function pressEnterToContinue(prompt = 'Press ENTER to continue…') {
 async function detectStatfloIdentity(page) {
   if (!page || page.isClosed()) return null;
 
-  const currentUrl = page.url();
-  logger.info(`[STATFLO_IDENTITY_DETECT_URL] url=${currentUrl}`);
+  logger.info('[STATFLO_IDENTITY_DETECT_START]');
 
   // Method 1: Okta token storage in localStorage then sessionStorage.
   // Returns email (first.last@cellularsales.com) or username (first.last).
@@ -622,7 +621,7 @@ async function detectStatfloIdentity(page) {
     if (fromOkta) {
       const val = String(fromOkta).trim();
       if (val.length >= 3) {
-        logger.info(`[STATFLO_IDENTITY_DETECTED] source=okta-token-storage val=${val}`);
+        logger.info('[STATFLO_IDENTITY_DETECTED] source=storage');
         return val;
       }
     }
@@ -646,7 +645,7 @@ async function detectStatfloIdentity(page) {
       if (text.includes('@')) {
         const match = text.match(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/i);
         if (match) {
-          logger.info(`[STATFLO_IDENTITY_DETECTED] source=dom-selector sel=${sel} val=${match[0]}`);
+          logger.info('[STATFLO_IDENTITY_DETECTED] source=dom-selector');
           return match[0].toLowerCase();
         }
       }
@@ -666,13 +665,13 @@ async function detectStatfloIdentity(page) {
     if (fromText) {
       const val = String(fromText).trim().toLowerCase();
       if (val.length >= 3) {
-        logger.info(`[STATFLO_IDENTITY_DETECTED] source=page-text-scan val=${val}`);
+        logger.info('[STATFLO_IDENTITY_DETECTED] source=page-text-scan');
         return val;
       }
     }
   } catch { /* page text unavailable */ }
 
-  logger.warn(`[STATFLO_IDENTITY_DETECT_FAILED] could not extract identity from url=${currentUrl}`);
+  logger.warn('[STATFLO_IDENTITY_DETECT_FAILED]');
   return null;
 }
 

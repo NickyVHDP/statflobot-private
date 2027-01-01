@@ -72,6 +72,13 @@ function fixture(options = {}) {
     locator: () => ({ count: async () => 1, nth: () => client }),
     evaluate: async (fn, ...args) => {
       assert.ok(args.length <= 1, 'standard Playwright evaluate accepts only one serialized argument');
+      // This fixture isolates loop/seen-memory semantics; real scoped list
+      // markup and atomic card selection are tested in smartlist.chrome.js.
+      if (fn.name === 'inspectSmartList' && state.cards) {
+        if (args[0].action === 'names') return { state: 'populated', names: await Promise.all(state.cards.map(c => c.textContent())) };
+        assert.notEqual(args[0].action, 'click', 'must not reopen a processed card');
+        return { state: 'populated', reason: 'populated', revision: 1, count: state.cards.length };
+      }
       // Execute the actual DOM predicate against several distinct page states.
       const document = {
         readyState: 'complete',

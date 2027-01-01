@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
+import { runInterruption } from '@/lib/runInterruption';
 import {
   clampText,
   diagnosticRunVersion,
@@ -87,10 +88,10 @@ export async function POST(req: NextRequest) {
   }
 
   const contactEmail = String(body.contactEmail ?? body.email ?? '').trim();
-  const subject      = redactDiagnosticText(body.subject).trim();
-  const description  = redactDiagnosticText(body.description).trim();
+  const subject      = redactDiagnosticText(body.subject, { freeText: true }).trim();
+  const description  = redactDiagnosticText(body.description, { freeText: true }).trim();
   const botErrorSummary = sanitizeSupportDiagnosticText(body.botErrorSummary);
-  body = { ...body, runStatus: redactDiagnosticText(body.runStatus), platform: redactDiagnosticText(body.platform) };
+  body = { ...body, runStatus: redactDiagnosticText(body.runStatus, { freeText: true }), platform: redactDiagnosticText(body.platform, { freeText: true }) };
 
   const fieldErrors: Record<string, string> = {};
   if (!contactEmail) fieldErrors.email = 'Please enter your email address.';
@@ -122,10 +123,11 @@ export async function POST(req: NextRequest) {
   let ownedRunId: string | null = null;
   let attachedRunVersion: string | null = null;
   const historyRunId = typeof body.historyRunId === 'string' ? body.historyRunId.trim() : '';
+  let runSentCount: number | undefined = historyRunId ? undefined : body.runSentCount;
   if (historyRunId && /^[0-9a-f-]{36}$/i.test(historyRunId)) {
     const { data: run, error: runError } = await svc
       .from('bot_runs')
-      .select('id, raw_log_sanitized, app_version')
+      .select('id, raw_log_sanitized, app_version, status, sent_count')
       .eq('id', historyRunId)
       .eq('user_id', user.id)
       .maybeSingle();
@@ -133,6 +135,8 @@ export async function POST(req: NextRequest) {
     if (run?.id) {
       ownedRunId = String(run.id);
       attachedRunVersion = normalizeVersion(run.app_version);
+      body.runStatus = redactDiagnosticText(run.status, { freeText: true });
+      runSentCount = run.sent_count;
     }
     if (run?.raw_log_sanitized) {
       historyLog = String(run.raw_log_sanitized);
@@ -153,7 +157,7 @@ export async function POST(req: NextRequest) {
     const windowEnd = new Date(submittedMs + 5 * 60 * 1000).toISOString();
     let recentQuery = svc
       .from('bot_runs')
-      .select('id, created_at, raw_log_sanitized, app_version')
+      .select('id, created_at, raw_log_sanitized, app_version, status, sent_count')
       .eq('user_id', user.id)
       .gte('created_at', windowStart)
       .lte('created_at', windowEnd)
@@ -177,6 +181,8 @@ export async function POST(req: NextRequest) {
       if (nearest?.id && nearest.raw_log_sanitized) {
         ownedRunId = String(nearest.id);
         attachedRunVersion = normalizeVersion(nearest.app_version);
+        body.runStatus = redactDiagnosticText(nearest.status, { freeText: true });
+        runSentCount = nearest.sent_count;
         historyLog = String(nearest.raw_log_sanitized);
         historyLogFile = `cloud-run-${nearest.id}.txt`;
         console.log(`[SUPPORT_REPORT_RECENT_RUN_ATTACHED] ref=pending user=${user.id} run=${nearest.id}`);
@@ -188,7 +194,7 @@ export async function POST(req: NextRequest) {
     historyLog || (typeof body.logContent === 'string' ? body.logContent : ''),
   );
   const logAvailable = rawLog.length > 0;
-  const logUnavailableReason = redactDiagnosticText(body.logUnavailableReason ?? 'no log content supplied');
+  const logUnavailableReason = redactDiagnosticText(body.logUnavailableReason ?? 'no log content supplied', { freeText: true });
   const installedVersion = normalizeVersion(body.version);
   const runVersion = attachedRunVersion || diagnosticRunVersion(rawLog) ||
     (!historyRunId ? normalizeVersion(body.runVersion) : null);
@@ -207,7 +213,7 @@ export async function POST(req: NextRequest) {
       logText = rawLog;
     }
   } else {
-    logText = `latest failed logs unavailable — ${logUnavailableReason}`;
+    logText = `Run logs unavailable — ${logUnavailableReason}`;
   }
   if (logAvailable) logText = versionedSupportDiagnostics(logText, runVersion);
 
@@ -243,7 +249,7 @@ export async function POST(req: NextRequest) {
           cloudReportPersisted: true,
           providerId: null,
           logIncluded: existing.log_attached === true,
-          logUnavailableReason: redactDiagnosticText(existing.log_unavailable_reason) || null,
+          logUnavailableReason: redactDiagnosticText(existing.log_unavailable_reason, { freeText: true }) || null,
           logTruncated: false,
         });
       }
@@ -334,9 +340,10 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const interruption = runInterruption({ status: body.runStatus, sent_count: runSentCount });
   const meta: Array<[string, string]> = [
     ['Report reference', reportReference ?? 'not recorded — ticket write failed'],
-    ['Name',           redactDiagnosticText(body.name ?? 'not provided')],
+    ['Name',           redactDiagnosticText(body.name ?? 'not provided', { freeText: true })],
     ['Contact email',  contactEmail],
     ['Account email',  String(body.accountEmail ?? user.email ?? 'unknown')],
     ['Account ID',     user.id],
@@ -344,10 +351,10 @@ export async function POST(req: NextRequest) {
     ['Run app version', runVersion ?? 'Unknown (not recorded in this run)'],
     ['App version when report sent', installedVersion ?? 'unknown'],
     ['Platform / OS',  body.platform || 'unknown'],
-    ['Run status',     body.runStatus || 'none'],
+    ['Run status',     interruption ? `${interruption.categoryLabel} · ${interruption.summary}` : body.runStatus || 'none'],
     ['Log file',       safeLogReference(historyLogFile || body.logFile) || 'none'],
     ['Logs included',  logAvailable ? (logTruncated ? 'yes (truncated)' : 'yes') : `no — ${logUnavailableReason}`],
-    ['Timestamp',      redactDiagnosticText(body.timestamp ?? new Date().toISOString())],
+    ['Timestamp',      redactDiagnosticText(body.timestamp ?? new Date().toISOString(), { freeText: true })],
   ];
 
   const html = [
@@ -362,7 +369,7 @@ export async function POST(req: NextRequest) {
       ? ['<h3>Recent bot error summary</h3>',
          `<pre style="background:#fff4f4;padding:12px;border-radius:4px;white-space:pre-wrap">${escapeHtml(botErrorSummary)}</pre>`]
       : []),
-    `<h3>Latest failed run log${logTruncated ? ' (truncated)' : ''}</h3>`,
+    `<h3>Run log${logTruncated ? ' (truncated)' : ''}</h3>`,
     `<pre style="background:#f4f4f4;padding:12px;border-radius:4px;font-size:11px;white-space:pre-wrap">${escapeHtml(logText)}</pre>`,
   ].join('\n');
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Terminal, Loader2, Copy, Check, Trash2, FileText, FolderOpen } from 'lucide-react';
 import { getAccessToken } from '../lib/cloudApi.js';
+import { recentMessageLog } from '../lib/runGuidance.js';
 
 const LEVEL_STYLES = {
   success: {
@@ -28,6 +29,8 @@ const LEVEL_STYLES = {
 
 const STATUS_STYLES = {
   complete: { label: 'Complete', color: '#86efac', bg: 'rgba(134,239,172,0.1)' },
+  incomplete: { label: 'Incomplete', color: '#fbbf24', bg: 'rgba(251,191,36,0.1)' },
+  sign_in_required: { label: 'Sign-in required', color: '#fbbf24', bg: 'rgba(251,191,36,0.1)' },
   stopped:  { label: 'Stopped',  color: '#fbbf24', bg: 'rgba(251,191,36,0.1)'  },
   error:    { label: 'Error',    color: '#f87171', bg: 'rgba(248,113,113,0.1)' },
 };
@@ -45,7 +48,8 @@ function formatTimestamp(iso) {
 }
 
 function LogEntry({ entry, index }) {
-  const style = LEVEL_STYLES[entry.level] || LEVEL_STYLES.info;
+  const normalSkip = recentMessageLog(entry.text);
+  const style = normalSkip ? LEVEL_STYLES.info : LEVEL_STYLES[entry.level] || LEVEL_STYLES.info;
 
   return (
     <motion.div
@@ -70,7 +74,7 @@ function LogEntry({ entry, index }) {
         className={`font-mono text-xs leading-relaxed break-all ${style.text}`}
         style={{ wordBreak: 'break-word' }}
       >
-        {entry.text}
+        {normalSkip || entry.text}
       </span>
     </motion.div>
   );

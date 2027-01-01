@@ -28,7 +28,7 @@ const statflo     = require('./statflo');
 const selectors   = require('./selectors');
 const identity    = require('./identity');
 const runReporter = require('./run-reporter');
-const { normalizeClientOutcome } = require('./runOutcome');
+const { normalizeClientOutcome, interruptionStatus } = require('./runOutcome');
 
 // ─── Process-level safety nets ────────────────────────────────────────────────
 let fatalExitInProgress = false;
@@ -358,7 +358,7 @@ async function main() {
 
   const lockedIdentity = (process.env.STATFLO_IDENTITY ?? '').trim() || null;
   if (lockedIdentity) {
-    logger.info(`[STATFLO_IDENTITY_LOCKED_EXPECTED] key=${lockedIdentity}`);
+    logger.info('[STATFLO_IDENTITY_LOCKED_EXPECTED]');
   }
 
   // ── Detect current login identity ─────────────────────────────────────────
@@ -368,7 +368,7 @@ async function main() {
   if (capturedLoginUsername) {
     const normalized = identity.normalizeStatfloIdentity(capturedLoginUsername);
     if (normalized) {
-      logger.info(`[STATFLO_LOGIN_USERNAME_CAPTURED] raw=${capturedLoginUsername} key=${normalized}`);
+      logger.info('[STATFLO_LOGIN_USERNAME_CAPTURED]');
       currentIdentity = normalized;
     }
   }
@@ -385,7 +385,7 @@ async function main() {
       if (detected) {
         const normalized = identity.normalizeStatfloIdentity(detected);
         if (normalized) {
-          logger.info(`[STATFLO_CURRENT_IDENTITY_DETECTED] raw=${detected} key=${normalized} attempt=${attempt}`);
+          logger.info(`[STATFLO_CURRENT_IDENTITY_DETECTED] attempt=${attempt}`);
           currentIdentity = normalized;
           break;
         }
@@ -397,17 +397,17 @@ async function main() {
     }
   }
 
-  logger.info(`[BOT_FLOW_IDENTITY_RESULT] detected=${currentIdentity ?? '(null)'} locked=${lockedIdentity ?? '(none)'}`);
+  logger.info(`[BOT_FLOW_IDENTITY_RESULT] detected=${!!currentIdentity} locked=${!!lockedIdentity}`);
 
   // ── Compare or lock ───────────────────────────────────────────────────────
   if (lockedIdentity) {
     // A locked identity exists — compare strictly and block on any mismatch or unknown.
     if (!currentIdentity) {
       logger.error(
-        `[STATFLO_IDENTITY_UNKNOWN_BLOCKED] Locked identity is "${lockedIdentity}" but the current ` +
+        `[STATFLO_IDENTITY_UNKNOWN_BLOCKED] The current ` +
         `Statflo login could not be detected. Ensure you are fully logged into Statflo and try again.`
       );
-      logger.error(`[BOT_FLOW_STOP_AFTER_LOGIN_REASON] identity=unknown locked=${lockedIdentity}`);
+      logger.error('[BOT_FLOW_STOP_AFTER_LOGIN_REASON] identity=unknown');
       await new Promise(r => setTimeout(r, 5000));
       await session.closeBrowser();
       process.exit(2);
@@ -415,17 +415,17 @@ async function main() {
 
     if (currentIdentity !== lockedIdentity) {
       logger.error(
-        `[STATFLO_IDENTITY_MISMATCH_BLOCKED] locked=${lockedIdentity} current=${currentIdentity} — ` +
+        `[STATFLO_IDENTITY_MISMATCH_BLOCKED] ` +
         `This StatfloBot account is locked to a different Statflo login. ` +
         `Please sign into the original Statflo account or contact support.`
       );
-      logger.error(`[BOT_FLOW_STOP_AFTER_LOGIN_REASON] identity=mismatch locked=${lockedIdentity} detected=${currentIdentity}`);
+      logger.error('[BOT_FLOW_STOP_AFTER_LOGIN_REASON] identity=mismatch');
       await new Promise(r => setTimeout(r, 5000));
       await session.closeBrowser();
       process.exit(2);
     }
 
-    logger.info(`[STATFLO_IDENTITY_MATCHED] locked=${lockedIdentity} current=${currentIdentity}`);
+    logger.info('[STATFLO_IDENTITY_MATCHED]');
     logger.info(`[BOT_FLOW_IDENTITY_MATCH_CONFIRMED] identity verified — proceeding with run`);
   } else {
     // No lock yet — fall through to checkAndLockIdentity which creates the lock.
@@ -435,15 +435,13 @@ async function main() {
     });
 
     logger.info(
-      `[STATFLO_IDENTITY_CHECK] locked=${identityResult.lockedKey ?? '(none)'} current=${currentIdentity ?? '(not-detected)'} allowed=${identityResult.allowed}`
+      `[STATFLO_IDENTITY_CHECK] allowed=${identityResult.allowed}`
     );
 
     if (!identityResult.allowed) {
       if (identityResult.reason === 'mismatch' || identityResult.reason === 'local-mismatch') {
         logger.error(
-          `[STATFLO_IDENTITY_MISMATCH_BLOCKED] This StatfloBot account is locked to Statflo user ` +
-          `"${identityResult.lockedKey ?? '?'}". ` +
-          `Detected user is "${currentIdentity ?? 'unknown'}". ` +
+          `[STATFLO_IDENTITY_MISMATCH_BLOCKED] This account is locked to a different Statflo login. ` +
           `Please sign into the original Statflo account or contact support.`
         );
       } else {
@@ -452,33 +450,17 @@ async function main() {
           `run blocked for security. Ensure you are fully logged into Statflo and try again.`
         );
       }
-      logger.error(`[BOT_FLOW_STOP_AFTER_LOGIN_REASON] allowed=false reason=${identityResult.reason ?? 'unknown'} detected=${currentIdentity ?? '(null)'} locked=${identityResult.lockedKey ?? '(none)'}`);
+      logger.error(`[BOT_FLOW_STOP_AFTER_LOGIN_REASON] allowed=false reason=${identityResult.reason ?? 'unknown'}`);
       await new Promise(r => setTimeout(r, 1500));
       await session.closeBrowser();
       process.exit(2);
     }
 
-    logger.info(`[STATFLO_IDENTITY_MATCHED] identity verified — key=${identityResult.lockedKey ?? currentIdentity}`);
+    logger.info('[STATFLO_IDENTITY_MATCHED]');
     logger.info(`[BOT_FLOW_IDENTITY_MATCH_CONFIRMED] identity verified — proceeding with run`);
   }
 
-  // ── Navigate to selected smart list ─────────────────────────────────────
-  logger.info(`[BOT_FLOW_SMARTLIST_START] navigating to smart list: ${runConfig.list}`);
-  try {
-    await statflo.navigateToSmartList(page, runConfig.list);
-  } catch (smartlistErr) {
-    logger.error(`[BOT_FLOW_BLOCKED_AFTER_LOGIN_REASON] reason=smartlist-nav-failed error="${smartlistErr.message}"`);
-    await session.closeBrowser();
-    process.exit(1);
-  }
-  logger.info(`[BOT_FLOW_SMARTLIST_LOADED] smart list navigation complete — entering processing loop`);
-
-  // ── Processing loop — branched hard by navMode ───────────────────────────
-  const listConfig = config.lists[runConfig.list];
-  const navMode    = listConfig.navMode || 'nextActionFilter';
-
-  logger.info(`[BOT_FLOW_FIRST_CLIENT_START] starting client processing loop navMode=${navMode}`);
-
+  // Keep a zero-contact record if the selected list itself cannot be verified.
   activeRunStats = {
     list: runConfig.list,
     mode: runConfig.mode,
@@ -490,6 +472,27 @@ async function main() {
     failed: 0,
   };
   let stats = activeRunStats;
+
+  // ── Navigate to selected smart list ─────────────────────────────────────
+  logger.info(`[BOT_FLOW_SMARTLIST_START] navigating to smart list: ${runConfig.list}`);
+  try {
+    await statflo.navigateToSmartList(page, runConfig.list);
+  } catch (smartlistErr) {
+    if (interruptionStatus(smartlistErr.runReason)) {
+      stats._runError = smartlistErr.runReason;
+      return finishRun(stats);
+    }
+    logger.error(`[BOT_FLOW_BLOCKED_AFTER_LOGIN_REASON] reason=smartlist-nav-failed error="${smartlistErr.message}"`);
+    await session.closeBrowser();
+    process.exit(1);
+  }
+  logger.info(`[BOT_FLOW_SMARTLIST_LOADED] smart list navigation complete — entering processing loop`);
+
+  // ── Processing loop — branched hard by navMode ───────────────────────────
+  const listConfig = config.lists[runConfig.list];
+  const navMode    = listConfig.navMode || 'nextActionFilter';
+
+  logger.info(`[BOT_FLOW_FIRST_CLIENT_START] starting client processing loop navMode=${navMode}`);
 
   if (navMode === 'nextActionFilter') {
     // ── FLOW B: 2nd / 3rd Attempt ─────────────────────────────────────────
@@ -663,7 +666,10 @@ async function main() {
     }
   }
 
-  // ── Summary ──────────────────────────────────────────────────────────────
+  return finishRun(stats);
+}
+
+async function finishRun(stats) {
   // A failed return to the list is a run failure, not a failed customer.
   const allFailed = !stats._browserClosed &&
     stats.processed > 0 &&
@@ -671,18 +677,23 @@ async function main() {
     stats.failed === stats.processed;
   const runLevelFailed = Boolean(stats._runError);
 
-  if (allFailed) {
+  const interrupted = interruptionStatus(stats._runError);
+  if (allFailed && !interrupted) {
     logger.error(`[RUN_ALL_CLIENTS_FAILED] processed=${stats.processed} messaged=0 failed=${stats.failed} — marking run as failed`);
   }
 
   const runStatus = stats._browserClosed
     ? 'browser_closed'
+    : interrupted ? interrupted
     : runLevelFailed ? 'failed'
     : allFailed ? 'failed'
     : stats.failed > 0 ? 'completed_with_errors'
     : stats.messaged === 0 && (stats.skipped + stats.dnc) > 0 ? 'completed_no_sends'
     : 'completed';
   logger.info(`[RUN_RESULT] status=${runStatus} reason=${stats._runError ?? 'none'}`);
+  if (runStatus === 'incomplete' || runStatus === 'sign_in_required') {
+    logger.warn(`[RUN_INCOMPLETE] ${stats.messaged} sent; completion could not be verified.`);
+  }
   logger.summary(stats, runStatus);
   await runReporter.report(stats, { logFilePath: logger.logFile, status: runStatus });
 
@@ -705,6 +716,11 @@ main().catch(async err => {
       ),
     ]);
     process.exit(0);
+  }
+  if (interruptionStatus(err.runReason)) {
+    const stats = fatalReportStats();
+    stats._runError = err.runReason;
+    return finishRun(stats);
   }
   logger.error(`[BOOT_FATAL] ${err.stack || err.message || err}`);
   logger.info(`[RUN_RESULT] status=failed reason=${err.runReason ?? 'run-interrupted'}`);

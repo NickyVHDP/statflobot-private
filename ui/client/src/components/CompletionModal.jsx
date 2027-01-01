@@ -1,6 +1,6 @@
 import { motion, AnimatePresence } from 'framer-motion';
 import { AlertTriangle, CheckCircle2, LifeBuoy, MessageCircle, MessageSquare, Ban, SkipForward, XCircle, RefreshCw } from 'lucide-react';
-import { runFailed, runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
+import { runFailed, runGuidance, runIncomplete, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
 import { needsSkipFeedback } from '../lib/skipFeedback.js';
 import SkipFeedbackForm from './SkipFeedbackForm.jsx';
 
@@ -29,6 +29,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
   const message = getRandomMessage();
   const run = status === 'error' ? { ...stats, status: 'failed' } : stats;
   const failedRun = runFailed(run);
+  const incomplete = runIncomplete(run);
   const stopped = status === 'stopped' || ['stopped', 'browser_closed'].includes(run?.status);
   const hasFailures = status === 'error' || Number(stats?.failed ?? 0) > 0 || failedRun || run?.status === 'completed_with_errors';
   const needsReview = hasFailures || stopped || runNeedsReview(run);
@@ -90,13 +91,14 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             transition={{ delay: 0.3 }}
           >
             <h2 className="text-xl font-bold mb-2" style={{ color: '#f1f5f9' }}>
-              {failedRun ? 'Run failed' : stopped ? 'Run stopped' : hasFailures ? 'Client failures'
-                : showSkipFeedback ? 'Run finished with skipped contacts' : needsReview ? 'This run needs review' : message}
+              {incomplete ? 'Run incomplete' : failedRun ? 'Run failed' : stopped ? 'Run stopped' : hasFailures ? 'Client failures'
+                : showSkipFeedback ? 'Run finished with skipped contacts' : needsReview ? 'This run needs review'
+                : run?.status === 'completed_no_sends' ? 'Run complete' : message}
             </h2>
             <p className="text-sm leading-relaxed mb-5" style={{ color: '#cbd5e1' }}>
               {guidance || (showSkipFeedback
                 ? 'Review the reasons below. The optional question helps support understand what you saw.'
-                : 'Control center standing by.')}
+                : run?.status === 'completed_no_sends' ? 'These skips are normal. No retry is needed.' : 'Control center standing by.')}
             </p>
             {failedRun && (
               <p className="text-xs mb-4 text-amber-300">
@@ -162,7 +164,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             animate={{ opacity: 1 }}
             transition={{ delay: 0.5 }}
           >
-            {hasFailures ? (
+            {incomplete || hasFailures ? (
               <div className="space-y-3">
                 <div
                   className="rounded-xl px-4 py-3 text-left"
@@ -190,7 +192,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
                   className="w-full py-2 text-xs font-medium"
                   style={{ color: '#64748b' }}
                 >
-                  {failedRun ? 'Not now — back to dashboard' : 'Not now — start a new run'}
+                  {failedRun || incomplete ? 'Not now — back to dashboard' : 'Not now — start a new run'}
                 </button>
               </div>
             ) : !showSkipFeedback ? (

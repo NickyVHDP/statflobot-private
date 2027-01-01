@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Download, Loader2, RefreshCw, Trash2, Users } from 'lucide-react';
 import { cleanExpiredDashboardHistory, fetchReliabilityReview } from '../lib/cloudApi.js';
 import { summarizeReliability } from '../lib/ownerAttention.js';
-import { skipBreakdown } from '../lib/runGuidance.js';
+import { incompleteSummary, runIncomplete, skipBreakdown } from '../lib/runGuidance.js';
 import { exportOwnerRun, filterOwnerRuns, ownerSkipGuidance } from '../lib/ownerRunReview.js';
 import RunFollowupThread from './RunFollowupThread.jsx';
 
@@ -23,11 +23,11 @@ function SkipObservation({ feedback }) {
 }
 
 function DiagnosticChecks({ run }) {
-  if (!run.positions && !run.diagnostics?.length && !run.raw_log_sanitized && !run.reportableFailure && !run.lineReview) return null;
+  if (!run.evidence && !run.positions && !run.diagnostics?.length && !run.raw_log_sanitized && !run.reportableFailure && !run.lineReview) return null;
   return (
     <div className="space-y-2 text-[11px]" style={{ color: '#cbd5e1' }}>
       {run.lineReview && (
-        <p style={{ color: '#fbbf24' }}>A line check was blocked or uncertain. A confirmed send on one line doesn’t confirm the others. Ask the user to verify delivery before retrying.</p>
+        <p style={{ color: '#fbbf24' }}>A line check was blocked or uncertain. A recorded send on one line doesn’t confirm the others. Ask the user to check the conversation in Statflo.</p>
       )}
       {run.positions?.groups?.length > 0 && (
         <details>
@@ -42,6 +42,20 @@ function DiagnosticChecks({ run }) {
             ))}
           </dl>
           {run.positions.omitted > 0 && <p>Another {run.positions.omitted} positions are outside the saved trace.</p>}
+        </details>
+      )}
+      {run.evidence && (
+        <details>
+          <summary className="cursor-pointer text-white">Run sequence{run.evidence.stop !== 'none' && ' · ' + run.evidence.stop.replaceAll('-', ' ')}</summary>
+          <p className="my-1 text-slate-400">SMS checks are attempts, not verified distinct numbers. Acceptance does not confirm delivery.</p>
+          <ol className="space-y-1">
+            {run.evidence.rows.map(({ client, attempt, label }, i) => (
+              <li key={i}>
+                {i === 12 && run.evidence.omitted > 0 && <p>{run.evidence.omitted} intervening events omitted</p>}
+                <span className="text-slate-400">{client ? 'Client ' + client : 'Run'}{attempt ? ' · SMS check ' + attempt : ''} — </span>{label}
+              </li>
+            ))}
+          </ol>
         </details>
       )}
       {!!run.diagnostics?.length && (
@@ -62,7 +76,7 @@ function DiagnosticChecks({ run }) {
       )}
       {run.raw_log_sanitized ? (
         <details open={!run.diagnostics?.length}>
-          <summary className="cursor-pointer">{run.reportableFailure ? 'Sanitized failure excerpt' : 'Line events in the saved excerpt'}</summary>
+          <summary className="cursor-pointer">{runIncomplete(run) ? 'Sanitized interruption excerpt' : run.reportableFailure ? 'Sanitized failure excerpt' : 'Line events in the saved excerpt'}</summary>
           <pre className="mt-2 text-[10px] leading-relaxed whitespace-pre-wrap break-words" style={{ color: '#94a3b8' }}>{run.raw_log_sanitized}</pre>
         </details>
       ) : run.reportableFailure && <p>No diagnostic excerpt was captured.</p>}
@@ -258,13 +272,13 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
               ) : runs.map(run => (
                 <button key={run.id} onClick={() => setSelectedId(run.id)} className="w-full text-left p-3 border-b" style={{ borderColor: '#1e1e2e', background: selected?.id === run.id ? 'rgba(99,102,241,0.09)' : 'transparent' }}>
                   <div className="flex justify-between gap-2">
-                    <span className="text-xs font-medium truncate" style={{ color: '#e2e8f0' }}>{run.lockedUsername || run.actorName || run.actorEmail}</span>
+                    <span className="text-xs font-medium truncate" style={{ color: '#e2e8f0' }}>{run.actorName || run.actorEmail}</span>
                     <span className="text-[10px] whitespace-nowrap" style={{ color: '#64748b' }}>{formatDate(run.created_at)}</span>
                   </div>
-                  {(run.lockedUsername || run.actorName) && <div className="text-[10px] truncate" style={{ color: '#64748b' }}>{run.actorEmail}</div>}
+                  {run.actorName && <div className="text-[10px] truncate" style={{ color: '#64748b' }}>{run.actorEmail}</div>}
                   <div className="text-[11px] mt-1 flex items-center gap-1" style={{ color: run.needsReview ? '#fbbf24' : '#86efac' }}>
                     {run.needsReview ? <AlertTriangle size={11} /> : <CheckCircle2 size={11} />}
-                    {run.categoryLabel || 'Completed'} · {run.sent_count} sent · {run.skipped_count} skipped · {run.failed_count} failed
+                    {run.categoryLabel || 'Completed'} · {incompleteSummary(run) || `${run.sent_count} sent`} · {run.skipped_count} skipped · {run.failed_count} failed clients
                   </div>
                   {run.skipFeedback && <div className="mt-1 text-[11px]" style={{ color: '#c4b5fd' }}>Skip feedback received</div>}
                 </button>
@@ -279,11 +293,11 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
               ) : (
                 <div className="space-y-3">
                   <div>
-                    <div className="text-sm font-medium text-white">{selected.lockedUsername || selected.actorName || selected.actorEmail}</div>
-                    {(selected.lockedUsername || selected.actorName) && <div className="text-[11px]" style={{ color: '#64748b' }}>{selected.actorEmail}</div>}
+                    <div className="text-sm font-medium text-white">{selected.actorName || selected.actorEmail}</div>
+                    {selected.actorName && <div className="text-[11px]" style={{ color: '#64748b' }}>{selected.actorEmail}</div>}
                     <div className="text-[11px] mt-1 break-words" style={{ color: '#cbd5e1' }}>{selected.list_name || 'Unknown list'} · {selected.mode || 'Unknown mode'} · {selected.categoryLabel}</div>
                     <div className="text-[11px] mt-1" style={{ color: '#64748b' }}>{formatDate(selected.created_at)} · Runtime app {selected.app_version || 'unknown'} · {selected.platform || 'unknown platform'}</div>
-                    <div className="text-[11px] mt-1" style={{ color: '#94a3b8' }}>{selected.sent_count} sent · {selected.skipped_count} skipped · {selected.failed_count} failed</div>
+                    <div className="text-[11px] mt-1" style={{ color: '#94a3b8' }}>{incompleteSummary(selected) || `${selected.sent_count} sent`} · {selected.skipped_count} skipped · {selected.failed_count} failed clients</div>
                   </div>
                   {selected.skipped_count > 0 && data.feedbackAvailable && <SkipObservation feedback={selected.skipFeedback} />}
                   {selected.skipped_count > 0 && (
@@ -294,7 +308,7 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
                           <span style={{ color: '#cbd5e1' }}>{item.label}</span><span style={{ color: '#fbbf24' }}>{item.count}</span>
                         </div>
                       )) : <div className="text-[11px]" style={{ color: '#94a3b8' }}>No breakdown saved for this run.</div>}
-                      <p className="text-[11px] mt-2 pt-2" style={{ color: '#cbd5e1', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.5 }}>{ownerSkipGuidance(selected)}</p>
+                      {!runIncomplete(selected) && <p className="text-[11px] mt-2 pt-2" style={{ color: '#cbd5e1', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.5 }}>{ownerSkipGuidance(selected)}</p>}
                     </div>
                   )}
                   <DiagnosticChecks run={selected} />

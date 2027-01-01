@@ -26,6 +26,8 @@ function controlState(el, kind) {
 // resolves handles by *index* on each call, which can change on a re-render.
 // A primary button, or the first generic wizard button, is NOT necessarily Send.
 function inspectSend(dispatch) {
+  const destination = dispatch?.destination;
+  if (dispatch?.premade === true) dispatch = true;
   // Each embedded evaluation has a fresh JS closure, but shares the same
   // document. Keep no account/draft data, and don't keep detached nodes alive.
   const pending = Symbol.for('statflobot.pending-send');
@@ -62,6 +64,28 @@ function inspectSend(dispatch) {
     if (dispatch === 'probe') return { sendingActive, sendBtnDisabled };
     return sendBtnDisabled ? 'accepted' : 'unknown';
   }
+  // One serialized predicate for composer waits, readiness and the final
+  // atomic Send. A notice-only read must not clear an in-flight receipt.
+  // A generic delay, system limit or Hold On alone is NOT recent contact.
+  let restriction = '';
+  const notices = document.querySelectorAll('[role="alert"], [role="alertdialog"], [data-testid="toast"], [data-testid="messaging-restriction"], [aria-live="assertive"], [role="dialog"], dialog[open]');
+  for (const notice of notices) {
+    if (!isVisible(notice) || notice.closest('[role="log"], [data-testid="message-bubble"], [contenteditable="true"]')) continue;
+    // Never use a whole conversation dialog as the message-specific notice.
+    if (notice.querySelector?.('[role="log"], [data-testid="message-bubble"], textarea, [contenteditable="true"]')) continue;
+    const text = (notice.innerText || '').replace(/\s+/g, ' ').trim();
+    if (/\b(?:do\s*not\s*contact|dnc|opted[ -]*out|has unsubscribed|unsubscribed from|has blocked (?:you|this number))\b/i.test(text)) {
+      restriction = 'dnc';
+      break;
+    }
+    const limit = /\b(?:send limit|daily limit|rate limit|too many messages|messaging (?:has been disabled|unavailable)|not available for messaging)\b/i.test(text);
+    const recent = /\b(?:recently (?:contacted|messaged|texted)|(?:contacted|messaged|texted) (?:this (?:contact|number|customer)|them) (?:too )?recently|(?:messaged|texted|contacted|sent (?:a |another )?message) (?:[\w]+ ){0,3}too recently|already texted|contact again after|message again (?:after|on)|before you send more messages)\b/i.test(text);
+    const wait = /\bwait(?: (?:for )?(?:\d+|a|one|another) (?:hours?|hrs?|minutes?|mins?|days?|while))? before (?:you (?:can )?)?(?:text(?:ing)?|messag(?:e|ing)|send(?:ing)? (?:another |a new |more |any more |a )?(?:message|text|sms)s?)\b/i.test(text);
+    const again = /\b(?:can(?:not|['’]t)|unable to) (?:send (?:another |a new )?(?:message|text)|message (?:them|this (?:number|contact)) again) (?:until|for)\b/i.test(text);
+    if (!limit && (recent || wait || again)) restriction = 'cooldown';
+    else if (!restriction && (limit || /\b(?:hold on|too recently|must wait|wait until|waiting for a reply|wait before (?:messaging|sending|texting)|cooldown)\b/i.test(text))) restriction = 'blocked';
+  }
+  if (dispatch === 'notice') return restriction;
   if (dispatch && !dispatch.probeOnly) delete document[pending];
   const binding = dispatch?.wizard && document[Symbol.for('statflobot.wizard')];
   const required = binding && binding.selector === dispatch.wizard && binding.panel.deref();
@@ -73,14 +97,7 @@ function inspectSend(dispatch) {
   if (custom && (!dispatch.composerSelector || typeof dispatch.expectedText !== 'string' ||
       !dispatch.expectedText.trim())) return 'mismatch';
 
-  // A restriction can appear while an enabled Send remains mounted underneath.
-  // Inspect the current notices, never the text of the conversation.
-  const notices = document.querySelectorAll('[role="alert"], [role="alertdialog"], [data-testid="toast"], [aria-live="assertive"]');
-  for (const notice of notices) {
-    if (!isVisible(notice)) continue;
-    const text = (notice.innerText || '').replace(/\s+/g, ' ');
-    if (/\b(?:do\s*not\s*contact|dnc|opted[ -]*out|has unsubscribed|unsubscribed from|has blocked (?:you|this number)|contact again after|message again (?:after|on)|must wait|wait until|messaging has been disabled|not available for messaging|recently (?:contacted|messaged)|too recently|already texted|waiting for a reply|before you send more messages|wait before (?:messaging|sending|texting)|hold on|cooldown|send limit|daily limit)\b/i.test(text)) return 'disabled';
-  }
+  if (restriction) return restriction === 'cooldown' ? 'cooldown' : 'disabled';
 
   // The predicate is serialized: match the SMS fields used by probeComposer
   // even on a read-only poll, where no selector argument is provided.
@@ -157,6 +174,27 @@ function inspectSend(dispatch) {
   } else {
     // The same template may be present in another conversation.
     if ((custom || dispatch === true) && document[readyPanel]?.deref() !== identity) return 'scope-lost';
+    // A SPA can reuse the same form and draft for a different recipient. Check
+    // the live bindings in the dispatch task, without persisting any identifiers.
+    if (destination) {
+      if (destination.url !== document.location.href) return 'scope-lost';
+      for (const el of [field, button].filter(Boolean)) {
+        const attr = name => el.closest('[' + name + ']')?.getAttribute(name);
+        const account = attr('data-account-id'), contact = attr('data-contact-id');
+        const required = el === (field || button) && destination.required;
+        if ((required?.account && !account) || (required?.contact && !contact)) return 'scope-lost';
+        if ((account && destination.account && account !== destination.account) ||
+            (contact && destination.contact && contact !== destination.contact)) return 'scope-lost';
+        let numberPresent = false;
+        for (const name of ['data-phone', 'data-phone-number', 'data-number', 'data-to']) {
+          const value = attr(name);
+          if (value) numberPresent = true;
+          if (value && destination.number &&
+              value.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '') !== destination.number) return 'scope-lost';
+        }
+        if (required?.number && !numberPresent) return 'scope-lost';
+      }
+    }
     delete document[readyPanel];
     document[pending] = {
       button: new WeakRef(button),

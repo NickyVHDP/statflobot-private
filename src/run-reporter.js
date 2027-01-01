@@ -14,11 +14,11 @@
  */
 
 const fs   = require('fs');
-const path = require('path');
 const os   = require('os');
 const { readRunVersion } = require('./run-version');
+const { interruptionStatus } = require('./runOutcome');
 const { OutcomeTrace } = require('./outcome-trace');
-const { isPrivateDiagnostic, redactDiagnosticText } = require('./diagnostic-privacy');
+const { redactDiagnosticLine, redactDiagnosticText } = require('./diagnostic-privacy');
 
 // ── Sanitization ──────────────────────────────────────────────────────────────
 
@@ -28,35 +28,13 @@ const MAX_LOG_CHARS = 8_000;
 // Safe log levels to include in the sanitized output
 const SAFE_LEVELS = new Set(['info', 'warn', 'error', 'success', 'summary', 'banner']);
 
-// Patterns in msg/data that indicate sensitive content — skip these lines
-const SENSITIVE_PATTERNS = [
-  /\bcookie\b/i,
-  /\bbearer\b/i,
-  /\bpassword\b/i,
-  /\bsecret\b/i,
-  /\bapi[_\s-]?key\b/i,
-  /RUFLO-[A-Z0-9]{4,}/,        // license key format
-  /access_?token/i,
-  /refresh_?token/i,
-  /supabase.*key/i,
-];
-
-// These diagnostic markers may be derived from live Statflo page content.
-// Even though the runtime logger no longer includes that content, exclude old
-// and future variants defensively so customer conversations never reach cloud
-// history or support email attachments.
-const CUSTOMER_CONTENT_MARKERS = [
-  /\bDEBUG_VISIBLE_TEXT\b/i,
-  /\bDEBUG_COMPOSER_STATE\b/i,
-  /\bDEBUG_CLICKABLE_SMS_LINES\b/i,
-  /\b(?:SESSION_MEMORY_COOLDOWN_CLIENT_SKIPPED|SMS_LINE_KEYS|CLIENT_CARD_SKIPPED_ALREADY_SEEN|SESSION_CLIENT_ALREADY_SEEN|SESSION_CLIENT_REMEMBERED|CLIENT_CARD_SELECTED|CLIENT_CARD_CLICK_STALE)\b/i,
-];
-
 // Count observations across the entire run BEFORE selecting the support tail.
 // Only fixed keys and integers leave this collector. Never retain DOM text,
 // line identities, user-provided labels or a prebuilt diagnostic header.
 const OBSERVATIONS = new Set([
   'sms_missing', 'sms_hidden', 'sms_disabled', 'sms_ready', 'sms_recovered',
+  'sms_offscreen', 'sms_covered', 'sms_detached', 'sms_identity_changed', 'sms_identity_ambiguous',
+  'sms_unsettled', 'sms_dispatched', 'sms_no_composer', 'sms_blocked', 'sms_dnc', 'sms_cooldown',
   'session_transition', 'sign_in_required', 'transition_timeout', 'composer_timeout',
   'composer_late', 'send_late', 'send_lookup_timeout', 'composer_extended', 'send_target_changed',
   'composer_missing', 'composer_hidden', 'composer_disabled', 'composer_ready',
@@ -90,39 +68,6 @@ const MARKERS = new Map(Object.entries({
   RUN_ABORT_NAVIGATION_RECOVERY_FAILED: 'recovery_failed',
   DUPLICATE_PROTECTION: 'duplicate_block',
 }));
-
-// Replace absolute paths with just the last segment to avoid leaking filesystem layout
-function sanitizePaths(str) {
-  return str
-    .replace(/(?:\/[^\s"'\\]+){3,}\/([^/\s"'\\]+)/g,   '[.../$1]')
-    .replace(/(?:[A-Z]:\\[^\s"'\\]+\\){2,}([^\\\s"']+)/g, '[...\\$1]');
-}
-
-function sanitizeCustomerData(str) {
-  return str
-    // These older events interpolate an unquoted display name and sometimes
-    // a profile URL. Keep the machine evidence, never guess a name's alphabet.
-    .replace(/(\[(?:DUPLICATE_PROTECTION|DUPLICATE_VISIBLE_CLIENT_SKIPPED_THIS_RUN|SEND_NOT_CONFIRMED|CLIENT_SUCCESS_TRACKED|CLIENT_HANDLED_TRACKED)\])\s+.*/g, '$1 [REDACTED]')
-    .replace(/^(\[[A-Z]+\]\s+).+:(?= (?:\d+ enabled SMS|trying SMS line|SMS line \d+ failed|reloading client profile|Message SENT|.{1,64} complete — Send button confirmed enabled))/, '$1[REDACTED]:')
-    .replace(/\bkey=(?:label|tel|pos):[^\r\n]*/gi, 'key=[REDACTED]')
-    .replace(/\bclient=(['"])[\s\S]*?\1/gi, 'client="[REDACTED]"')
-    .replace(/\bclient=[^\s].*?\s+key=\S+/gi, 'client=[REDACTED] key=[REDACTED]')
-    .replace(/\bname=(['"])[\s\S]*?\1/gi, 'name="[REDACTED]"')
-    .replace(/\b(ctx=(?:client|everyone))-.*?-line\d+\b/gi, '$1-[REDACTED]-line')
-    .replace(/(Opening client:\s*)[^\n]+/gi, '$1[REDACTED]')
-    .replace(/(\[[A-Z]+\]\s+)[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+)+:/g, '$1[REDACTED]:')
-    .replace(/([?&]client=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[REDACTED_EMAIL]')
-    .replace(/(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g, '[REDACTED_PHONE]')
-    .replace(/(?<!\d)(?:\+?1)?\d{10}(?!\d)/g, '[REDACTED_PHONE]');
-}
-
-function isSafe(line) {
-  if (!SAFE_LEVELS.has(line.level)) return false;
-  const haystack = [line.msg, JSON.stringify(line.data ?? '')].join(' ');
-  return !isPrivateDiagnostic(haystack) && !SENSITIVE_PATTERNS.some(re => re.test(haystack)) &&
-    !CUSTOMER_CONTENT_MARKERS.some(re => re.test(haystack));
-}
 
 // A long successful tail must not erase the earlier client error that made the
 // run incomplete. Select only already-sanitized entries, leaving most of the
@@ -159,15 +104,21 @@ function logExcerpt(entries, header) {
   }
 
   const failures = entries.flatMap((entry, index) => entry.failure ? [index] : []);
+  // Header size varies with the number of recorded controls. Reserve space
+  // for the actual stop and the last entry before selecting any noisy errors.
+  const result = entries.findLastIndex(entry => entry.text.includes('[RUN_RESULT]'));
+  if (result >= 0) add(result);
+  if (entries.length) add(entries.length - 1);
+  const priorityBudget = Math.min(3000, Math.floor(bodyLimit * 0.8));
   // Keep the first failure and recent failures before nearby informational
   // context. Routine recovered warnings do not displace the actual error.
   const anchors = [...new Set([failures[0], ...failures.slice(-15).reverse()])]
     .filter(index => index !== undefined);
-  for (const index of anchors) add(index, 3_000, 35);
+  for (const index of anchors) add(index, priorityBudget, 35);
   for (const index of anchors.filter(index => selected.has(index))) {
     for (const offset of [-1, 1, -2, 2]) {
       const nearby = index + offset;
-      if (nearby >= 0 && nearby < entries.length) add(nearby, 3_000, 35);
+      if (nearby >= 0 && nearby < entries.length) add(nearby, priorityBudget, 35);
     }
   }
   for (let index = entries.length - 1; index >= 0; index--) {
@@ -192,15 +143,20 @@ function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
     for (const line of lines) {
       try {
         const parsed = JSON.parse(line);
-        if (!isSafe(parsed)) continue;
-        const msg = String(parsed.msg ?? '');
-        if (msg.includes('[RUN_DIAGNOSTICS]')) continue;
+        if (!SAFE_LEVELS.has(parsed?.level) || typeof parsed.msg !== 'string') continue;
+        const msg = parsed.msg;
+        if (/\[RUN_(?:DIAGNOSTICS|EVIDENCE)\]/.test(msg)) continue;
         trace.record(msg);
         const probe = msg.match(/^\[CONTROL_OBSERVATION\] ([a-z_]+)$/)?.[1];
         const key = OBSERVATIONS.has(probe) ? probe : MARKERS.get(msg.match(/^\[([A-Z_]+)\]/)?.[1]);
         if (key) counts[key] = Math.min(999999, (counts[key] ?? 0) + 1);
         if (msg.includes('[CONTROL_OBSERVATION]')) continue;
-        const text = sanitizeCustomerData(sanitizePaths(`[${parsed.level.toUpperCase()}] ${parsed.msg}`).replace(/[\r\n]+/g, ' '));
+        // Reconstruct machine fields, never copy metadata, raw DOM/error
+        // payloads or credentials, even when a useful stop shares their line.
+        const clean = redactDiagnosticLine(msg);
+        if (!clean || clean === '[REDACTED]') continue;
+        const text = `[${parsed.level.toUpperCase()}] ${clean}` +
+          (msg.length > 1000 ? ' …[entry truncated]' : '');
         const failure = parsed.level === 'error' ||
           /\[(?:RUN_FAIL|RUN_ABORT[^\]]*|CLIENT_FAILURE_SUMMARY)\]/.test(text) ||
           (/\[CLIENT_FINAL_DECISION\]/.test(text) && /\bresult=failed\b/.test(text));
@@ -210,8 +166,10 @@ function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
       }
     }
     const outcomes = trace.snapshot();
-    const diagnostics = outcomes || Object.keys(counts).length
-      ? '[INFO] [RUN_DIAGNOSTICS] ' + JSON.stringify({ v: 1, counts, outcomes }) + '\n' : '';
+    const evidence = trace.evidence();
+    const diagnostics = (outcomes || Object.keys(counts).length
+      ? '[INFO] [RUN_DIAGNOSTICS] ' + JSON.stringify({ v: 1, counts, outcomes }) + '\n' : '') +
+      (evidence ? '[INFO] [RUN_EVIDENCE] ' + JSON.stringify(evidence) + '\n' : '');
     if (!safe.length && !diagnostics) return null;
     // Keep the version outside the capped excerpt. Preserve earlier failures
     // as well as the tail so support can identify what went wrong in busy runs.
@@ -232,7 +190,7 @@ function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
  * @param {object} stats
  *   { list, mode, messaged, dnc, skipped, failed, processed }
  * @param {object} [opts]
- *   { logFilePath?: string, status?: 'completed'|'completed_with_errors'|'failed'|'stopped' }
+ *   { logFilePath?: string, status?: 'completed'|'completed_with_errors'|'completed_no_sends'|'failed'|'stopped'|'browser_closed'|'incomplete'|'sign_in_required' }
  */
 async function report(stats, opts = {}) {
   const cloudUrl = (process.env.RUFLO_CLOUD_URL ?? '').replace(/\/$/, '');
@@ -241,7 +199,7 @@ async function report(stats, opts = {}) {
   const reportToken = process.env.RUFLO_REPORT_TOKEN;
 
   console.log(
-    `[RUN_REPORT_START] list=${redactDiagnosticText(stats.list ?? 'none')} mode=${redactDiagnosticText(stats.mode ?? 'none')} ` +
+    `[RUN_REPORT_START] ` +
     `status=${opts.status ?? 'auto'} messaged=${stats.messaged ?? 0} ` +
     `skipped=${(stats.skipped ?? 0) + (stats.dnc ?? 0)} failed=${stats.failed ?? 0}`
   );
@@ -259,7 +217,7 @@ async function report(stats, opts = {}) {
   }
 
   const totalSkipped = Math.max(0, (stats.skipped ?? 0) + (stats.dnc ?? 0));
-  const status = opts.status ?? (stats.failed > 0
+  const status = opts.status ?? interruptionStatus(stats._runError) ?? (stats.failed > 0
     ? 'completed_with_errors'
     : ((stats.messaged ?? 0) === 0 && totalSkipped > 0 ? 'completed_no_sends' : 'completed'));
 
@@ -279,8 +237,8 @@ async function report(stats, opts = {}) {
   }
 
   const payload = {
-    list_name:         stats.list ? redactDiagnosticText(stats.list) : null,
-    mode:              stats.mode ? redactDiagnosticText(stats.mode) : null,
+    list_name:         stats.list ? redactDiagnosticText(stats.list, { freeText: true }) : null,
+    mode:              stats.mode ? redactDiagnosticText(stats.mode, { freeText: true }) : null,
     status,
     sent_count:        Math.max(0, stats.messaged  ?? 0),
     skipped_count:     totalSkipped,

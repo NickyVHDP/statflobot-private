@@ -119,6 +119,45 @@ test('owner sees numbered outcomes but no injected trace data or fabricated clie
   assert.doesNotMatch(JSON.stringify(runs), /never expose this/);
 });
 
+test('an incomplete list is reviewable without a log and exports its real counts', async t => {
+  const base = { ...example, sent_count: 2, skipped_count: 0, skip_reasons: {}, raw_log_sanitized: null };
+  setup(t, [
+    { ...base, status: 'incomplete' },
+    { ...base, id: 'auth', status: 'sign_in_required', sent_count: 0 },
+    { ...base, id: 'mixed', status: 'incomplete', failed_count: 1 },
+  ]);
+  const data = await (await get()).json();
+  const { exportOwnerRun, filterOwnerRuns } = await import('../ui/client/src/lib/ownerRunReview.js');
+  assert.equal(filterOwnerRuns(data.runs, 'successful').length, 0);
+  assert.equal(data.needsReviewCount, 3);
+  assert.equal(data.failureCount, 1);
+  const [list, auth, mixed] = data.runs.map(exportOwnerRun);
+  assert.equal(list.category, 'list_recovery');
+  assert.equal(list.summary, '2 sent; completion could not be verified.');
+  assert.equal(list.failed_count, 0);
+  assert.equal(auth.category, 'session_login');
+  assert.equal(auth.summary, '0 sent; completion could not be verified.');
+  assert.equal(mixed.failed_count, 1);
+  assert.equal(mixed.category, 'list_recovery');
+});
+
+test('owner review never looks up the login lock; repair exports omit account identifiers', async t => {
+  const state = setup(t, [{
+    ...example, status: 'failed', raw_log_sanitized:
+      '[INFO] [STATFLO_LOGIN_USERNAME_CAPTURED] raw=onlyfixture key=onlyfixture\n' +
+      '[WARN] [SMS_LINE_CLICK_ERROR] line=2 name="onlyfixture"',
+  }]);
+  state.licenses.push({ user_id: example.user_id, statflo_identity_raw: 'onlyfixture' });
+  const { runs } = await (await get()).json();
+  assert.equal(state.queries.includes('licenses'), false);
+  assert.equal(runs[0].actorEmail, 'account@example.invalid');
+  assert.match(runs[0].raw_log_sanitized, /SMS_LINE_CLICK_ERROR/);
+  assert.doesNotMatch(JSON.stringify(runs), /onlyfixture|lockedUsername/);
+  const { exportOwnerRun } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const bundle = exportOwnerRun({ ...runs[0], actorName: 'onlyfixture', lockedUsername: 'onlyfixture' });
+  assert.doesNotMatch(JSON.stringify(bundle), /onlyfixture|account@example|actorEmail|actorName|lockedUsername/);
+});
+
 test('authentication and owner allowlist precede every history and feedback query', async t => {
   const state = setup(t);
   state.user = null;
@@ -196,6 +235,25 @@ test('a draft stopped before sending is eligible for feedback and is read back b
   assert.match(answer.answer, /did not see/);
   assert.equal(answer.note, 'No notice was visible.');
   assert.doesNotMatch(JSON.stringify(answer), /member@|mock-email|mock-ticket/);
+});
+
+test('recent-message skips alone are normal even with zero sends; other warnings survive', async t => {
+  const run = { ...example, sent_count: 0, status: 'completed_no_sends',
+    skip_reasons: { SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE: 1 } };
+  setup(t, [
+    run,
+    { ...run, id: 'all', skip_reasons: { SKIPPED_ALL_LINES_RECENTLY_MESSAGED: 1 } },
+    { ...run, id: 'hold', skip_reasons: { SKIPPED_HOLD_UNVERIFIED: 1 } },
+    { ...run, id: 'partial', skipped_count: 2 },
+    { ...run, id: 'interruption', status: 'sign_in_required' },
+    { ...run, id: 'uncertain', raw_log_sanitized: '[WARN] [SEND_NOT_CONFIRMED]' },
+  ]);
+  const { runs, needsReviewCount } = await (await get()).json();
+  assert.equal(needsReviewCount, 4);
+  assert.deepEqual(runs.filter(row => !row.needsReview).map(row => row.id), [run.id, 'all']);
+  assert.match(runs[0].categoryLabel, /Normal skip: this line was already messaged recently/);
+  assert.match(runs[1].categoryLabel, /already messaged recently/);
+  assert.match(runs[2].categoryLabel, /Hold On/);
 });
 
 test('mixed runs separate missing controls, incomplete reports, cooldowns and actual failures', async t => {

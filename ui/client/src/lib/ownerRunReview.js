@@ -19,7 +19,7 @@ export function ownerSkipGuidance(run) {
       }
       return 'The bot could not use part of the page or check every line. Compare the recorded checks with the user’s observation before drawing conclusions about a waiting period.';
     case 'cooldown':
-      return 'A recent-message restriction was recorded. An immediate retry is not needed.';
+      return 'Statflo showed that the skipped lines were already messaged recently. This is normal. No retry is needed for those lines.';
     case 'matching_message':
       return 'A matching message was already present. These skips did not send anything new and do not establish a waiting period.';
     case 'protected_skip':
@@ -41,7 +41,8 @@ export function filterOwnerRuns(runs, filter) {
   }
 }
 
-// Keep free-form support notes and ticket references out of repair bundles.
-export function exportOwnerRun({ skipFeedback, ...run }) {
+// Identity is only for account lookup on screen. Omit it (including legacy
+// server fields), free-form notes and ticket references from repair bundles.
+export function exportOwnerRun({ skipFeedback, actorEmail, actorName, lockedUsername, ...run }) {
   return { ...run, skipFeedback: skipFeedback ? { answer: skipFeedback.answer } : null };
 }

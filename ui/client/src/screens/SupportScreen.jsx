@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { ArrowLeft, Send, FileText, CheckCircle, AlertTriangle, Loader2 } from 'lucide-react';
 import { getAccessToken } from '../lib/cloudApi';
 import { supportReportDescription } from '../lib/supportReportDetails.js';
+import { runIncomplete } from '../lib/runGuidance.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -111,7 +112,8 @@ export default function SupportScreen({ user, account }) {
     setLogUnavailableReason(null);
     if (failedRunPrompt) {
       const partialFailure = promptedRunStatus === 'completed_with_errors';
-      setSubject(partialFailure ? 'StatfloBot run completed with errors' : 'StatfloBot failed run report');
+      setSubject(runIncomplete({ status: promptedRunStatus }) ? 'StatfloBot incomplete run report'
+        : partialFailure ? 'StatfloBot run completed with errors' : 'StatfloBot failed run report');
     }
   }, [attachLatestLog, attachHistoryRun, failedRunPrompt, promptedRunStatus]);
 
@@ -426,7 +428,7 @@ export default function SupportScreen({ user, account }) {
                       className="flex-shrink-0 ml-2 px-2 py-0.5 rounded-full text-xs"
                       style={{ background: 'rgba(99,102,241,0.12)', color: '#818cf8' }}
                     >
-                      {logStatus}
+                      {String(logStatus).replaceAll('_', ' ')}
                     </span>
                   )}
                 </div>

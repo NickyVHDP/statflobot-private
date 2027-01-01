@@ -59,7 +59,7 @@ test('missing, ambiguous, disabled, covered or hidden sends never click', () => 
     ['disabled', f => f.button.disabled = true],
     ['disabled', f => f.button.style = { pointerEvents: 'none' }],
     ['disabled', f => f.add(f.notices, { innerText: 'Contact has opted out' })],
-    ['disabled', f => f.add(f.notices, { innerText: 'You contacted them too recently.' })],
+    ['cooldown', f => f.add(f.notices, { innerText: 'You contacted them too recently.' })],
     ['disabled', f => f.add(f.notices, { innerText: 'Hey, hold on!' })],
   ]) {
     const f = fixture();

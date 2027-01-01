@@ -20,18 +20,18 @@ const assert = require('node:assert/strict');
 
 const { SKIP_REASONS, resolveSkipReason, detectSmsBlockedOrCooldownState } = require('../src/statflo');
 
-/**
- * Minimal page double. detectSmsBlockedOrCooldownState() calls page.evaluate()
- * three times: visible text, then composer state, then the SMS button list.
- */
+// Exercise the serialized notice predicate with a synthetic alert, not a
+// mock classifier that knows the expected verdict.
 function fakePage(visibleText) {
-  let call = 0;
   return {
-    evaluate: async () => {
-      call += 1;
-      if (call === 1) return visibleText;
-      if (call === 2) return { found: false };
-      return [];
+    evaluate: async (fn, arg) => {
+      if (arg !== 'notice') return visibleText;
+      const alert = { innerText: visibleText, isConnected: true, closest: () => null,
+        getBoundingClientRect: () => ({ width: 240, height: 40 }) };
+      return require('node:vm').runInNewContext('(' + fn + ')("notice")', {
+        document: { querySelectorAll: () => [alert] },
+        window: { getComputedStyle: () => ({ visibility: 'visible' }) },
+      });
     },
   };
 }

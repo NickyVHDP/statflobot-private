@@ -12,6 +12,9 @@
  */
 
 import { randomBytes } from 'crypto';
+import privacy from './diagnosticPrivacy.cjs';
+
+export const { redactDiagnosticText } = privacy;
 
 /** Crockford Base32 — no I, L, O, U, so a reference can be read down a phone. */
 const BASE32_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -47,36 +50,6 @@ export function isUuid(value: unknown): boolean {
   return typeof value === 'string' && UUID_RE.test(value.trim());
 }
 
-// Deliberately reject a whole line, before path shortening or length caps.
-// A legacy "[.../callback?...]" no longer has a parseable URL or origin.
-// Keep this list in sync across the independently packaged desktop and web.
-const PRIVATE_DIAGNOSTIC = [
-  /[?#]\S|%(?:25)*(?:3f|23|3d)|\\u00(?:3f|23|3d)|&(?:amp;)?[\w.-]+=/i,
-  /\b(?:https?|wss?):(?:\/|\\)|\b(?:cachedUrl|liveHref|redirectUri|callbackUrl)\b/i,
-  /(?:^|[^a-z0-9])(?:oauth2?|oidc|saml2?|samlresponse|samlrequest|relaystate|sso|authorize|callback|okta[-_]token[-_]storage)(?:$|[^a-z0-9])/i,
-  /(?:^|[^a-z0-9])(?:authorization|bearer|cookie|password|secret|nonce|api[_ -]?key|client[_ -]?secret|(?:access|refresh|session|id|auth|oauth|security)[_ -]?token|(?:auth|authorization)[_ -]?code|code[_ -]?(?:verifier|challenge)|redirect[_ -]?uri|session[_ -]?state|token[_ -]?type|jwt)(?:$|[^a-z0-9])/i,
-  /\b(?:token|assertion|signature|session[_-]?id|ticket|code|state)["'\\]*\s*[:=]\s*(?!(?:rows|empty|attached|detached|visible|hidden|dnc|eligible|no-compose|recently-messaged|holdOn|0|1|2|null)(?=\s|$))/i,
-  /\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.|\bRUFLO-[a-z0-9]{4,}|supabase.*key/i,
-];
-
-// Only these literal selectors in known wait/selector syntax are CSS, not
-// URL fragments. Keep checking the rest of the line for credential material.
-function isPrivateDiagnostic(line: string) {
-  const inspected = line.includes('#') ? line.replace(
-    /(?:\bsel(?:ector)?=|\b(?:locator|waitForSelector)\(|\bwaiting for )\\?["']?(?:select#conversationSelectType|(?:textarea|input)?#message-input)(?=$|[\s,"'\\)])/g,
-    '[selector]',
-  ) : line;
-  return PRIVATE_DIAGNOSTIC.some(pattern => pattern.test(inspected));
-}
-
-export function redactDiagnosticText(value: unknown): string {
-  return String(value ?? '').split('\n').map(line => {
-    if (!isPrivateDiagnostic(line)) return line;
-    const marker = line.match(/^(?:\[(?:INFO|WARN|ERROR)\] )?\[[A-Z][A-Z0-9_]{1,64}\](?=\s|$)/)?.[0];
-    return marker ? marker + ' [REDACTED]' : '[REDACTED]';
-  }).join('\n');
-}
-
 // Older desktop clients can still submit JSONL. Strip metadata, unescape
 // quoted fields before filtering them and retain only the recorded version.
 function unpackLegacyDiagnostics(value: unknown): string {
@@ -93,39 +66,32 @@ function unpackLegacyDiagnostics(value: unknown): string {
   return version ? '[INFO] [RUN_VERSION] appVersion=' + version + '\n' + text : text;
 }
 
-/**
- * Defense-in-depth redaction for owner-visible support diagnostics.
- *
- * Run history is already sanitized by the desktop reporter, but historical
- * versions used narrower name patterns. Apply the same protection again at the
- * cloud boundary so the on-demand owner endpoint cannot surface customer
- * names, contact data, account ids, filesystem paths, or credential material.
- */
-export function sanitizeSupportDiagnosticText(value: unknown): string {
-  const sensitive = /\b(cookie|bearer|password|secret|api[_\s-]?key|access_?token|refresh_?token|supabase.*key)\b/i;
-  const contentMarker = /\b(DEBUG_VISIBLE_TEXT|DEBUG_COMPOSER_STATE|DEBUG_CLICKABLE_SMS_LINES|SESSION_MEMORY_COOLDOWN_CLIENT_SKIPPED|SMS_LINE_KEYS|CLIENT_CARD_SKIPPED_ALREADY_SEEN|SESSION_CLIENT_ALREADY_SEEN|SESSION_CLIENT_REMEMBERED|CLIENT_CARD_SELECTED|CLIENT_CARD_CLICK_STALE)\b/i;
-  return redactDiagnosticText(unpackLegacyDiagnostics(value))
-    .split('\n')
-    .filter((line) => !sensitive.test(line) && !contentMarker.test(line))
-    .map((line) => line
-      // Keep these event templates in sync with src/run-reporter.js.
-      .replace(/(\[(?:DUPLICATE_PROTECTION|DUPLICATE_VISIBLE_CLIENT_SKIPPED_THIS_RUN|SEND_NOT_CONFIRMED|CLIENT_SUCCESS_TRACKED|CLIENT_HANDLED_TRACKED)\])\s+.*/g, '$1 [REDACTED]')
-      .replace(/^(\[[A-Z]+\]\s+).+:(?= (?:\d+ enabled SMS|trying SMS line|SMS line \d+ failed|reloading client profile|Message SENT|.{1,64} complete — Send button confirmed enabled))/, '$1[REDACTED]:')
-      .replace(/\bkey=(?:label|tel|pos):[^\r\n]*/gi, 'key=[REDACTED]')
-      .replace(/\bclient=(['"])[\s\S]*?\1/gi, 'client="[REDACTED]"')
-      .replace(/\bclient=[^\s].*?\s+key=\S+/gi, 'client=[REDACTED] key=[REDACTED]')
-      .replace(/\bname=(['"])[\s\S]*?\1/gi, 'name="[REDACTED]"')
-      .replace(/\b(ctx=(?:client|everyone))-.*?-line\d+\b/gi, '$1-[REDACTED]-line')
-      .replace(/(Opening client:\s*)[^\n]+/gi, '$1[REDACTED]')
-      .replace(/(\[[A-Z]+\]\s+)[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+)+:/g, '$1[REDACTED]:')
-      .replace(/([?&]client=)[^&\s]+/gi, '$1[REDACTED]')
-      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[REDACTED_EMAIL]')
-      .replace(/(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g, '[REDACTED_PHONE]')
-      .replace(/(?<!\d)(?:\+?1)?\d{10}(?!\d)/g, '[REDACTED_PHONE]')
-      .replace(/(?:\/[^\s"'\\]+){3,}\/([^/\s"'\\]+)/g, '[.../$1]')
-      .replace(/(?:[A-Z]:\\[^\s"'\\]+\\){2,}([^\\\s"']+)/g, '[...\\$1]'))
-    .join('\n')
-    .slice(-250_000);
+// Keep complete, already projected records. Retain whole-run metadata and the
+// stop reason even when old noisy uploads exceed the admin/email text budget.
+function boundedDiagnostics(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const lines = text.split('\n');
+  const header = ['RUN_VERSION', 'RUN_DIAGNOSTICS', 'RUN_EVIDENCE']
+    .map(key => lines.find(line => line.startsWith('[INFO] [' + key + '] ')))
+    .filter(Boolean).join('\n');
+  const notice = '[INFO] [LOG_EXCERPT] earlier entries omitted';
+  const start = (header ? header + '\n' : '') + notice + '\n';
+  const result = lines.find(line => /^\[(?:INFO|ERROR|WARN)\] \[RUN_RESULT\] /.test(line));
+  let remaining = maxChars - start.length - (result ? result.length + 1 : 0);
+  const tail = [];
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index];
+    if (line === result || /^\[INFO\] \[RUN_(?:VERSION|DIAGNOSTICS|EVIDENCE)\] /.test(line)) continue;
+    if (line.length + 1 > remaining) break;
+    tail.push(line);
+    remaining -= line.length + 1;
+  }
+  if (result) tail.unshift(result);
+  return (start + tail.reverse().join('\n')).slice(0, maxChars);
+}
+
+export function sanitizeSupportDiagnosticText(value: unknown, maxChars = 250_000): string {
+  return boundedDiagnostics(redactDiagnosticText(unpackLegacyDiagnostics(value)), maxChars);
 }
 
 // ── Versions ────────────────────────────────────────────────────────────────
@@ -161,7 +127,7 @@ export function versionedSupportDiagnostics(value: unknown, version: unknown): s
   const text = sanitizeSupportDiagnosticText(value)
     .replace(/^\[INFO\]\s+\[RUN_VERSION\] appVersion=\S+\s*$/gm, '')
     .trim();
-  return header + text.slice(-(250_000 - header.length));
+  return header + boundedDiagnostics(text, 250_000 - header.length);
 }
 
 /**
@@ -369,8 +335,9 @@ export function clampText(value: unknown, max: number): string | null {
  * A full path names the account on the machine; a bare filename does not.
  */
 export function safeLogReference(value: unknown): string | null {
-  const str = redactDiagnosticText(value).trim();
+  const str = String(value ?? '').trim();
   if (!str) return null;
   const basename = str.split(/[\\/]/).pop() ?? '';
-  return basename ? basename.slice(0, 200) : null;
+  return /^(?:run-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.log|cloud-run-[a-f0-9-]{36}\.txt|latest-run\.log)$/i.test(basename)
+    ? basename : null;
 }

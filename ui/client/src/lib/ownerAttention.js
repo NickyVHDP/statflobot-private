@@ -91,7 +91,7 @@ export function summarizeReliability(data, now = Date.now()) {
   const activeUsers7d = new Set(runs.filter(run => {
     const at = Date.parse(run.created_at ?? '');
     return Number.isFinite(at) && at >= sevenDayCutoff;
-  }).map(run => run.lockedUsername || run.actorEmail).filter(Boolean)).size;
+  }).map(run => run.actorEmail).filter(Boolean)).size;
   const earliestAt = timestamps.length ? Math.min(...timestamps) : now;
   const observedDays = Math.min(
     retentionDays,

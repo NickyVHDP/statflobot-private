@@ -41,4 +41,14 @@ const KNOWN_RESULTS = Object.freeze([
   'browser_closed',
 ]);
 
-module.exports = { normalizeClientOutcome, KNOWN_RESULTS };
+// Keep the exact reason in RUN_RESULT; cloud history stores only a bounded
+// status, never a synthetic contact failure or skip for a list-level stop.
+function interruptionStatus(reason) {
+  if (reason === 'statflo-sign-in-required') return 'sign_in_required';
+  if (reason === 'smartlist-exhaustion-unverified' ||
+      reason === 'smartlist-visible-already-processed' ||
+      reason === 'statflo-transition-unresolved') return 'incomplete';
+  return null;
+}
+
+module.exports = { normalizeClientOutcome, KNOWN_RESULTS, interruptionStatus };

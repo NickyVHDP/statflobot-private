@@ -58,7 +58,7 @@ export async function POST(req: NextRequest) {
   const currentKey = normalizeIdentity((lockedLicense as any)?.statflo_identity ?? '');
 
   if (currentKey && currentKey !== identityKey) {
-    console.log(`[IDENTITY_MISMATCH] userId=${user.id} locked=${currentKey} attempted=${identityKey}`);
+    console.log('[IDENTITY_MISMATCH]');
     return NextResponse.json(
       { ok: false, reason: 'mismatch', lockedKey: currentKey },
       { status: 409 }
@@ -66,7 +66,7 @@ export async function POST(req: NextRequest) {
   }
 
   if (currentKey === identityKey && currentKey.length > 0) {
-    console.log(`[IDENTITY_MATCHED] userId=${user.id} key=${identityKey}`);
+    console.log('[IDENTITY_MATCHED]');
     return NextResponse.json({ ok: true, action: 'matched', identityKey });
   }
 
@@ -111,7 +111,7 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  console.log(`[IDENTITY_LOCKED] userId=${user.id} key=${identityKey} raw=${rawValue}`);
+  console.log('[IDENTITY_LOCKED]');
   return NextResponse.json({ ok: true, action: 'locked', identityKey });
 }
 

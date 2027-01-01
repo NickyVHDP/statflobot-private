@@ -4,10 +4,10 @@
  *
  * Usage:
  *   const logger = require('./logger');
- *   logger.info('Processing client', { name: 'John Smith' });
- *   logger.warn('SMS button not found on line 2');
- *   logger.error('Failed to open DNC modal', err);
- *   logger.success('Message sent to John Smith');
+ *   logger.info('[CLIENT_LINE_SCAN] linesDetected=2');
+ *   logger.warn('[SMS_LINE_CLICK_ERROR] line=2');
+ *   logger.error('[DNC_MENU_NOT_FOUND]');
+ *   logger.success('[SMS_SENT]');
  *   logger.summary({ processed: 5, messaged: 3, dnc: 1, skipped: 1, failed: 0 });
  */
 
@@ -18,7 +18,7 @@ const path = require('path');
 const chalk = require('chalk');
 
 const config = require('./config');
-const { redactDiagnosticText, redactDiagnosticField } = require('./diagnostic-privacy');
+const { redactDiagnosticLine } = require('./diagnostic-privacy');
 const { normalizeAppVersion } = require('./run-version');
 const runAppVersion = normalizeAppVersion(process.env.STATFLOBOT_APP_VERSION) || 'unknown';
 
@@ -35,29 +35,21 @@ function ts() {
   return new Date().toISOString();
 }
 
-function safeStringify(value) {
-  try {
-    return JSON.stringify(value, redactDiagnosticField);
-  } catch {
-    return '[Circular or non-serializable]';
-  }
+// A single sanitized record goes to both destinations. Error stacks and
+// arbitrary objects (including their property names) are not log fields.
+function write(level, message) {
+  const msg = redactDiagnosticLine(message);
+  const record = { ts: ts(), appVersion: runAppVersion, level, msg };
+  fs.appendFileSync(logFilePath, JSON.stringify(record) + '\n', 'utf8');
+  return record;
 }
 
-function write(level, msg, data) {
-  try {
-    const line = JSON.stringify({ ts: ts(), appVersion: runAppVersion, level, msg, ...(data ? { data } : {}) }, redactDiagnosticField);
-    fs.appendFileSync(logFilePath, line + '\n', 'utf8');
-  } catch {
-    const fallback = JSON.stringify({ ts: ts(), appVersion: runAppVersion, level, msg: redactDiagnosticText(msg), data: '[non-serializable]' });
-    fs.appendFileSync(logFilePath, fallback + '\n', 'utf8');
-  }
-}
-
-function formatData(data) {
-  if (!data) return '';
-  if (data instanceof Error) return ` — ${data.message}`;
-  if (typeof data === 'object') return ' ' + safeStringify(data);
-  return ` ${data}`;
+function emit(level, label, color, message) {
+  const record = write(level, message);
+  if (level === 'debug' && !process.env.DEBUG) return;
+  const output = color('[' + label + '] ' + record.ts) + ' ' + record.msg;
+  if (level === 'error') console.error(output);
+  else console.log(output);
 }
 
 // ─── Public API ─────────────────────────────────────────────────────────────
@@ -66,43 +58,18 @@ const logger = {
   /** Current log file path — handy to print at run start */
   logFile: logFilePath,
 
-  info(msg, data) {
-    console.log(chalk.cyan(`[INFO]  ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
-    write('info', msg, data);
-  },
-
-  warn(msg, data) {
-    console.log(chalk.yellow(`[WARN]  ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
-    write('warn', msg, data);
-  },
-
-  error(msg, data) {
-    const dataStr = data instanceof Error
-      ? formatData(data) + (data.stack ? `\n${data.stack}` : '')
-      : formatData(data);
-    console.error(chalk.red(`[ERROR] ${ts()}`) + ' ' + redactDiagnosticText(msg + dataStr));
-    write('error', msg, data instanceof Error ? { message: data.message, stack: data.stack } : data);
-  },
-
-  success(msg, data) {
-    console.log(chalk.green(`[OK]    ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
-    write('success', msg, data);
-  },
-
-  debug(msg, data) {
-    // Only printed when DEBUG env var is set
-    if (process.env.DEBUG) {
-      console.log(chalk.gray(`[DEBUG] ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
-    }
-    write('debug', msg, data);
-  },
+  info(msg)    { emit('info', 'INFO', chalk.cyan, msg); },
+  warn(msg)    { emit('warn', 'WARN', chalk.yellow, msg); },
+  error(msg)   { emit('error', 'ERROR', chalk.red, msg); },
+  success(msg) { emit('success', 'OK', chalk.green, msg); },
+  debug(msg)   { emit('debug', 'DEBUG', chalk.gray, msg); },
 
   // ─── Run-level summaries ──────────────────────────────────────────────────
 
   banner(title) {
     const line = '─'.repeat(60);
     console.log(chalk.bold.blue(`\n${line}`));
-    console.log(chalk.bold.blue(`  ${redactDiagnosticText(title)}`));
+    console.log(chalk.bold.blue(`  ${redactDiagnosticLine(title)}`));
     console.log(chalk.bold.blue(`${line}\n`));
     write('banner', title);
   },
@@ -123,7 +90,8 @@ const logger = {
     console.log(chalk.bold(`\n${line}`));
     console.log(chalk.bold('  RUN SUMMARY'));
     console.log(chalk.bold(`${line}`));
-    console.log(`  List      : ${chalk.cyan(redactDiagnosticText(stats.list))}`);
+    const list = /^(?:1st|2nd|3rd)(?: Attempt)?$/.test(stats.list) ? stats.list : 'unknown';
+    console.log(`  List      : ${chalk.cyan(list)}`);
     console.log(`  Mode      : ${chalk.red('LIVE')}`);
     console.log(`  Processed : ${stats.processed}`);
     console.log(`  Messaged  : ${chalk.green(stats.messaged)}`);
@@ -132,16 +100,16 @@ const logger = {
     // Break skips down by cause so DNC / already-messaged clients are readable
     // at a glance instead of looking like unexplained non-sends.
     for (const [reason, count] of Object.entries(stats.skipReasons ?? {})) {
-      console.log(redactDiagnosticText(`    · ${reason}: ${count}`));
+      console.log(redactDiagnosticLine(`[RUN_SKIP_REASON] reason=${reason} total=${count}`));
     }
     if ((stats.duplicateSkipped ?? 0) > 0) {
       console.log(`  Dup. Rows : ${stats.duplicateSkipped} (already handled this run — not re-sent)`);
     }
     console.log(`  Failed    : ${stats.failed > 0 ? chalk.red(stats.failed) : stats.failed}`);
     console.log(chalk.bold(`${line}\n`));
-    console.log(`  Log file  : ${logFilePath}`);
+    console.log(`  Log file  : ${path.basename(logFilePath)}`);
     console.log(chalk.bold(`${line}\n`));
-    write('summary', status === 'completed' ? 'run complete' : 'run ' + status, stats);
+    write('summary', status === 'completed' ? 'run complete' : 'run ' + status);
   },
 };
 

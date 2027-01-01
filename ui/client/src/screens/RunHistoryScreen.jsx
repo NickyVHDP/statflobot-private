@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Check, Copy, Download, History, LifeBuoy, Loader2, RefreshCw, Send, SkipForward } from 'lucide-react';
 import { getAccessToken } from '../lib/cloudApi.js';
-import { runFailed, runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
+import { incompleteSummary, runFailed, runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
 import RunFollowupThread from '../components/RunFollowupThread.jsx';
 
 const STATUS = {
   completed: { label: 'Complete', color: '#86efac', bg: 'rgba(34,197,94,0.10)' },
   completed_with_errors: { label: 'Client errors', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
   completed_no_sends: { label: 'Needs review', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
+  incomplete: { label: 'Incomplete', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
+  sign_in_required: { label: 'Sign-in required', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
   failed: { label: 'Run failed', color: '#f87171', bg: 'rgba(248,113,113,0.10)' },
   stopped: { label: 'Stopped', color: '#94a3b8', bg: 'rgba(148,163,184,0.10)' },
   browser_closed: { label: 'Browser closed', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
@@ -16,6 +18,7 @@ const STATUS = {
 
 function historyStatus(run) {
   if (runFailed(run)) return STATUS.failed;
+  if (run.status === 'completed_no_sends' && !runNeedsReview(run)) return STATUS.completed;
   if (run.status === 'completed' && runNeedsReview(run)) {
     return Number(run.failed_count) > 0 ? STATUS.completed_with_errors : STATUS.completed_no_sends;
   }
@@ -36,7 +39,9 @@ function buildSummary(run) {
     `List: ${run.list_name || 'Unknown'}`,
     `Mode: ${run.mode || 'Unknown'}`,
     `Status: ${run.status}`,
+    incompleteSummary(run),
     `Clients reached: ${run.sent_count}  Skipped (incl. DNC): ${run.skipped_count}  Failed clients: ${run.failed_count}`,
+    `DNC: ${run.dnc_count ?? 0}  Duplicate rows ignored: ${run.duplicate_skipped_count ?? 0}`,
     run.app_version ? `App version: ${run.app_version}` : '',
     run.platform ? `Platform: ${run.platform}` : '',
     '',
@@ -225,6 +230,7 @@ export default function RunHistoryScreen({ isAdmin = false }) {
               </div>
             ) : runs.map(run => {
               const status = historyStatus(run);
+              const interruption = incompleteSummary(run);
               const active = selected?.id === run.id;
               return (
                 <button
@@ -241,7 +247,7 @@ export default function RunHistoryScreen({ isAdmin = false }) {
                     <span className="text-[11px] px-2 py-0.5 rounded-full whitespace-nowrap" style={{ color: status.color, background: status.bg }}>{status.label}</span>
                   </div>
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs" style={{ color: '#94a3b8' }}>
-                    <span style={{ color: '#86efac' }}>{run.sent_count} reached</span>
+                    <span style={{ color: interruption ? '#fbbf24' : '#86efac' }}>{interruption || `${run.sent_count} reached`}</span>
                     <span>{run.skipped_count} skipped</span>
                     <span style={{ color: run.failed_count ? '#f87171' : '#94a3b8' }}>{run.failed_count} failed clients</span>
                   </div>

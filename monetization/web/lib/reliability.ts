@@ -145,7 +145,12 @@ export function classifySkips(run: {
   }
   if (matching === total) return { category: 'matching_message', categoryLabel: 'Existing message matched', needsReview: false };
   if (matching > 0) return { category: 'protected_skip', categoryLabel: 'Protected skips', needsReview: false };
-  if (cooldown === total) return { category: 'cooldown', categoryLabel: 'Cooldown recorded', needsReview: false };
+  if (cooldown === total) {
+    const categoryLabel = total === 1 && count('SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE') === 1
+      ? 'Normal skip: this line was already messaged recently'
+      : 'Normal skips: the checked lines were already messaged recently';
+    return { category: 'cooldown', categoryLabel, needsReview: false };
+  }
   if (dnc === total) return { category: 'dnc', categoryLabel: run.dnc_count > 0 ? 'DNC recorded' : 'DNC signals', needsReview: false };
   return { category: 'protected_skip', categoryLabel: 'Cooldown & DNC signals', needsReview: false };
 }
@@ -153,6 +158,17 @@ export function classifySkips(run: {
 const DIAGNOSTIC_LABELS: Record<string, string> = {
   sms_missing: 'SMS control missing',
   sms_hidden: 'SMS control hidden',
+  sms_offscreen: 'SMS control outside viewport after scrolling',
+  sms_covered: 'SMS control covered',
+  sms_detached: 'SMS control detached',
+  sms_identity_changed: 'SMS target changed',
+  sms_identity_ambiguous: 'SMS line identity ambiguous',
+  sms_unsettled: 'SMS control still moving',
+  sms_dispatched: 'SMS control clicked',
+  sms_no_composer: 'No composer after SMS click',
+  sms_blocked: 'Messaging blocked',
+  sms_dnc: 'Opt-out signal',
+  sms_cooldown: 'This line was already messaged recently',
   sms_disabled: 'SMS control disabled',
   sms_ready: 'SMS control ready',
   sms_recovered: 'SMS control ready on recheck',
@@ -171,7 +187,7 @@ const DIAGNOSTIC_LABELS: Record<string, string> = {
   hold_hidden: 'Wait text in hidden content',
   hold_unscoped: 'Wait text outside notice',
   hold_notice: 'Visible wait notice',
-  cooldown_signal: 'Waiting-period signal',
+  cooldown_signal: 'Statflo showed a recent-message notice',
   dnc_signal: 'DNC signal',
   dnc_unverified: 'DNC not verified',
   profile_unavailable: 'Account view unavailable',
@@ -267,12 +283,47 @@ export function runDiagnostics(log: string | null) {
   }
 }
 
+const EVIDENCE_LABELS = new Map(Object.entries({
+  ...DIAGNOSTIC_LABELS,
+  send_clicked: 'Send clicked', send_accepted: 'Send accepted · delivery not verified',
+  send_uncertain: 'Send not confirmed · do not retry', profile_fallback: 'Switched to View Account',
+  dnc_detected: 'Opt-out detected', dnc_withheld: 'DNC not logged',
+  list_populated: 'Filtered cards visible', list_empty: 'Explicit empty results visible',
+  list_missing_panel: 'No verified Smart Lists results panel',
+  list_filter_mismatch: 'Different attempt filter visible', list_filter_unverified: 'Applied filter not verified',
+  list_tab_inactive: 'Smart Lists tab not active', list_loading: 'Results still loading',
+  list_unreadable: 'Page check could not be read', list_auth_transition: 'Sign-in transition',
+  list_stale: 'No fresh results after Apply', list_unstable: 'Results did not settle',
+  list_no_empty_proof: 'No cards or explicit empty result', list_conflict: 'Cards and empty message both visible',
+  list_card_changed: 'Card changed or could not be verified', list_already_seen: 'All visible cards already handled',
+}));
+
+// Defensive projection: never pass through raw header values or renderer text.
+export function runEvidence(log: string | null) {
+  const header = log?.match(/^\[INFO\] \[RUN_EVIDENCE\] ([^\r\n]{1,3000})$/m);
+  if (!header) return null;
+  const valid = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= 999999;
+  try {
+    const { v, stop, events, omitted } = JSON.parse(header[1]);
+    if (v !== 1 || !valid(omitted) || !Array.isArray(events) || events.length > 60 ||
+        typeof stop !== 'string' || !/^(?:none|unknown|uncaught-exception|run-interrupted|statflo-(?:sign-in-required|transition-unresolved)|smartlist-(?:visible-already-processed|exhaustion-unverified)|(?:smart|status)list-recovery-failed-(?:after-outcome|before-exhaustion))$/.test(stop)) return null;
+    const rows = [];
+    for (const tuple of events) {
+      if (!Array.isArray(tuple) || tuple.length !== 3 || !valid(tuple[0]) || !valid(tuple[1])) return null;
+      const label = EVIDENCE_LABELS.get(tuple[2]);
+      if (!label) return null;
+      rows.push({ client: tuple[0], attempt: tuple[1], label });
+    }
+    return { stop, rows, omitted };
+  } catch { return null; }
+}
+
 // Only fixed labels and numeric run positions are exposed, not any
 // untrusted field from the header. Trace records clients, not SMS lines.
 const TRACE_LABELS = new Map(Object.entries({
   F: 'Client error', X: 'Send not confirmed', T: 'Message box timed out',
   H: 'Hold On · unconfirmed', M: 'Composer unavailable', A: 'Account unavailable',
-  U: 'Eligibility unclear', B: 'Mixed restrictions', C: 'Cooldown signal',
+  U: 'Eligibility unclear', B: 'Mixed restrictions', C: 'Normal skip: already messaged recently',
   D: 'DNC signal', R: 'Existing message matched', K: 'Other skip',
   S: 'Marked sent', G: 'No recorded outcome',
 }));

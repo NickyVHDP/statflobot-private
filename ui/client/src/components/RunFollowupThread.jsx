@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Loader2, MessageCircle, Send } from 'lucide-react';
+import { incompleteSummary } from '../lib/runGuidance.js';
 import {
   fetchAdminRunFollowup,
   fetchRunFollowups,
@@ -12,7 +13,12 @@ function dateLabel(value) {
 }
 
 function suggestedMessage(run) {
-  const name = run.lockedUsername || run.actorName || 'there';
+  const name = run.actorName || 'there';
+  const incomplete = incompleteSummary(run);
+  if (run.skipCategory === 'cooldown' && !run.needsReview && !incomplete) {
+    return `Hi ${name} — Statflo showed that the lines skipped in your ${dateLabel(run.created_at)} run were already messaged recently. These skips are normal. No action is needed.`;
+  }
+  if (incomplete) return `Hi ${name} — I’m following up on your ${dateLabel(run.created_at)} StatfloBot run. ${incomplete} What did Statflo show when the run stopped? Please leave earlier sends as they are.`;
   return `Hi ${name} — I’m following up on your ${dateLabel(run.created_at)} StatfloBot run, which recorded ${run.sent_count || 0} sent and ${run.skipped_count || 0} skipped. Do you remember what you saw during the run? If you’re not sure, please install the latest update and try one more run. If it happens again, reply here and I’ll review the new run so I can fix it correctly for you.`;
 }
 
@@ -48,7 +54,7 @@ export default function RunFollowupThread({ run, owner = false }) {
   async function send() {
     const trimmed = body.trim();
     if (!trimmed || sending) return;
-    if (owner && !window.confirm(`Send this private question to ${run.lockedUsername || run.actorEmail || 'this user'}?`)) return;
+    if (owner && !window.confirm(`Send this private question to ${run.actorEmail || 'this user'}?`)) return;
     setSending(true);
     setError(null);
     try {

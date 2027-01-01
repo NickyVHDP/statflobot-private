@@ -7,7 +7,7 @@ import LogPanel from './components/LogPanel.jsx';
 import RunMap from './components/RunMap.jsx';
 import EmbeddedBrowserPanel from './components/EmbeddedBrowserPanel.jsx';
 import CompletionModal from './components/CompletionModal.jsx';
-import { completionStatus, runFailed, runGuidance, runNeedsReview } from './lib/runGuidance.js';
+import { completionStatus, runFailed, runGuidance, runIncomplete, runNeedsReview } from './lib/runGuidance.js';
 import LoginBanner from './components/LoginBanner.jsx';
 import MessageEditor from './components/MessageEditor.jsx';
 import WelcomeModal, { shouldShowWelcome } from './components/WelcomeModal.jsx';
@@ -121,7 +121,7 @@ function AppInner() {
   const activeSupportNotice = supportNotice?._ownerUserId === user?.id ? supportNotice : null;
   const [deviceRegResult, setDeviceRegResult] = useState(null);
   const [lastRunLogFile, setLastRunLogFile] = useState(null);
-  const [lastRunStatus,  setLastRunStatus]  = useState(null); // 'complete'|'stopped'|'error'
+  const [lastRunStatus,  setLastRunStatus]  = useState(null); // completionStatus or server resync
   const [lastDiagnostics, setLastDiagnostics] = useState(null);
   const [serverVersionData, setServerVersionData] = useState(null);
   const [serverVersionChecked, setServerVersionChecked] = useState(false);
@@ -132,7 +132,6 @@ function AppInner() {
   const [identityBlockMessage, setIdentityBlockMessage] = useState(null);
   const [lockedStatfloIdentity, setLockedStatfloIdentity] = useState(() => {
     const stored = localStorage.getItem('statfloIdentityKey');
-    if (stored) console.log(`[IDENTITY_LOCALSTORAGE_LOAD] key=${stored}`);
     return stored || null;
   });
   const [showStatfloIdentityModal, setShowStatfloIdentityModal] = useState(false);
@@ -316,7 +315,6 @@ function AppInner() {
     getAccessToken().then(async token => {
       if (!token) return;
       try {
-        console.log(`[IDENTITY_UI_CHECK_START] userId=${user?.sub ?? user?.id ?? '(none)'}`);
         const res = await fetch('/api/identity', {
           headers: { Authorization: `Bearer ${token}` },
         });
@@ -325,11 +323,9 @@ function AppInner() {
           return;
         }
         const data = await res.json();
-        console.log(`[IDENTITY_UI_CHECK_RESULT] identityKey=${data.identityKey ?? 'null'} source=${data.source ?? 'unknown'} checkedPath=${data.checkedPath ?? 'none'}`);
         if (data.identityKey) {
           setLockedStatfloIdentity(data.identityKey);
           localStorage.setItem('statfloIdentityKey', data.identityKey);
-          console.log(`[IDENTITY_LOCALSTORAGE_SYNC] key=${data.identityKey} source=${data.source}`);
         }
         // Do NOT clear localStorage or show modal when server returns null —
         // the localStorage backup is the source of truth until server confirms.
@@ -668,7 +664,6 @@ function AppInner() {
     }
 
     // Identity gate — require a locked Statflo username before first run.
-    console.log(`[IDENTITY_POPUP_DECISION] lockedStatfloIdentity=${lockedStatfloIdentity ?? 'null'} showModal=${!lockedStatfloIdentity}`);
     if (!lockedStatfloIdentity) {
       setShowStatfloIdentityModal(true);
       return;
@@ -687,7 +682,6 @@ function AppInner() {
           console.warn('[messages-check] server returned', res.status, '— proceeding without validation');
         } else {
           const data = await res.json();
-          console.log('[messages-check] fetched:', JSON.stringify(data));
           const key = config.list === '2nd' ? 'secondAttemptMessage' : 'thirdAttemptMessage';
           if (!data[key] || data[key].trim().length === 0) {
             setMessageBlockError(`${config.list} Attempt message is empty — save a message before starting.`);
@@ -704,7 +698,6 @@ function AppInner() {
   }, [config, hasAccess, isAdmin, backendDown, lockedStatfloIdentity, refreshAccount, startRun]);
 
   const handleIdentitySaved = useCallback((identityKey) => {
-    console.log(`[IDENTITY_MODAL_CLOSE_AFTER_SAVE] identityKey=${identityKey}`);
     setLockedStatfloIdentity(identityKey);
     localStorage.setItem('statfloIdentityKey', identityKey);
     setShowStatfloIdentityModal(false);
@@ -758,6 +751,7 @@ function AppInner() {
   // "complete" is the process lifecycle state, not proof the list finished.
   // Reconnected dashboards may have only the server stats, not the exit event.
   const headerState = runState !== 'complete' ? runState
+    : runIncomplete(stats) ? 'incomplete'
     : runFailed(stats) || lastRunStatus === 'error' ? 'error'
     : lastRunStatus === 'stopped' || ['browser_closed', 'stopped'].includes(stats?.status) ? 'stopped'
     : runNeedsReview(stats) ? 'review' : 'complete';
@@ -787,6 +781,11 @@ function AppInner() {
         }>
           <LoginBanner loginState={loginState} />
 
+          {headerState === 'incomplete' && !showCompletion && !identityMismatch && (
+            <div role="status" className="mb-4 rounded-xl border border-amber-400/25 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+              {runGuidance(stats)}
+            </div>
+          )}
           {headerState === 'error' && !showCompletion && !identityMismatch && (
             <div role="status" className="mb-4 rounded-xl border border-red-400/25 bg-red-400/10 px-4 py-3 text-sm text-red-200">
               {runGuidance({ ...stats, status: 'failed' })}
@@ -1090,9 +1089,10 @@ function AppInner() {
         <CompletionModal
           stats={completionStats || stats}
           status={lastRunStatus}
-          onClose={handleNewRun}
+          onClose={runIncomplete(completionStats || stats) ? () => setShowCompletion(false) : handleNewRun}
           onSendReport={() => {
-            const supportStatus = lastRunStatus === 'error' ? 'error' : 'completed_with_errors';
+            const run = completionStats || stats;
+            const supportStatus = runIncomplete(run) ? run.status : lastRunStatus === 'error' ? 'error' : 'completed_with_errors';
             setShowCompletion(false);
             window.location.href = `/support?attachLatestLog=1&failedRunPrompt=1&runStatus=${encodeURIComponent(supportStatus)}`;
           }}

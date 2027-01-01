@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
 import { isAdminEmail, isOwnerEmail } from '@/lib/admin';
-import { classifyReliabilityLog, classifySkips, isReportableFailure, needsLineReview, runDiagnostics, runPositions, skipEventExcerpt } from '@/lib/reliability';
+import { classifyReliabilityLog, classifySkips, isReportableFailure, needsLineReview, runDiagnostics, runPositions, runEvidence, skipEventExcerpt } from '@/lib/reliability';
 import { compareVersions, getPublicAppVersion, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
 import { loadOwnerSkipFeedback } from '@/lib/ownerSkipFeedback';
+import { runInterruption } from '@/lib/runInterruption';
 
 export const dynamic = 'force-dynamic';
 const HISTORY_DAYS = 30;
@@ -62,24 +63,14 @@ export async function GET(req: NextRequest) {
 
   const rows = (data ?? []) as ReliabilityRunRow[];
   const userIds = [...new Set(rows.map((run) => run.user_id).filter(Boolean))];
-  const [{ data: profiles, error: profilesError }, { data: licenses, error: licensesError }, feedback] = await Promise.all([
+  const [{ data: profiles, error: profilesError }, feedback] = await Promise.all([
     userIds.length
       ? svc.from('profiles').select('id, email, full_name').in('id', userIds)
-      : { data: [], error: null },
-    userIds.length
-      ? svc
-          .from('licenses')
-          .select('user_id, statflo_identity, statflo_identity_raw, created_at')
-          .in('user_id', userIds)
-          .order('created_at', { ascending: false })
       : { data: [], error: null },
     loadOwnerSkipFeedback(svc, rows),
   ]);
   if (profilesError) {
     console.warn(`[api/admin/reliability] profile lookup failed: ${profilesError.message}`);
-  }
-  if (licensesError) {
-    console.warn(`[api/admin/reliability] locked identity lookup failed: ${licensesError.message}`);
   }
   const profilesById = new Map<string, any>((profiles ?? []).map((profile: any) => [profile.id, profile]));
   const authEmailsById = new Map<string, string>();
@@ -88,12 +79,6 @@ export async function GET(req: NextRequest) {
     const { data: authData } = await svc.auth.admin.getUserById(userId);
     if (authData?.user?.email) authEmailsById.set(userId, authData.user.email);
   }));
-  const lockedIdentityByUser = new Map<string, string>();
-  for (const license of licenses ?? []) {
-    if (lockedIdentityByUser.has(license.user_id)) continue;
-    const lockedIdentity = String(license.statflo_identity_raw || license.statflo_identity || '').trim();
-    if (lockedIdentity) lockedIdentityByUser.set(license.user_id, lockedIdentity);
-  }
 
   const runs = rows.map((run) => {
     const reportableFailure = isReportableFailure(run);
@@ -101,17 +86,21 @@ export async function GET(req: NextRequest) {
     const skip = classifySkips(run);
     const diagnostics = runDiagnostics(run.raw_log_sanitized);
     const lineReview = needsLineReview(diagnostics, run.raw_log_sanitized);
-    const needsReview = reportableFailure || allSkipped || !!skip?.needsReview || lineReview;
-    const classification = reportableFailure
-      ? classifyReliabilityLog(run.raw_log_sanitized)
-      : lineReview && !skip?.needsReview
-        ? { category: 'line_review', categoryLabel: 'Check line activity', markers: [] }
-        : { category: skip?.category ?? 'successful', categoryLabel: skip?.categoryLabel ?? 'Completed run', markers: [] };
+    const interruption = runInterruption(run);
+    const normalRecentSkips = skip?.category === 'cooldown' && ['completed', 'completed_no_sends'].includes(run.status);
+    const needsReview = !!interruption || reportableFailure || (allSkipped && !normalRecentSkips) || !!skip?.needsReview || lineReview;
+    const classification = interruption
+      ? { ...interruption, markers: classifyReliabilityLog(run.raw_log_sanitized).markers }
+      : reportableFailure
+        ? classifyReliabilityLog(run.raw_log_sanitized)
+        : lineReview && !skip?.needsReview
+          ? { category: 'line_review', categoryLabel: 'Check line activity', markers: [] }
+          : { category: skip?.category ?? 'successful', categoryLabel: skip?.categoryLabel ?? 'Completed run', markers: [] };
     const profile: any = profilesById.get(run.user_id);
     const { user_id: _userId, raw_log_sanitized, ...safeRun } = run;
     // Never return arbitrary structured header values, even inside a failure log.
-    const excerpt = reportableFailure
-      ? sanitizeSupportDiagnosticText(raw_log_sanitized?.replace(/^.*\[RUN_DIAGNOSTICS\].*$/gm, '')).trim().slice(0, 10_000)
+    const excerpt = reportableFailure || interruption
+      ? sanitizeSupportDiagnosticText(raw_log_sanitized?.replace(/^.*\[RUN_(?:DIAGNOSTICS|EVIDENCE)\].*$/gm, ''), 10_000).trim()
       : skip?.needsReview || lineReview ? skipEventExcerpt(raw_log_sanitized) : null;
     return {
       ...safeRun,
@@ -122,10 +111,10 @@ export async function GET(req: NextRequest) {
       skipFeedback: feedback?.get(run.id) ?? null,
       diagnostics,
       positions: runPositions(raw_log_sanitized),
+      evidence: runEvidence(raw_log_sanitized),
       lineReview,
       actorEmail: profile?.email ?? authEmailsById.get(run.user_id) ?? 'Unknown account',
       actorName: profile?.full_name || null,
-      lockedUsername: lockedIdentityByUser.get(run.user_id) ?? null,
       raw_log_sanitized: excerpt || null,
     };
   });
@@ -143,8 +132,8 @@ export async function GET(req: NextRequest) {
   }, {});
   const latestVersions: Record<string, number> = {};
   const seenActors = new Set<string>();
-  for (const run of runs) {
-    const actor = run.lockedUsername || run.actorEmail;
+  for (const run of rows) {
+    const actor = run.user_id;
     if (!actor || seenActors.has(actor)) continue;
     seenActors.add(actor);
     const version = run.app_version || 'unknown';

@@ -5,6 +5,18 @@ import { isAdminEmail, ADMIN_LICENSE, ADMIN_SUBSCRIPTION } from '@/lib/admin';
 import { reconcilePendingPurchase, syncStripeSubscriptionForUser } from '@/lib/license';
 import { evaluateMonthlyAccess } from '@/lib/stripe';
 import { sanitizeSupportDiagnosticText } from '@/lib/supportReports';
+import { classifySkips } from '@/lib/reliability';
+
+// Send the fixed presentation label, not the diagnostic reason map.
+function dashboardRun(run: any) {
+  const { skip_reasons, ...summary } = run;
+  const skip = classifySkips(run);
+  return {
+    ...summary,
+    skipLabel: skip?.category === 'cooldown' || skip_reasons?.SKIPPED_HOLD_UNVERIFIED > 0
+      ? skip?.categoryLabel : null,
+  };
+}
 
 // Build fingerprint — VERCEL_GIT_COMMIT_SHA is injected automatically by Vercel at deploy time.
 // Falls back to 'local' in dev.
@@ -72,7 +84,7 @@ export default async function DashboardPage({
     const [devices, runsRes] = await Promise.all([
       getDevices(),
       svc.from('bot_runs')
-        .select('id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, raw_log_sanitized, app_version, platform')
+        .select('id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, dnc_count, duplicate_skipped_count, skip_reasons, raw_log_sanitized, app_version, platform')
         .eq('user_id', user.id)
         .gte('created_at', new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString())
         .order('created_at', { ascending: false })
@@ -86,7 +98,7 @@ export default async function DashboardPage({
         subscription={ADMIN_SUBSCRIPTION}
         devices={devices}
         runs={runsRes.error ? [] : (runsRes.data ?? []).map((run: any) => ({
-          ...run,
+          ...dashboardRun(run),
           raw_log_sanitized: run.raw_log_sanitized ? sanitizeSupportDiagnosticText(run.raw_log_sanitized) : null,
         }))}
         swapStatus={null}
@@ -119,7 +131,7 @@ export default async function DashboardPage({
       .limit(1)
       .single(),
     svc.from('bot_runs')
-      .select('id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, app_version, platform')
+      .select('id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, dnc_count, duplicate_skipped_count, skip_reasons, app_version, platform')
       .eq('user_id', user.id)
       .gte('created_at', new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString())
       .order('created_at', { ascending: false })
@@ -127,7 +139,7 @@ export default async function DashboardPage({
   ]);
 
   // bot_runs is a new table — silently degrade if it doesn't exist yet
-  const runs = runsRes.error ? [] : (runsRes.data ?? []);
+  const runs = runsRes.error ? [] : (runsRes.data ?? []).map(dashboardRun);
 
   const devices = await getDevices();
 
