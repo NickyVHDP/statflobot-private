@@ -12,6 +12,8 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const crypto = require('crypto');
 const { sanitizeLog } = require('../../src/run-reporter');
+const { createInterface } = require('node:readline');
+const { redactDiagnosticText, redactDiagnosticLine, redactDiagnosticField } = require('../../src/diagnostic-privacy');
 const { normalizeAppVersion, readRunVersion } = require('../../src/run-version');
 
 // ── Cloud verification setup ──────────────────────────────────────────────────
@@ -230,10 +232,19 @@ function _ringPush(line) {
   _ringLog.push(line);
   if (_ringLog.length > _RING_MAX) _ringLog.shift();
 }
-const _orig_console_log   = console.log.bind(console);
-const _orig_console_error = console.error.bind(console);
-console.log = function (...a) { _ringPush(a.map(String).join(' ')); _orig_console_log(...a); };
-console.error = function (...a) { _ringPush('[ERROR] ' + a.map(String).join(' ')); _orig_console_error(...a); };
+const terminalLog = console.log.bind(console);
+const terminalError = console.error.bind(console);
+const terminalWarn = console.warn.bind(console);
+const _orig_console_log = text => terminalLog(redactDiagnosticText(text));
+const _orig_console_error = text => terminalError(redactDiagnosticText(text));
+function logSafely(write, prefix, args) {
+  const text = redactDiagnosticText(args.map(String).join(' '));
+  _ringPush(prefix + text);
+  write(text);
+}
+console.log = (...args) => logSafely(terminalLog, '', args);
+console.error = (...args) => logSafely(terminalError, '[ERROR] ', args);
+console.warn = (...args) => logSafely(terminalWarn, '[WARN] ', args);
 
 // Per-run subprocess output buffers — cleared at each spawn, captured during run.
 let _spawnStderr = [];
@@ -489,8 +500,8 @@ function normalizeRunReportPayload(input = {}) {
     if (reasonCount > 0) skipReasons[reason] = reasonCount;
   }
   return {
-    list_name: input.list_name ? String(input.list_name).slice(0, 200) : null,
-    mode: input.mode ? String(input.mode).slice(0, 50) : null,
+    list_name: input.list_name ? redactDiagnosticText(input.list_name).slice(0, 200) : null,
+    mode: input.mode ? redactDiagnosticText(input.mode).slice(0, 50) : null,
     status: safeStatus,
     sent_count: count(input.sent_count),
     skipped_count: count(input.skipped_count),
@@ -498,7 +509,7 @@ function normalizeRunReportPayload(input = {}) {
     dnc_count: count(input.dnc_count),
     duplicate_skipped_count: count(input.duplicate_skipped_count),
     skip_reasons: skipReasons,
-    raw_log_sanitized: input.raw_log_sanitized ? String(input.raw_log_sanitized).slice(0, 10_000) : null,
+    raw_log_sanitized: input.raw_log_sanitized ? redactDiagnosticText(input.raw_log_sanitized).slice(0, 10_000) : null,
     // The server was launched by Electron with app.getVersion(). Never accept a
     // package-derived version from the bot subprocess over that runtime truth.
     app_version: SERVER_VERSION !== 'unknown'
@@ -548,7 +559,16 @@ function sanitizeLogLine(line) {
   for (const re of LOG_REDACT_PATTERNS) {
     if (re.test(line)) return '[REDACTED]';
   }
-  return line;
+  return redactDiagnosticLine(line);
+}
+
+// A callback URL can straddle arbitrary pipe chunks. Only publish complete,
+// scrubbed lines, including the last unterminated line at process exit.
+function onDiagnosticLine(stream, consume) {
+  const output = createInterface({ input: stream, crlfDelay: Infinity });
+  output.on('line', line => {
+    if (line) consume(redactDiagnosticLine(line));
+  });
 }
 
 function readLogFileSafe(filePath) {
@@ -597,35 +617,44 @@ function parseLogLevel(line) {
 }
 
 function parseStats(line) {
-  // Bot logs use '=' separator: processed=1/5, sent=1, dnc=0, skip=0, fail=0
-  // Support both '=' and ': '/' ' for flexibility.
-  const patterns = [
-    { key: 'processed', regex: /processed[=:\s]+(\d+)/i },
-    // Bot uses 'sent=' for messaged count in RUN_CLIENT_DONE / RUN_LOOP lines
-    { key: 'messaged',  regex: /(?:messaged|sent)[=:\s]+(\d+)/i },
-    { key: 'dnc',       regex: /dnc[=:\s]+(\d+)/i },
-    // Bot uses 'skip=' for skipped count
-    { key: 'skipped',         regex: /(?:skipped|skip)[=:\s]+(\d+)/i },
-    { key: 'duplicateSkipped', regex: /(?:duplicateSkipped|dupSkip)[=:\s]+(\d+)/i },
-    // Bot uses 'fail=' for failed count
-    { key: 'failed',          regex: /(?:failed|fail)[=:\s]+(\d+)/i },
-  ];
-
-  let updated = false;
-  for (const { key, regex } of patterns) {
-    const match = line.match(regex);
-    if (match) {
-      state.stats[key] = parseInt(match[1], 10);
-      updated = true;
-    }
+  // Trust individual run records, never matching words inside client names,
+  // page text or the uploader's "skipped" total (which already includes DNC).
+  const text = line.replace(/\x1b\[[0-9;]*m/g, '').trim()
+    .replace(/^\[(?:INFO|WARN)\]\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\s+/, '');
+  const result = text.match(/^\[RUN_RESULT\] status=(completed|completed_with_errors|completed_no_sends|failed|stopped|browser_closed) reason=([a-z][a-z-]{0,79})$/);
+  if (result) {
+    if (state.stats.status) return false;
+    state.stats.status = result[1];
+    // Only expose known, customer-safe reason codes to the renderer.
+    if (result[1] === 'failed' && [
+      'statflo-sign-in-required',
+      'smartlist-visible-already-processed',
+      'smartlist-exhaustion-unverified',
+      'smartlist-recovery-failed-before-exhaustion',
+      'smartlist-recovery-failed-after-outcome',
+      'statflo-transition-unresolved',
+      'statuslist-recovery-failed-after-outcome',
+      'statuslist-recovery-failed-before-exhaustion',
+    ].includes(result[2])) state.stats._runError = result[2];
+    return true;
   }
-  const reasonMatch = line.match(/\[RUN_SKIP_REASON\]\s+reason=(SKIPPED_[A-Z0-9_]{1,80})\s+total=(\d+)/);
+  const reasonMatch = text.match(/^\[RUN_SKIP_REASON\]\s+reason=(SKIPPED_[A-Z0-9_]{1,80})\s+total=(\d+)$/);
   if (reasonMatch) {
-    state.stats.skipReasons = state.stats.skipReasons ?? {};
-    state.stats.skipReasons[reasonMatch[1]] = parseInt(reasonMatch[2], 10);
-    updated = true;
+    state.stats.skipReasons ??= {};
+    state.stats.skipReasons[reasonMatch[1]] = Number(reasonMatch[2]);
+    return true;
   }
-  return updated;
+
+  // Normal and next-action loops both publish the full client counters.
+  if (!/^\[(?:RUN_LOOP|RUN_CLIENT_DONE|RUN_SUMMARY|DUPLICATE_SKIP_TRACKED_SEPARATELY)\] /.test(text)) return false;
+  const keys = {
+    processed: 'processed', sent: 'messaged', dnc: 'dnc', skip: 'skipped',
+    skipped: 'skipped', duplicateSkipped: 'duplicateSkipped', dupSkip: 'duplicateSkipped', fail: 'failed',
+  };
+  for (const [, key, value] of text.matchAll(/\s(processed|sent|dnc|skip|skipped|duplicateSkipped|dupSkip|fail)=(\d+)\b/g)) {
+    state.stats[keys[key]] = Number(value);
+  }
+  return true;
 }
 
 function killActiveProcess() {
@@ -883,6 +912,8 @@ app.post('/api/start', async (req, res) => {
   console.log(`[spawn] playwright-core      : ${fs.existsSync(playwrightCoreAbs)}`);
   console.log(`[spawn] dotenv               : ${fs.existsSync(dotenvAbs)}`);
 
+  // Never attach a previous run's counters or cloud id to a failed launch.
+  state.stats = { processed: 0, messaged: 0, smsSent: 0, dnc: 0, skipped: 0, duplicateSkipped: 0, failed: 0, skipReasons: {} };
   // Hard stops — surface packaging failures before spawning so the error is clear
   if (!fs.existsSync(mainScriptAbs)) {
     const msg = `FATAL: src/main.js not found at "${mainScriptAbs}" — packaging is broken`;
@@ -935,7 +966,6 @@ app.post('/api/start', async (req, res) => {
   state.activeReportToken = reportToken;
 
   // ── Reset state ──────────────────────────────────────────────────────────
-  state.stats = { processed: 0, messaged: 0, smsSent: 0, dnc: 0, skipped: 0, duplicateSkipped: 0, failed: 0, skipReasons: {} };
   state.smsSentSeen = new Set();
   state.loginState        = null;
   state.runState          = 'running';
@@ -1203,7 +1233,7 @@ app.post('/api/start', async (req, res) => {
     `[BOOT_LAST_ENV]  _isDesktop=${_isDesktop}`,
     '--- stdout/stderr follows ---',
   ];
-  try { fs.writeFileSync(bootLastPath, bootLastLines.join('\n') + '\n', 'utf8'); } catch {}
+  try { fs.writeFileSync(bootLastPath, bootLastLines.map(sanitizeLogLine).join('\n') + '\n', 'utf8'); } catch {}
 
   console.log('[BOT_SPAWN_START] calling spawn — pid will follow');
   _spawnStderr = [];
@@ -1225,9 +1255,7 @@ app.post('/api/start', async (req, res) => {
     text: `[SPAWN] Bot process started — PID ${child.pid}`,
   });
 
-  child.stdout.on('data', (data) => {
-    const lines = data.toString().split('\n').filter(Boolean);
-    for (const line of lines) {
+  onDiagnosticLine(child.stdout, line => {
       try {
         const timestamp = new Date().toISOString();
         const level = parseLogLevel(line);
@@ -1307,12 +1335,9 @@ app.post('/api/start', async (req, res) => {
         // Parser failure must never crash the run
         console.error('[stdout-parser] non-fatal error:', parseErr.message);
       }
-    }
   });
 
-  child.stderr.on('data', (data) => {
-    const lines = data.toString().split('\n').filter(Boolean);
-    for (const line of lines) {
+  onDiagnosticLine(child.stderr, line => {
       try {
         const timestamp = new Date().toISOString();
         console.error(`[stderr] ${line}`);
@@ -1323,12 +1348,11 @@ app.post('/api/start', async (req, res) => {
       } catch (e) {
         // non-fatal
       }
-    }
   });
 
   child.on('error', (err) => {
     console.error(`[BOT_SPAWN_ERROR] spawn failed — ${err.code ?? err.message}`);
-    io.emit('log', { timestamp: new Date().toISOString(), level: 'error', text: `[BOT_SPAWN_ERROR] ${err.message}` });
+    io.emit('log', { timestamp: new Date().toISOString(), level: 'error', text: `[BOT_SPAWN_ERROR] ${redactDiagnosticText(err.message)}` });
   });
 
   child.on('close', (code, signal) => {
@@ -1361,7 +1385,9 @@ app.post('/api/start', async (req, res) => {
     state.loginState = null;
     state.activeProcess = null;
     state.pendingLaunchToken = null;
-    state.lastRunStatus = code === 0 ? 'complete' : 'error';
+    if (code !== 0) state.stats.status = 'failed';
+    state.lastRunStatus = state.stats.status === 'failed' ? 'error'
+      : ['stopped', 'browser_closed'].includes(state.stats.status) ? 'stopped' : 'complete';
     if (state.lastRunStatus === 'error') {
       writeFailureBundle(buildFailureBundle({ exitCode: code }));
     }
@@ -1391,7 +1417,7 @@ app.post('/api/start', async (req, res) => {
     // ENOENT means the node binary was not found in PATH — give an actionable message
     const userMessage = err.code === 'ENOENT'
       ? `FATAL: Cannot find Node.js — tried "${NODE_BIN}". Install Node.js or restart the app from a terminal.`
-      : `FATAL: Bot process failed to start — ${err.message}`;
+      : `FATAL: Bot process failed to start — ${redactDiagnosticText(err.message)}`;
 
     console.error(`[spawn] ${userMessage}`);
     io.emit('log', {
@@ -1472,8 +1498,13 @@ app.post('/api/continue', (req, res) => {
   res.json({ ok: true });
 });
 
+function runStatusSnapshot() {
+  // The process can be "complete" even if it never launched successfully.
+  return { state: state.runState, loginState: state.loginState, lastRunStatus: state.lastRunStatus, stats: state.stats };
+}
+
 app.get('/api/status', (req, res) => {
-  res.json({ state: state.runState, loginState: state.loginState, stats: state.stats });
+  res.json(runStatusSnapshot());
 });
 
 // Identity block endpoints — allow frontend to poll for block info when socket timing is unreliable.
@@ -1622,7 +1653,10 @@ async function proxyCloud(method, cloudPath, req, res) {
       signal: AbortSignal.timeout(12000),
     };
     if (method !== 'GET' && req.body) {
-      opts.body = JSON.stringify(req.body);
+      const body = cloudPath === '/api/runs/feedback' && typeof req.body.note === 'string'
+        ? { ...req.body, note: redactDiagnosticText(req.body.note) }
+        : req.body;
+      opts.body = JSON.stringify(body);
     }
     const upstream = await fetch(`${CLOUD_API_URL}${cloudPath}`, opts);
     console.log(`[proxy] ${cloudPath} → ${upstream.status}`);
@@ -1839,12 +1873,19 @@ function getFailureBundlePath() {
   return path.join(dir, 'latest-failure.json');
 }
 
-function buildFailureBundle({ exitCode = null, error = null } = {}) {
+function sanitizeFailureBundle(bundle) {
+  return JSON.parse(JSON.stringify(bundle, redactDiagnosticField));
+}
+
+function buildFailureBundle(options) {
+  return sanitizeFailureBundle(collectFailureBundle(options));
+}
+
+function collectFailureBundle({ exitCode = null, error = null } = {}) {
   _orig_console_log('[DIAGNOSTICS_CAPTURE_START] building failure bundle');
   try {
     const bootLastPath = BOOT_LAST_LOG_PATH;
-    let bootLastContent = null;
-    try { bootLastContent = fs.readFileSync(bootLastPath, 'utf8'); } catch {}
+    const bootLastContent = readLogFileSafe(bootLastPath);
 
     const logFile = state.lastRunLogFile
       || (state.lastRunLogsDir ? latestLogFile(state.lastRunLogsDir)?.path : null);
@@ -1952,7 +1993,7 @@ function writeFailureBundle(bundle) {
 
 function readFailureBundle() {
   if (state.lastFailureBundle) return state.lastFailureBundle;
-  try { return JSON.parse(fs.readFileSync(getFailureBundlePath(), 'utf8')); } catch { return null; }
+  try { return sanitizeFailureBundle(JSON.parse(fs.readFileSync(getFailureBundlePath(), 'utf8'))); } catch { return null; }
 }
 
 // ── Server environment identification endpoint ────────────────────────────────
@@ -2030,7 +2071,7 @@ app.post('/api/diagnostics/capture', requireVerifiedAdmin, (_req, res) => {
       fatalMarkers:     [],
       likelyCause:      'Capture endpoint failed: ' + e.message,
     };
-    res.status(500).json({ ok: false, error: e.message, stack: e.stack, minimalBundle });
+    res.status(500).json(sanitizeFailureBundle({ ok: false, error: e.message, stack: e.stack, minimalBundle }));
   }
 });
 
@@ -2136,8 +2177,14 @@ const SUPPORT_LOG_MAX_CHARS = 200_000;
 function tailLog(content, maxChars = SUPPORT_LOG_MAX_CHARS) {
   const str = String(content ?? '');
   if (str.length <= maxChars) return { text: str, truncated: false };
+  // Keep version and whole-run diagnostic counters even for a long support tail.
+  const header = str.match(/^\[INFO\] \[RUN_VERSION\] [^\n]*\n(?:\[INFO\] \[RUN_DIAGNOSTICS\] [^\n]*\n)?/)?.[0] ?? '';
+  const notice = '…[earlier entries truncated]…\n';
+  const budget = maxChars - header.length - notice.length;
+  if (budget <= 0) return { text: header.slice(0, maxChars), truncated: true };
+  const start = str.indexOf('\n', str.length - budget);
   return {
-    text: `…[truncated ${str.length - maxChars} earlier characters]…\n` + str.slice(-maxChars),
+    text: header + notice + (start < 0 ? str.slice(-budget) : str.slice(start + 1)),
     truncated: true,
   };
 }
@@ -2152,8 +2199,9 @@ function resolveLatestFailedLog() {
     const logsDir = state.lastRunLogsDir;
     const file    = state.lastRunLogFile || (logsDir ? latestLogFile(logsDir)?.path : null);
     if (!file) return { content: null, file: null, available: false, reason: 'no run log found on this machine' };
-    const content = readLogFileSafe(file);
-    if (content === null) return { content: null, file, available: false, reason: `log file could not be read (${file})` };
+    // Never attach raw JSON, names or logger metadata to the support request.
+    const content = sanitizeLog(file, { supportAttachment: true });
+    if (!content) return { content: null, file, available: false, reason: 'no readable diagnostic entries' };
     return { content, file, available: true, reason: null };
   } catch (err) {
     return { content: null, file: null, available: false, reason: `log lookup failed: ${err.message}` };
@@ -2191,6 +2239,8 @@ app.post('/api/support/report', async (req, res) => {
   const log = selectedHistoryRunId
     ? { content: null, file: `cloud-run-${selectedHistoryRunId}.txt`, available: false, reason: 'resolved privately by cloud' }
     : resolveLatestFailedLog();
+  if (log.reason) log.reason = redactDiagnosticText(log.reason);
+  if (log.content) log.content = redactDiagnosticText(log.content);
   if (log.available) {
     console.log(`[SUPPORT_REPORT_LOG_ATTACHED] logFile=${log.file ?? 'none'} lines=${log.content.split('\n').length}`);
   } else {
@@ -2198,21 +2248,21 @@ app.post('/api/support/report', async (req, res) => {
   }
 
   const report = {
-    name:            String(name ?? '').trim() || null,
+    name:            redactDiagnosticText(name).trim() || null,
     contactEmail:    emailStr,
     accountEmail:    String(accountEmail ?? '').trim() || null,
-    subject:         String(subject).trim(),
-    description:     String(description).trim(),
-    botErrorSummary: botErrorSummary ?? null,
-    logFile:         log.file,
+    subject:         redactDiagnosticText(subject).trim(),
+    description:     redactDiagnosticText(description).trim(),
+    botErrorSummary: botErrorSummary ? redactDiagnosticText(botErrorSummary) : null,
+    logFile:         log.file ? path.basename(redactDiagnosticText(log.file)) : null,
     logAvailable:    log.available,
     logUnavailableReason: log.reason,
-    runStatus:       runStatus ?? state.lastRunStatus ?? null,
+    runStatus:       redactDiagnosticText(runStatus ?? state.lastRunStatus) || null,
     // Runtime truth beats a stale/missing renderer value. The attached run may
     // be older, so carry its recorded version separately instead of guessing.
     version:         normalizeAppVersion(SERVER_VERSION) || normalizeAppVersion(version) || 'unknown',
     runVersion:      log.available ? readRunVersion(log.content) : null,
-    platform:        platform ?? process.platform,
+    platform:        redactDiagnosticText(platform ?? process.platform),
     timestamp:       new Date().toISOString(),
     historyRunId:    selectedHistoryRunId,
     submissionId:    typeof submissionId === 'string' ? submissionId : null,
@@ -2770,7 +2820,7 @@ app.use('/api', (err, req, res, _next) => {
 
 io.on('connection', (socket) => {
   // Send current state on connect
-  socket.emit('status', { state: state.runState, stats: state.stats });
+  socket.emit('status', runStatusSnapshot());
 
   socket.on('disconnect', (reason) => {
     console.log(`[SOCKET_DISCONNECT_REASON] socket=${socket.id} reason=${reason}`);

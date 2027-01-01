@@ -2,11 +2,72 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Download, Loader2, RefreshCw, Trash2, Users } from 'lucide-react';
 import { cleanExpiredDashboardHistory, fetchReliabilityReview } from '../lib/cloudApi.js';
 import { summarizeReliability } from '../lib/ownerAttention.js';
-import { runGuidance, skipBreakdown } from '../lib/runGuidance.js';
+import { skipBreakdown } from '../lib/runGuidance.js';
+import { exportOwnerRun, filterOwnerRuns, ownerSkipGuidance } from '../lib/ownerRunReview.js';
 import RunFollowupThread from './RunFollowupThread.jsx';
 
 function formatDate(value) {
   return value ? new Date(value).toLocaleString() : 'Unknown date';
+}
+
+function SkipObservation({ feedback }) {
+  if (!feedback) return <p className="text-[11px]" style={{ color: '#94a3b8' }}>No optional skip feedback saved for this run.</p>;
+  return (
+    <div className="rounded-lg p-3 text-[11px] leading-relaxed" style={{ background: 'rgba(124,58,237,0.09)', border: '1px solid rgba(167,139,250,0.22)' }}>
+      <div className="font-semibold mb-1" style={{ color: '#c4b5fd' }}>Customer observation · not verified by the bot</div>
+      <p style={{ color: '#e2e8f0' }}>{feedback.answer}</p>
+      {feedback.note && <blockquote className="whitespace-pre-wrap break-words mt-1" style={{ color: '#cbd5e1' }}>“{feedback.note}”</blockquote>}
+      <div className="text-[10px] mt-1" style={{ color: '#94a3b8' }}>{formatDate(feedback.createdAt)}{feedback.reference && ` · ${feedback.reference}`}</div>
+    </div>
+  );
+}
+
+function DiagnosticChecks({ run }) {
+  if (!run.positions && !run.diagnostics?.length && !run.raw_log_sanitized && !run.reportableFailure && !run.lineReview) return null;
+  return (
+    <div className="space-y-2 text-[11px]" style={{ color: '#cbd5e1' }}>
+      {run.lineReview && (
+        <p style={{ color: '#fbbf24' }}>A line check was blocked or uncertain. A confirmed send on one line doesn’t confirm the others. Ask the user to verify delivery before retrying.</p>
+      )}
+      {run.positions?.groups?.length > 0 && (
+        <details>
+          <summary className="cursor-pointer font-semibold text-white">Client outcomes by run position</summary>
+          <p className="my-1" style={{ color: '#94a3b8' }}>Numbers follow processing order, not list rows. Marked sent doesn’t confirm delivery.</p>
+          <dl className="space-y-1">
+            {run.positions.groups.map(({ label, positions, count }) => (
+              <div key={label} className="flex items-start gap-2">
+                <dt className="w-1/2 shrink-0">{label} ({count})</dt>
+                <dd className="break-words min-w-0">{positions}</dd>
+              </div>
+            ))}
+          </dl>
+          {run.positions.omitted > 0 && <p>Another {run.positions.omitted} positions are outside the saved trace.</p>}
+        </details>
+      )}
+      {!!run.diagnostics?.length && (
+        <>
+          <div className="font-semibold text-white">Recorded page checks</div>
+          <p style={{ color: '#94a3b8' }}>Checks can repeat. Counts don’t represent unique contacts or confirm delivery.</p>
+          <dl className="space-y-1">
+            {run.diagnostics.map(({ signal, label, count }) => (
+              <div className="flex justify-between gap-3" key={signal}><dt>{label}</dt><dd>{count}</dd></div>
+            ))}
+          </dl>
+        </>
+      )}
+      {!!run.markers?.length && (
+        <div className="flex flex-wrap gap-1.5">
+          {run.markers.map(marker => <span key={marker} className="text-[10px] px-2 py-1 rounded" style={{ color: '#fbbf24', background: 'rgba(245,158,11,0.10)' }}>{marker}</span>)}
+        </div>
+      )}
+      {run.raw_log_sanitized ? (
+        <details open={!run.diagnostics?.length}>
+          <summary className="cursor-pointer">{run.reportableFailure ? 'Sanitized failure excerpt' : 'Line events in the saved excerpt'}</summary>
+          <pre className="mt-2 text-[10px] leading-relaxed whitespace-pre-wrap break-words" style={{ color: '#94a3b8' }}>{run.raw_log_sanitized}</pre>
+        </details>
+      ) : run.reportableFailure && <p>No diagnostic excerpt was captured.</p>}
+    </div>
+  );
 }
 
 function exportBundle(payload) {
@@ -19,7 +80,8 @@ function exportBundle(payload) {
     latestVersions: payload.latestVersions,
     publicAppVersion: payload.publicAppVersion,
     outdatedUsers: payload.outdatedUsers,
-    runs: payload.runs,
+    feedbackAvailable: payload.feedbackAvailable,
+    runs: payload.runs.map(exportOwnerRun),
   };
   const blob = new Blob([JSON.stringify(safeBundle, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -35,7 +97,7 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [filter, setFilter] = useState('all');
-  const [selected, setSelected] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
   const [cleaning, setCleaning] = useState(false);
   const [cleanupNotice, setCleanupNotice] = useState(null);
 
@@ -50,11 +112,11 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
     try {
       const next = await fetchReliabilityReview();
       setData(next);
-      setSelected(current => current
-        ? (next.runs || []).find(run => run.id === current.id) || null
-        : null);
+      if (!next.feedbackAvailable) setFilter(current => current === 'feedback' ? 'all' : current);
       onLoadedRef.current?.(summarizeReliability(next));
     } catch (err) {
+      setData(null);
+      setSelectedId(null);
       setError(err.status === 403 ? 'This activity view is restricted to the verified owner account.' : 'User run activity is temporarily unavailable.');
       onLoadedRef.current?.(null);
     } finally {
@@ -70,7 +132,7 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
     try {
       const result = await cleanExpiredDashboardHistory();
       setCleanupNotice(`Removed ${result.deletedRuns} expired run${result.deletedRuns === 1 ? '' : 's'} and ${result.deletedReports} resolved support report${result.deletedReports === 1 ? '' : 's'}.`);
-      setSelected(null);
+      setSelectedId(null);
       await load();
     } catch {
       setCleanupNotice('Cleanup could not be completed. No current records were changed.');
@@ -79,12 +141,9 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
     }
   }, [load]);
 
-  const runs = useMemo(() => {
-    const all = data?.runs || [];
-    if (filter === 'failed') return all.filter(run => run.needsReview);
-    if (filter === 'successful') return all.filter(run => !run.needsReview);
-    return all;
-  }, [data, filter]);
+  const runs = useMemo(() => filterOwnerRuns(data?.runs || [], filter), [data, filter]);
+  const selected = runs.find(run => run.id === selectedId);
+  const breakdown = skipBreakdown(selected);
   const health = useMemo(() => summarizeReliability(data), [data]);
 
   return (
@@ -182,19 +241,22 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
             {[
               ['all', `All runs (${data?.runs?.length ?? 0})`],
               ['successful', 'Completed'],
-              ['failed', `Needs review (${data?.needsReviewCount ?? data?.failureCount ?? 0})`],
+              ['review', `Needs review (${data?.needsReviewCount ?? data?.failureCount ?? 0})`],
+              ['skipped', `With skips (${filterOwnerRuns(data?.runs || [], 'skipped').length})`],
+              ...(data?.feedbackAvailable ? [['feedback', `With feedback (${filterOwnerRuns(data.runs, 'feedback').length})`]] : []),
             ].map(([value, label]) => (
-              <button key={value} onClick={() => setFilter(value)} className="rounded-lg px-3 py-1.5 text-xs" style={{ color: filter === value ? '#ddd6fe' : '#64748b', background: filter === value ? 'rgba(124,58,237,0.14)' : '#0e0e14', border: '1px solid #222233' }}>{label}</button>
+              <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)} className="rounded-lg px-3 py-1.5 text-xs" style={{ color: filter === value ? '#ddd6fe' : '#94a3b8', background: filter === value ? 'rgba(124,58,237,0.14)' : '#0e0e14', border: '1px solid #222233' }}>{label}</button>
             ))}
           </div>
 
+          {data?.feedbackAvailable === false && <p role="status" className="text-[11px] mb-3" style={{ color: '#fbbf24' }}>Skip feedback is temporarily unavailable. Refresh to check again.</p>}
           {data?.truncated && <p className="text-[11px] mb-3" style={{ color: '#fbbf24' }}>Showing the newest {data.runs.length} runs. Export is bounded for safety.</p>}
           <div className="grid lg:grid-cols-[0.85fr_1.15fr] gap-3 min-h-[300px]">
             <div className="rounded-lg border overflow-y-auto max-h-[480px]" style={{ borderColor: '#222233', background: '#0e0e14' }}>
               {runs.length === 0 ? (
                 <div className="h-32 flex items-center justify-center text-xs" style={{ color: '#64748b' }}>No matching runs.</div>
               ) : runs.map(run => (
-                <button key={run.id} onClick={() => setSelected(run)} className="w-full text-left p-3 border-b" style={{ borderColor: '#1e1e2e', background: selected?.id === run.id ? 'rgba(99,102,241,0.09)' : 'transparent' }}>
+                <button key={run.id} onClick={() => setSelectedId(run.id)} className="w-full text-left p-3 border-b" style={{ borderColor: '#1e1e2e', background: selected?.id === run.id ? 'rgba(99,102,241,0.09)' : 'transparent' }}>
                   <div className="flex justify-between gap-2">
                     <span className="text-xs font-medium truncate" style={{ color: '#e2e8f0' }}>{run.lockedUsername || run.actorName || run.actorEmail}</span>
                     <span className="text-[10px] whitespace-nowrap" style={{ color: '#64748b' }}>{formatDate(run.created_at)}</span>
@@ -202,12 +264,13 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
                   {(run.lockedUsername || run.actorName) && <div className="text-[10px] truncate" style={{ color: '#64748b' }}>{run.actorEmail}</div>}
                   <div className="text-[11px] mt-1 flex items-center gap-1" style={{ color: run.needsReview ? '#fbbf24' : '#86efac' }}>
                     {run.needsReview ? <AlertTriangle size={11} /> : <CheckCircle2 size={11} />}
-                    {run.needsReview ? run.categoryLabel : 'Completed'} · {run.sent_count} sent · {run.skipped_count} skipped · {run.failed_count} failed
+                    {run.categoryLabel || 'Completed'} · {run.sent_count} sent · {run.skipped_count} skipped · {run.failed_count} failed
                   </div>
+                  {run.skipFeedback && <div className="mt-1 text-[11px]" style={{ color: '#c4b5fd' }}>Skip feedback received</div>}
                 </button>
               ))}
             </div>
-            <div className="rounded-lg border p-3 overflow-auto max-h-[480px]" style={{ borderColor: '#222233', background: '#0a0a0f' }}>
+            <div key={selected?.id} className="rounded-lg border p-3 overflow-auto max-h-[480px]" style={{ borderColor: '#222233', background: '#0a0a0f' }}>
               {!selected ? (
                 <div className="h-full min-h-[180px] flex flex-col items-center justify-center text-center gap-2">
                   <Activity size={22} style={{ color: '#333345' }} />
@@ -218,31 +281,26 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
                   <div>
                     <div className="text-sm font-medium text-white">{selected.lockedUsername || selected.actorName || selected.actorEmail}</div>
                     {(selected.lockedUsername || selected.actorName) && <div className="text-[11px]" style={{ color: '#64748b' }}>{selected.actorEmail}</div>}
+                    <div className="text-[11px] mt-1 break-words" style={{ color: '#cbd5e1' }}>{selected.list_name || 'Unknown list'} · {selected.mode || 'Unknown mode'} · {selected.categoryLabel}</div>
                     <div className="text-[11px] mt-1" style={{ color: '#64748b' }}>{formatDate(selected.created_at)} · Runtime app {selected.app_version || 'unknown'} · {selected.platform || 'unknown platform'}</div>
                     <div className="text-[11px] mt-1" style={{ color: '#94a3b8' }}>{selected.sent_count} sent · {selected.skipped_count} skipped · {selected.failed_count} failed</div>
                   </div>
+                  {selected.skipped_count > 0 && data.feedbackAvailable && <SkipObservation feedback={selected.skipFeedback} />}
                   {selected.skipped_count > 0 && (
                     <div className="rounded-lg p-3" style={{ background: 'rgba(245,158,11,0.07)', border: '1px solid rgba(245,158,11,0.18)' }}>
                       <div className="text-[11px] font-semibold mb-2" style={{ color: '#fbbf24' }}>Skip breakdown</div>
-                      {skipBreakdown(selected).length > 0 ? skipBreakdown(selected).map(item => (
+                      {breakdown.length > 0 ? breakdown.map(item => (
                         <div key={item.reason} className="flex justify-between gap-3 text-[11px] mb-1">
                           <span style={{ color: '#cbd5e1' }}>{item.label}</span><span style={{ color: '#fbbf24' }}>{item.count}</span>
                         </div>
-                      )) : <div className="text-[11px]" style={{ color: '#94a3b8' }}>Breakdown unavailable for this older run.</div>}
-                      {runGuidance(selected) && <p className="text-[11px] mt-2 pt-2" style={{ color: '#cbd5e1', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.5 }}>{runGuidance(selected)}</p>}
+                      )) : <div className="text-[11px]" style={{ color: '#94a3b8' }}>No breakdown saved for this run.</div>}
+                      <p className="text-[11px] mt-2 pt-2" style={{ color: '#cbd5e1', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.5 }}>{ownerSkipGuidance(selected)}</p>
                     </div>
                   )}
-                  {selected.reportableFailure ? (
-                    <>
-                      <div className="flex flex-wrap gap-1.5">
-                        {(selected.markers || []).map(marker => <span key={marker} className="text-[10px] px-2 py-1 rounded" style={{ color: '#fbbf24', background: 'rgba(245,158,11,0.10)' }}>{marker}</span>)}
-                        {!selected.markers?.length && <span className="text-[10px]" style={{ color: '#64748b' }}>No known marker — review the sanitized excerpt</span>}
-                      </div>
-                      <pre className="text-[10px] leading-relaxed whitespace-pre-wrap break-words" style={{ color: '#94a3b8' }}>{selected.raw_log_sanitized || 'No diagnostic excerpt was captured.'}</pre>
-                    </>
-                  ) : !selected.needsReview ? (
+                  <DiagnosticChecks run={selected} />
+                  {!selected.reportableFailure && !selected.needsReview && (
                     <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2" style={{ color: '#86efac', background: 'rgba(34,197,94,0.08)' }}><CheckCircle2 size={14} /> This run completed without a reportable automation failure.</div>
-                  ) : null}
+                  )}
                   <RunFollowupThread run={selected} owner />
                 </div>
               )}

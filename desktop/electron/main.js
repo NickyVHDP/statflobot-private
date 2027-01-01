@@ -23,8 +23,16 @@ function resolveLogDir() {
 const LOG_DIR  = resolveLogDir();
 const LOG_FILE = path.join(LOG_DIR, 'main-boot.log');
 
+// Packaged builds keep src beside app.asar, not inside it. Fail closed if a
+// damaged installation starts before the bot resources are available.
+let redactBootText = () => '[REDACTED]';
+try {
+  const root = require('electron').app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '../..');
+  redactBootText = require(path.join(root, 'src', 'diagnostic-privacy.js')).redactDiagnosticText;
+} catch { /* never fall back to writing credentials to the boot log */ }
+
 function bootLog(msg) {
-  const line = `[${new Date().toISOString()}] ${msg}\n`;
+  const line = `[${new Date().toISOString()}] ${redactBootText(msg)}\n`;
   process.stdout.write(line);
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -495,10 +503,20 @@ function buildMenu() {
 }
 
 // ── Embedded browser status broadcast (v1.3.0) ────────────────────────────────
+// The renderer displays only the host and whether the view is blank. Keep
+// full navigation URLs inside the operational browser bridge.
+function browserStatusUrl(value) {
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) ? url.origin : 'about:blank';
+  } catch { return 'about:blank'; }
+}
+
 function sendEmbeddedStatus(payload) {
   try {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('embedded-browser:status', payload);
+      mainWindow.webContents.send('embedded-browser:status', payload.url === undefined
+        ? payload : { ...payload, url: browserStatusUrl(payload.url) });
     }
   } catch { /* window may be closing */ }
 }
@@ -528,7 +546,7 @@ function createAutomationView() {
     view.webContents.loadURL(AUTOMATION_SENTINEL_URL);
 
     view.webContents.on('did-navigate', (_e, url) => {
-      bootLog(`[EMBEDDED_BROWSER] navigated: ${url}`);
+      bootLog('[EMBEDDED_BROWSER] navigated');
       sendEmbeddedStatus({ url, loading: false });
     });
     view.webContents.on('did-start-loading', () => sendEmbeddedStatus({ loading: true }));
@@ -694,9 +712,9 @@ function startAutomationBridge(wc) {
       }
       if (p === '/api/embedded/navigate' && req.method === 'POST') {
         const { url, waitUntil = 'domcontentloaded', timeout = 30000 } = await readBody(req);
-        bootLog(`[BRIDGE] navigate → ${url}`);
+        bootLog('[BRIDGE] navigate');
         await navigateAndWait(url, waitUntil, timeout);
-        bootLog(`[BRIDGE] navigate done → ${wc.getURL()}`);
+        bootLog('[BRIDGE] navigate done');
         return ok({ ok: true, url: wc.getURL() });
       }
       if (p === '/api/embedded/evaluate' && req.method === 'POST') {
@@ -1406,7 +1424,7 @@ ipcMain.on('embedded-browser:hide', () => {
 });
 ipcMain.handle('embedded-browser:get-status', () => ({
   ready: !!automationView,
-  url:   automationView?.webContents?.getURL() ?? 'about:blank',
+  url:   browserStatusUrl(automationView?.webContents?.getURL()),
 }));
 
 // Run active/idle state — sent by renderer when a run starts or stops.

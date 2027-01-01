@@ -157,8 +157,7 @@ const config = {
   //                  Only used when messageMode === 'text'.
   //                  Set to '' as a placeholder — fill it in before live use.
   //
-  //   dncEnabled     Whether to log a DNC activity when all lines are
-  //                  unavailable for SMS.
+  //   SMS availability is never permission to change contact preferences.
   //
   //   notes          Human-readable notes — not used by any code.
   // ─────────────────────────────────────────────────────────────────────────
@@ -193,7 +192,6 @@ const config = {
       // message editor controls both. Do NOT duplicate the message text here.
       fallbackCustomText: _saved.secondAttemptMessage || '',
 
-      dncEnabled: true,
       notes: 'Initial outreach — Chat Starter flow, New Accounts filter',
     },
 
@@ -212,7 +210,6 @@ const config = {
 
       text: _saved.secondAttemptMessage || '',
 
-      dncEnabled: true,
       notes: 'Follow-up — second contact, typed text',
     },
 
@@ -231,7 +228,6 @@ const config = {
       // Loaded from dashboard-saved messages; falls back to empty — must be set via dashboard.
       text: _saved.thirdAttemptMessage || '',
 
-      dncEnabled: true,
       notes: 'Final attempt — same text as 2nd Attempt',
     },
   },

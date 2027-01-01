@@ -4,6 +4,7 @@ import DashboardClient from './DashboardClient';
 import { isAdminEmail, ADMIN_LICENSE, ADMIN_SUBSCRIPTION } from '@/lib/admin';
 import { reconcilePendingPurchase, syncStripeSubscriptionForUser } from '@/lib/license';
 import { evaluateMonthlyAccess } from '@/lib/stripe';
+import { sanitizeSupportDiagnosticText } from '@/lib/supportReports';
 
 // Build fingerprint — VERCEL_GIT_COMMIT_SHA is injected automatically by Vercel at deploy time.
 // Falls back to 'local' in dev.
@@ -84,7 +85,10 @@ export default async function DashboardPage({
         license={ADMIN_LICENSE}
         subscription={ADMIN_SUBSCRIPTION}
         devices={devices}
-        runs={runsRes.error ? [] : (runsRes.data ?? [])}
+        runs={runsRes.error ? [] : (runsRes.data ?? []).map((run: any) => ({
+          ...run,
+          raw_log_sanitized: run.raw_log_sanitized ? sanitizeSupportDiagnosticText(run.raw_log_sanitized) : null,
+        }))}
         swapStatus={null}
         justPurchased={false}
         buildCommit={BUILD_COMMIT}

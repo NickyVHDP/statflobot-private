@@ -18,6 +18,7 @@ const path = require('path');
 const chalk = require('chalk');
 
 const config = require('./config');
+const { redactDiagnosticText, redactDiagnosticField } = require('./diagnostic-privacy');
 const { normalizeAppVersion } = require('./run-version');
 const runAppVersion = normalizeAppVersion(process.env.STATFLOBOT_APP_VERSION) || 'unknown';
 
@@ -36,7 +37,7 @@ function ts() {
 
 function safeStringify(value) {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value, redactDiagnosticField);
   } catch {
     return '[Circular or non-serializable]';
   }
@@ -44,10 +45,10 @@ function safeStringify(value) {
 
 function write(level, msg, data) {
   try {
-    const line = JSON.stringify({ ts: ts(), appVersion: runAppVersion, level, msg, ...(data ? { data } : {}) });
+    const line = JSON.stringify({ ts: ts(), appVersion: runAppVersion, level, msg, ...(data ? { data } : {}) }, redactDiagnosticField);
     fs.appendFileSync(logFilePath, line + '\n', 'utf8');
   } catch {
-    const fallback = JSON.stringify({ ts: ts(), appVersion: runAppVersion, level, msg, data: '[non-serializable]' });
+    const fallback = JSON.stringify({ ts: ts(), appVersion: runAppVersion, level, msg: redactDiagnosticText(msg), data: '[non-serializable]' });
     fs.appendFileSync(logFilePath, fallback + '\n', 'utf8');
   }
 }
@@ -66,12 +67,12 @@ const logger = {
   logFile: logFilePath,
 
   info(msg, data) {
-    console.log(chalk.cyan(`[INFO]  ${ts()}`) + ` ${msg}` + formatData(data));
+    console.log(chalk.cyan(`[INFO]  ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
     write('info', msg, data);
   },
 
   warn(msg, data) {
-    console.log(chalk.yellow(`[WARN]  ${ts()}`) + ` ${msg}` + formatData(data));
+    console.log(chalk.yellow(`[WARN]  ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
     write('warn', msg, data);
   },
 
@@ -79,19 +80,19 @@ const logger = {
     const dataStr = data instanceof Error
       ? formatData(data) + (data.stack ? `\n${data.stack}` : '')
       : formatData(data);
-    console.error(chalk.red(`[ERROR] ${ts()}`) + ` ${msg}` + dataStr);
+    console.error(chalk.red(`[ERROR] ${ts()}`) + ' ' + redactDiagnosticText(msg + dataStr));
     write('error', msg, data instanceof Error ? { message: data.message, stack: data.stack } : data);
   },
 
   success(msg, data) {
-    console.log(chalk.green(`[OK]    ${ts()}`) + ` ${msg}` + formatData(data));
+    console.log(chalk.green(`[OK]    ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
     write('success', msg, data);
   },
 
   debug(msg, data) {
     // Only printed when DEBUG env var is set
     if (process.env.DEBUG) {
-      console.log(chalk.gray(`[DEBUG] ${ts()}`) + ` ${msg}` + formatData(data));
+      console.log(chalk.gray(`[DEBUG] ${ts()}`) + ' ' + redactDiagnosticText(msg + formatData(data)));
     }
     write('debug', msg, data);
   },
@@ -101,7 +102,7 @@ const logger = {
   banner(title) {
     const line = '─'.repeat(60);
     console.log(chalk.bold.blue(`\n${line}`));
-    console.log(chalk.bold.blue(`  ${title}`));
+    console.log(chalk.bold.blue(`  ${redactDiagnosticText(title)}`));
     console.log(chalk.bold.blue(`${line}\n`));
     write('banner', title);
   },
@@ -117,12 +118,12 @@ const logger = {
    * @param {number} stats.skipped      - Clients skipped (no action needed)
    * @param {number} stats.failed       - Clients where the script errored
    */
-  summary(stats) {
+  summary(stats, status = 'completed') {
     const line = '─'.repeat(60);
     console.log(chalk.bold(`\n${line}`));
     console.log(chalk.bold('  RUN SUMMARY'));
     console.log(chalk.bold(`${line}`));
-    console.log(`  List      : ${chalk.cyan(stats.list)}`);
+    console.log(`  List      : ${chalk.cyan(redactDiagnosticText(stats.list))}`);
     console.log(`  Mode      : ${chalk.red('LIVE')}`);
     console.log(`  Processed : ${stats.processed}`);
     console.log(`  Messaged  : ${chalk.green(stats.messaged)}`);
@@ -131,7 +132,7 @@ const logger = {
     // Break skips down by cause so DNC / already-messaged clients are readable
     // at a glance instead of looking like unexplained non-sends.
     for (const [reason, count] of Object.entries(stats.skipReasons ?? {})) {
-      console.log(`    · ${reason}: ${count}`);
+      console.log(redactDiagnosticText(`    · ${reason}: ${count}`));
     }
     if ((stats.duplicateSkipped ?? 0) > 0) {
       console.log(`  Dup. Rows : ${stats.duplicateSkipped} (already handled this run — not re-sent)`);
@@ -140,7 +141,7 @@ const logger = {
     console.log(chalk.bold(`${line}\n`));
     console.log(`  Log file  : ${logFilePath}`);
     console.log(chalk.bold(`${line}\n`));
-    write('summary', 'run complete', stats);
+    write('summary', status === 'completed' ? 'run complete' : 'run ' + status, stats);
   },
 };
 

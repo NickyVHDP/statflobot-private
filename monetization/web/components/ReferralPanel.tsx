@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import type { ReferralTimelineItem } from '@/lib/referralStatus';
 import { AlertTriangle, Check, Copy, Gift, Info, Landmark, Sparkles, Target } from 'lucide-react';
 
 /**
@@ -26,20 +27,40 @@ const tierRange = (tier: any) => tier.max === null ? `${tier.min}+` : `${tier.mi
 /** Keep in sync with ReferralStatus in monetization/web/lib/referrals.ts. */
 const STATUS_COLORS: Record<string, string> = {
   code_applied:  '#fbbf24', // applied, nothing earned yet
-  not_completed: '#64748b',
+  not_completed: '#94a3b8',
   purchased:     '#94a3b8',
   available:     '#86efac',
   paid:          '#38bdf8',
   reversed:      '#f87171',
 };
 
+interface ReferralPayout {
+  id: string;
+  status: string;
+  amount_cents: number;
+  created_at: string;
+  completed_at: string | null;
+}
+
+const PAYOUT_STATUS: Record<string, { label: string; color: string }> = {
+  pending:    { label: 'Queued', color: '#cbd5e1' },
+  processing: { label: 'In transit', color: '#fbbf24' },
+  paid:       { label: 'Sent', color: '#7dd3fc' },
+  // The member summary reports a bank return as failed, with no provider reason.
+  failed:     { label: 'Failed or returned', color: '#fca5a5' },
+  canceled:   { label: 'Canceled', color: '#cbd5e1' },
+};
+
+const dateLabel = (value: string) => new Date(value).toLocaleDateString(undefined, {
+  month: 'short', day: 'numeric', year: 'numeric',
+});
+
 export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
   const [data,     setData]     = useState<any>(null);
   const [loading,  setLoading]  = useState(false);
   const [error,    setError]    = useState<string | null>(null);
-  const [copied,     setCopied]     = useState(false);
+  const [copied,     setCopied]     = useState<'link' | 'code' | null>(null);
   const [creating,   setCreating]   = useState(false);
-  const [unlocked,   setUnlocked]   = useState(false);
   const [connecting, setConnecting] = useState(false);
   /** Set from ?referralPayout=complete|refresh on the way back from Stripe. */
   const [returnState, setReturnState] = useState<'complete' | 'refresh' | null>(null);
@@ -51,10 +72,9 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
       if (!res.ok) throw new Error((await res.json()).error ?? `HTTP ${res.status}`);
       setData(await res.json());
       setError(null);
-    } catch (err: any) {
-      // A missing referral table (migration not applied) must not break the
-      // dashboard — degrade to hidden rather than showing a scary error.
-      setError(err.message);
+    } catch {
+      setData(null);
+      setError('Could not load referral rewards.');
     } finally {
       setLoading(false);
     }
@@ -90,37 +110,32 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
     };
   }, [isLifetime, isAdmin, load]);
 
-  useEffect(() => {
-    const rate = data?.rewards?.currentRateCents;
-    if (!rate) return;
-    const key = 'statflobot-referral-reward-rate';
-    const prior = Number(window.localStorage.getItem(key) ?? 0);
-    if (prior > 0 && rate > prior) setUnlocked(true);
-    window.localStorage.setItem(key, String(rate));
-  }, [data?.rewards?.currentRateCents]);
-
   if (!isLifetime || isAdmin) return null;
-  if (error) return null;
   if (!data) {
-    return loading ? (
-      <div className="mt-6 rounded-2xl p-6 border" style={{ background: 'var(--card)', borderColor: 'var(--border)' }}>
-        <p className="text-xs text-slate-500">Loading referrals…</p>
+    return (
+      <div id="referral-rewards" className="mt-6 rounded-2xl p-6 border text-xs text-slate-400" style={{ background: 'var(--card)', borderColor: 'var(--border)' }}>
+        {error && !loading ? (
+          <p role="alert">{error} <button type="button" className="underline text-violet-300" onClick={load}>Try again</button></p>
+        ) : 'Loading referrals…'}
       </div>
-    ) : null;
+    );
   }
+  if (data.eligible !== true) return null;
 
   const {
-    code, codeStatus, balance, accrualCents, holdDays, thresholdCents,
-    referrals, payoutsConfigured, automaticPayoutsEnabled, rewards,
+    code, codeStatus, balance, holdDays, thresholdCents,
+    referrals = [], payouts = [], payoutsConfigured = false, automaticPayoutsEnabled, rewards,
   } = data;
-  const payoutAccount = data.payoutAccount ?? data.connect;
+  const payoutAccount = data.payoutAccount ?? data.connect ?? {};
   const bankReady      = !!payoutAccount.payoutsEnabled;
   const bankNotStarted = !bankReady && (payoutAccount.status ?? 'none') === 'none';
   const bankIncomplete = !bankReady && !bankNotStarted;
   const canConnectBank = !bankReady && payoutsConfigured !== false;
 
-  const awaitingPayment = (referrals ?? []).filter((r: any) => r.status === 'code_applied').length;
-  const earlyReleased = (referrals ?? []).find((r: any) => !!r.releasedEarlyAt && r.status !== 'reversed');
+  const hasHistory = referrals.length > 0 || payouts.length > 0 || rewards?.lifetimeCompletedCount > 0;
+  const inTransit = payouts.some((payout: ReferralPayout) => payout.status === 'processing');
+  const awaitingPayment = referrals.filter((r: ReferralTimelineItem) => r.status === 'code_applied').length;
+  const earlyReleased = referrals.find((r: ReferralTimelineItem) => !!r.releasedEarlyAt && r.status === 'available');
   const unlockTarget = rewards?.nextUnlockAt ? rewards.nextUnlockAt - 1 : null;
   const nextPosition = (rewards?.netQualifiedCount ?? 0) + 1;
   const currentTier = rewards?.tiers?.find((tier: any) =>
@@ -139,7 +154,6 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
       const res = await fetch('/api/referrals/code', { method: 'POST' });
       if (!res.ok) throw new Error((await res.json()).error ?? 'Could not create a code');
       await load();
-      setError(null);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -148,6 +162,7 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
   }
 
   async function handleConnect() {
+    setError(null);
     setConnecting(true);
     try {
       // A fresh, single-use Stripe link is minted on every click, so a link
@@ -163,175 +178,115 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
     }
   }
 
-  function handleCopy() {
-    navigator.clipboard.writeText(`${window.location.origin}/?ref=${code}`);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  async function handleCopy(kind: 'link' | 'code') {
+    const link = `${window.location.origin}/?ref=${encodeURIComponent(code)}`;
+    try {
+      await navigator.clipboard.writeText(kind === 'link' ? link : code);
+      setCopied(kind);
+      setError(null);
+      setTimeout(() => setCopied(null), 2000);
+    } catch {
+      setError('Could not copy automatically. Select and copy the code above.');
+    }
   }
 
   return (
-    <div className="mt-6 rounded-2xl p-6 border" style={{ background: 'var(--card)', borderColor: 'var(--border)' }}>
+    <div id="referral-rewards" className="mt-6 rounded-2xl p-6 border" style={{ background: 'var(--card)', borderColor: 'var(--border)' }}>
       <div className="flex items-center gap-2 mb-4">
         <Gift size={16} style={{ color: '#818cf8' }} />
         <h2 className="text-sm font-semibold text-white">Referral Rewards</h2>
       </div>
-
-      <div className="rounded-xl px-4 py-3 mb-4" style={{ background: 'rgba(99,102,241,0.08)', border: '1px solid rgba(129,140,248,0.2)' }}>
-        <p className="text-xs font-semibold mb-1" style={{ color: '#c4b5fd' }}>Completely optional</p>
-        <p className="text-xs leading-relaxed" style={{ color: '#94a3b8' }}>
-          If StatfloBot could help another rep, you can share it and may earn a reward.
+      <div className="flex items-start justify-between gap-3 mb-3">
+        <p className="text-xs leading-relaxed text-slate-300">
+          <strong className="text-violet-300">Completely optional.</strong> Share with a new customer before Lifetime checkout.
           You never need to refer anyone to keep your Lifetime access or features.
         </p>
-        <details className="mt-2">
-          <summary className="text-[11px] font-medium cursor-pointer" style={{ color: '#818cf8' }}>How Referral Rewards works</summary>
-          <ul className="mt-2 space-y-1.5 pl-4 text-[11px] leading-relaxed list-disc" style={{ color: '#64748b' }}>
-            <li>The new customer enters your code before purchasing Lifetime.</li>
-            <li>Applying a code alone earns nothing; the Lifetime purchase must be paid and qualify.</li>
-            <li>The reward clears for 30 days before an eligible automatic bank deposit.</li>
-            <li>Buyer identity stays private while you can follow each reward's status.</li>
-          </ul>
-        </details>
+        <button type="button" onClick={load} disabled={loading} className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-violet-300 hover:bg-white/5 disabled:opacity-50">
+          {loading ? 'Refreshing…' : 'Refresh'}
+        </button>
       </div>
-
-      <p className="text-xs mb-4" style={{ color: '#64748b' }}>
-        Share StatfloBot with a new customer who buys Lifetime using your code.
-        Your current reward is <strong style={{ color: '#c4b5fd' }}>{money(rewards?.currentRateCents ?? accrualCents)}</strong> per qualified purchase.
-        You will see a referral here as soon as someone applies your code at checkout —
-        it earns nothing until they pay. Rewards are then held for {holdDays} days before
-        becoming payable.
-      </p>
-
-      <div className="rounded-xl p-4 mb-4" style={{ background: 'rgba(14,165,233,0.06)', border: '1px solid rgba(56,189,248,0.18)' }}>
-        <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
-          <div>
-            <p className="text-[10px] uppercase tracking-widest" style={{ color: '#38bdf8' }}>
-              {rewards?.earlyPricing?.active ? 'Early-adopter program' : 'Standard program'}
-            </p>
-            <p className="text-sm font-semibold text-white mt-1">
-              Lifetime is currently {money(rewards?.lifetimePriceCents ?? 0)}
-            </p>
+      {rewards && (
+        <div className="rounded-xl border border-violet-400/20 bg-violet-500/10 p-4 mb-4">
+          <div className="flex flex-wrap justify-between items-start gap-3">
+            <div>
+              <p className="text-xs text-slate-300 flex gap-1.5 items-center"><Target size={14} aria-hidden /> Next qualified referral · {rewards.earlyPricing?.active ? 'Early rate' : 'Standard rate'}</p>
+              <p className="text-2xl font-bold text-white mt-1">{money(rewards?.currentRateCents)}</p>
+            </div>
+            <div className="sm:text-right">
+              <p className="text-sm font-semibold text-violet-300">{rewards.netQualifiedCount} qualified</p>
+              <p className="text-xs mt-1 text-slate-300">
+                {rewards.nextRateCents
+                  ? `${rewards.referralsToUnlock} more to unlock ${money(rewards.nextRateCents)} each`
+                  : 'Top rate unlocked'}
+              </p>
+            </div>
           </div>
-          {rewards?.earlyPricing?.active && (
-            <p className="text-[11px] text-right" style={{ color: '#94a3b8' }}>
-              {rewards.earlyPricing.remaining} of {rewards.earlyPricing.cap} early spots remain
-              {rewards.earlyPricing.daysRemaining !== null && <> · up to {rewards.earlyPricing.daysRemaining} days</>}
+          <div className="h-1.5 mt-3 rounded-full overflow-hidden bg-white/10" aria-hidden>
+            <div className="h-full rounded-full bg-violet-400" style={{ width: `${progress}%` }} />
+          </div>
+          <div className="flex flex-wrap gap-2 my-3" aria-label="Reward rates by qualified referral number">
+            {activeTiers.map((tier: any) => (
+              <span key={tier.min} className={`px-2 py-1 rounded-md text-xs ${tier === currentTier ? 'bg-violet-500/30 text-white' : 'text-slate-300'}`}>
+                {tierRange(tier)}: <strong>{money(tier.cents)}</strong> each
+              </span>
+            ))}
+          </div>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Lifetime is currently {money(rewards.lifetimePriceCents)}. Rewards already earned are never repriced.
+            {' '}Each reward is capped at {rewards.capPercent}% of the net product price.
+          </p>
+          {rewards.earlyPricing?.active && (
+            <p className="text-xs text-slate-300 mt-2 leading-relaxed">
+              When early pricing ends or the remaining spots are claimed, new qualifying purchases use these rates:
+              {standardTiers.map((tier: any) => (
+                <span key={tier.min} className="ml-2 inline-block">{tierRange(tier)}: {money(tier.cents)} each</span>
+              ))}
             </p>
           )}
         </div>
-
-        <p className="text-[11px] mb-2" style={{ color: '#94a3b8' }}>Current reward schedule</p>
-        <div className="grid grid-cols-3 gap-2">
-          {activeTiers.map((tier: any) => (
-            <div key={`${tier.min}-${tier.max}`} className="rounded-lg p-2 text-center" style={{ background: 'rgba(0,0,0,0.2)' }}>
-              <p className="text-[10px]" style={{ color: '#64748b' }}>{tierRange(tier)} qualified</p>
-              <p className="text-sm font-semibold" style={{ color: '#c4b5fd' }}>{money(tier.cents)} each</p>
-            </div>
-          ))}
-        </div>
-
-        {rewards?.earlyPricing?.active && (
-          <div className="mt-3 pt-3" style={{ borderTop: '1px solid rgba(255,255,255,0.07)' }}>
-            <p className="text-[11px] leading-relaxed" style={{ color: '#94a3b8' }}>
-              Early pricing ends when the time window closes or the remaining spots are claimed, whichever happens first.
-              Lifetime then returns to <strong className="text-white">{money(rewards.standardLifetimePriceCents)}</strong>, and new qualifying purchases use:
-            </p>
-            <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-[11px]" style={{ color: '#86efac' }}>
-              {standardTiers.map((tier: any) => (
-                <span key={`${tier.min}-${tier.max}`}>{tierRange(tier)}: {money(tier.cents)} each</span>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <p className="text-[10px] leading-relaxed mt-3" style={{ color: '#64748b' }}>
-          Each reward locks to the rate in effect when that referred Lifetime purchase qualifies. Rewards already earned are never repriced.
-        </p>
-      </div>
-
+      )}
+      <details className="mt-2 mb-4 text-xs leading-relaxed">
+        <summary className="text-violet-300 cursor-pointer">How Referral Rewards works</summary>
+        <p className="mt-2 text-slate-300">A new customer must apply your code before Lifetime checkout. Only paid, qualifying Lifetime purchases earn rewards. Monthly purchases and self-referrals don’t count. Rewards normally clear after {holdDays} days. Refunds and chargebacks reverse rewards.</p>
+        <a className="underline text-violet-300" href="/terms">Referral Program terms</a>
+      </details>
       {!code ? (
-        <button
-          onClick={handleCreate}
-          disabled={creating}
-          className="px-4 py-2 rounded-xl text-sm font-medium transition-all disabled:opacity-50"
-          style={{ background: 'var(--accent)', color: '#fff' }}
-        >
+        <button type="button" onClick={handleCreate} disabled={creating}
+          className="block mb-4 px-4 py-2 rounded-xl text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-50">
           {creating ? 'Creating…' : 'Get my referral code'}
         </button>
       ) : (
-        <>
-          <p className="text-[10px] uppercase tracking-widest mb-1.5" style={{ color: '#475569' }}>
-            Your referral code
-          </p>
-          <div className="flex items-center gap-2 mb-4">
-            <code
-              className="flex-1 px-3 py-2 rounded-lg text-sm font-mono tracking-widest"
-              style={{ background: 'rgba(0,0,0,0.25)', color: '#a78bfa', border: '1px solid var(--border)' }}
-            >
-              {code}
-            </code>
-            <button
-              onClick={handleCopy}
-              className="px-3 py-2 rounded-lg text-xs transition-colors"
-              style={{ border: '1px solid var(--border)', color: '#94a3b8' }}
-              title="Copy your share link"
-            >
-              {copied ? <Check size={13} /> : <Copy size={13} />}
-            </button>
+        <div className="flex flex-wrap items-center gap-2 mb-4">
+          <div className="mr-auto">
+            <p className="text-xs text-slate-400 mb-1">Your referral code</p>
+            <code className="text-sm tracking-widest text-violet-300 select-all">{code}</code>
           </div>
-
-          {codeStatus !== 'active' && (
-            <p className="text-xs mb-3" style={{ color: '#f87171' }}>
-              This code is currently disabled. Contact support if you think that is a mistake.
-            </p>
+          {codeStatus === 'active' ? (
+            (['code', 'link'] as const).map(kind => (
+              <button type="button" key={kind} onClick={() => handleCopy(kind)} aria-live="polite"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/10 text-xs font-medium text-violet-300 hover:bg-white/5">
+                {copied === kind ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
+                {copied === kind ? 'Copied' : 'Copy'} {kind}
+              </button>
+            ))
+          ) : (
+            <p className="text-xs text-red-300">This code is disabled. Contact support if you think this is a mistake.</p>
           )}
+        </div>
+      )}
 
-          <div
-            className="rounded-xl p-4 mb-4"
-            style={{ background: 'linear-gradient(135deg, rgba(99,102,241,0.16), rgba(139,92,246,0.08))', border: '1px solid rgba(129,140,248,0.2)' }}
-          >
-            <div className="flex items-start justify-between gap-4 mb-3">
-              <div>
-                <div className="flex items-center gap-1.5 mb-1">
-                  <Target size={13} style={{ color: '#a78bfa' }} />
-                  <p className="text-[10px] uppercase tracking-widest" style={{ color: '#818cf8' }}>Reward level</p>
-                </div>
-                <p className="text-xl font-bold text-white">{money(rewards?.currentRateCents ?? accrualCents)} each</p>
-                <p className="text-[11px] mt-1" style={{ color: '#94a3b8' }}>
-                  {rewards?.nextRateCents
-                    ? `${rewards.referralsToUnlock} more qualified referral${rewards.referralsToUnlock === 1 ? '' : 's'} unlocks ${money(rewards.nextRateCents)} each.`
-                    : 'Top reward level unlocked — every future qualified referral earns the maximum rate.'}
-                </p>
-              </div>
-              <div className="text-right">
-                <p className="text-2xl font-bold" style={{ color: '#c4b5fd' }}>{rewards?.netQualifiedCount ?? 0}</p>
-                <p className="text-[10px]" style={{ color: '#64748b' }}>qualified</p>
-              </div>
-            </div>
-            <div className="h-2 rounded-full overflow-hidden" style={{ background: 'rgba(255,255,255,0.07)' }}>
-              <div className="h-full rounded-full transition-all duration-700" style={{ width: `${progress}%`, background: 'linear-gradient(90deg,#6366f1,#a78bfa)' }} />
-            </div>
-            <div className="flex justify-between mt-2 text-[9px]" style={{ color: '#64748b' }}>
-              {activeTiers.map((tier: any) => <span key={`${tier.min}-${tier.max}`}>{money(tier.cents)}</span>)}
-            </div>
-            {unlocked && (
-              <div className="flex items-center gap-2 mt-3 text-xs" style={{ color: '#86efac' }}>
-                <Sparkles size={13} /> New reward level unlocked. Thank you for helping StatfloBot grow.
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+      {(code || hasHistory) && (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-4">
             {[
-              // "Clearing", not "Pending" — pending was ambiguous between
-              // "someone applied my code" and "paid, inside the hold".
-              { label: `Clearing (${holdDays}d)`, value: money(balance.pendingCents),  color: '#94a3b8' },
-              { label: 'Available',               value: money(balance.eligibleCents), color: balance.isNegative ? '#f87171' : '#86efac' },
-              { label: 'In transit',              value: money(balance.processingCents ?? 0), color: '#fbbf24' },
-              { label: 'Paid out',                value: money(balance.paidCents),     color: '#94a3b8' },
+              { label: `Clearing (${holdDays}d)`, value: money(balance.pendingCents), color: '#cbd5e1' },
+              { label: 'Available', value: money(balance.eligibleCents), color: balance.isNegative ? '#f87171' : '#86efac' },
+              { label: 'In transit', value: money(balance.processingCents ?? 0), color: '#fbbf24' },
+              { label: 'Sent', value: money(balance.paidCents), color: '#7dd3fc' },
             ].map(({ label, value, color }) => (
-              <div key={label} className="rounded-xl p-3" style={{ background: 'rgba(0,0,0,0.2)' }}>
-                <p className="text-[10px] mb-1" style={{ color: '#475569' }}>{label}</p>
-                <p className="text-base font-bold" style={{ color }}>{value}</p>
+              <div key={label} className="rounded-xl p-3 bg-black/20">
+                <p className="text-xs mb-1 text-slate-400">{label}</p>
+                <p className="text-base font-bold tabular-nums break-words" style={{ color }}>{value}</p>
               </div>
             ))}
           </div>
@@ -344,10 +299,8 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
               <Sparkles size={13} className="flex-shrink-0 mt-0.5" />
               <span>
                 The StatfloBot owner approved your {money(earlyReleased.amountCents)} reward for early payout instead of the remaining 30-day wait.
-                {bankReady
-                  ? ' Your bank setup is ready; the reward will follow the normal secure payout checks.'
-                  : ' Complete the secure Stripe bank setup below so the reward can be deposited.'}
-                {' '}Friendly heads-up: if anything changes with the referred payment, the purchase and related referral funds are reviewed, and access or payout may be paused while the payment status is resolved.
+                {canConnectBank && ' Complete the secure Stripe bank setup below.'}
+                {' '}Normal payout checks still apply.
               </span>
             </div>
           )}
@@ -368,23 +321,23 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
               subject to the server-side hold, funding, bank-readiness and
               safety controls shown below. */}
           <div className="pt-3" style={{ borderTop: '1px solid var(--border)' }}>
-            {returnState && (
+            {returnState && (bankReady || canConnectBank) && (
               <div
                 className="flex gap-2 rounded-xl px-3 py-2.5 mb-3 text-xs leading-relaxed"
                 style={{ background: 'rgba(129,140,248,0.1)', border: '1px solid rgba(129,140,248,0.25)', color: '#c4b5fd' }}
               >
                 <Info size={13} className="flex-shrink-0 mt-0.5" />
                 <span>
-                  {returnState === 'complete'
-                    ? bankReady
-                      ? "You're back from Stripe — bank deposit ready."
-                      : "You're back from Stripe. We're confirming your bank setup — this can take a minute. If it still shows incomplete below, click Finish bank setup to continue."
-                    : "Bank setup wasn't finished. No problem — click the button below whenever you're ready to pick it back up."}
+                  {bankReady
+                    ? "You're back from Stripe — bank deposit ready."
+                    : returnState === 'complete'
+                      ? 'Bank setup can take a minute to confirm. Refresh your rewards to check again.'
+                      : 'Bank setup wasn’t finished. Use the button below to resume.'}
                 </span>
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Landmark size={14} style={{ color: bankReady ? '#86efac' : '#64748b' }} />
                 <span className="text-xs" style={{ color: '#94a3b8' }}>
@@ -408,48 +361,95 @@ export default function ReferralPanel({ isLifetime, isAdmin }: Props) {
             </div>
 
             {canConnectBank && (
-              <p className="text-[11px] mt-2 leading-relaxed" style={{ color: '#64748b' }}>
+              <p className="text-xs mt-2 leading-relaxed text-slate-400">
                 Stripe securely collects your bank details for direct deposit — StatfloBot never
                 sees or stores your bank account or routing numbers. Setup is normally one-time.
-                {automaticPayoutsEnabled
+                {automaticPayoutsEnabled && thresholdCents != null
                   ? ' Eligible rewards are checked for automatic bank deposit each day after the 30-day hold.'
-                  : ' Every reward remains tracked until payout sending is available.'}
+                  : ' Rewards remain tracked here.'}
               </p>
             )}
           </div>
 
-          <p className="text-[11px] mt-3" style={{ color: '#475569' }}>
+          <p className="text-xs mt-2 text-slate-400 leading-relaxed">
             {payoutsConfigured === false
-              ? 'Rewards are tracked safely while payout enrollment is being prepared. No action is needed yet.'
-              : automaticPayoutsEnabled
-                ? `After the 30-day hold, eligible rewards of ${thresholdCents === null ? '$10.00' : money(thresholdCents)} or more are scheduled for automatic bank deposit when your bank is ready and program funds are available.`
-                : 'Your eligible rewards remain visible here while automatic bank deposits are disabled.'}
+              ? 'Rewards are tracked here while bank payouts are unavailable.'
+              : thresholdCents == null
+                ? 'Rewards are tracked here. Payouts are paused until the minimum balance is set.'
+                : automaticPayoutsEnabled
+                  ? `Available balances of ${money(thresholdCents)} or more are scheduled for automatic bank deposit when your bank is ready and program funds are available. Payouts are checked daily and may be paused for review.`
+                  : 'Your eligible rewards remain visible here while automatic bank deposits are disabled.'}
           </p>
 
-          {referrals?.length > 0 && (
-            <div className="mt-4 pt-3" style={{ borderTop: '1px solid var(--border)' }}>
-              <p className="text-[10px] mb-2" style={{ color: '#475569' }}>
-                {referrals.length} referral{referrals.length === 1 ? '' : 's'}
-                {awaitingPayment > 0 && ` · ${awaitingPayment} awaiting payment`}
-              </p>
-              <div className="flex flex-col gap-1">
-                {referrals.slice(0, 8).map((r: any, i: number) => (
-                  <div key={i} className="flex justify-between gap-3 text-[11px]">
-                    <span style={{ color: '#64748b' }}>{new Date(r.at).toLocaleDateString()}</span>
-                    <span className="text-right" style={{ color: STATUS_COLORS[r.status] ?? '#94a3b8' }}>
-                      {r.amountCents ? `${money(r.amountCents)} · ` : ''}{r.releasedEarlyAt && r.status !== 'reversed' ? `${r.label ?? r.status} · owner approved early` : (r.label ?? r.status)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-              <p className="text-[10px] mt-2 leading-relaxed" style={{ color: '#475569' }}>
-                Referred customers are never identified here. A code applied at
-                checkout earns nothing until that purchase is paid for.
-              </p>
-            </div>
+          {inTransit ? (
+            <p className="mt-2 text-xs text-amber-300">A payout is in transit. Refresh to check its latest status.</p>
+          ) : balance.processingCents > 0 && (
+            <p className="mt-2 text-xs text-amber-300">Payout status may have changed. Refresh to update your balances.</p>
           )}
+
+          <div className="mt-5 grid md:grid-cols-2 gap-5 text-xs leading-relaxed">
+            <section className="min-w-0">
+              <h3 className="font-semibold text-sm text-white">Recent referrals</h3>
+              <p className="mt-1 mb-2 text-slate-400">
+                Referred customers are never identified. A code applied at checkout earns nothing until that purchase is paid for.
+              </p>
+              {awaitingPayment > 0 && <p className="mb-2 text-amber-300">{awaitingPayment} awaiting payment</p>}
+              {referrals.length === 0 ? (
+                <p className="text-slate-300">No activity yet. Checkouts using your code will appear here.</p>
+              ) : (
+                <ul className="max-h-64 overflow-y-auto divide-y divide-white/10" tabIndex={0} aria-label="Recent referrals">
+                  {referrals.map((r: ReferralTimelineItem, i: number) => (
+                    <li key={`${r.at}-${i}`} className="py-2 pr-2 flex justify-between gap-3">
+                      <div>
+                        <p className="font-medium" style={{ color: STATUS_COLORS[r.status] ?? '#cbd5e1' }}>
+                          {r.status === 'reversed' ? 'Reversed' : r.status === 'available' ? 'Cleared' : r.status === 'paid' ? 'Paid (estimated match)' : r.label}
+                        </p>
+                        <p className="text-slate-400">
+                          {dateLabel(r.at)}
+                          {r.status === 'purchased' && r.eligibleAt && <> · Hold ends {dateLabel(r.eligibleAt)}</>}
+                          {r.releasedEarlyAt && r.status !== 'reversed' && <> · Approved early {dateLabel(r.releasedEarlyAt)}</>}
+                        </p>
+                      </div>
+                      <strong className="text-slate-200 tabular-nums">
+                        {r.amountCents == null ? '—' : money(r.amountCents)}
+                      </strong>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <section className="min-w-0">
+              <h3 className="font-semibold text-sm text-white">Recent payouts</h3>
+              <p className="mt-1 mb-2 text-slate-400">
+                One payout can cover several rewards. Paid matches use the oldest cleared rewards first. Sent means Stripe posted the payment, not that your bank has credited it.
+              </p>
+              {payouts.length === 0 ? (
+                <p className="text-slate-300">No payouts yet. Bank deposits will appear here when started.</p>
+              ) : (
+                <ul className="max-h-64 overflow-y-auto divide-y divide-white/10" tabIndex={0} aria-label="Recent payouts">
+                  {payouts.map((payout: ReferralPayout) => (
+                    <li key={payout.id} className="py-2 pr-2 flex justify-between gap-3">
+                      <div>
+                        <p className="font-medium" style={{ color: PAYOUT_STATUS[payout.status]?.color ?? '#cbd5e1' }}>
+                          {PAYOUT_STATUS[payout.status]?.label ?? 'Status unavailable'}
+                        </p>
+                        <p className="text-slate-400">
+                          Started {dateLabel(payout.created_at)}
+                          {payout.status === 'paid' && payout.completed_at && <> · Sent {dateLabel(payout.completed_at)}</>}
+                          {payout.status === 'failed' && payout.completed_at && <> · Updated {dateLabel(payout.completed_at)}</>}
+                        </p>
+                      </div>
+                      <strong className="text-slate-200 tabular-nums">{money(payout.amount_cents)}</strong>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
         </>
       )}
+      {error && <p role="alert" className="text-xs mt-3 text-red-300">{error}</p>}
     </div>
   );
 }

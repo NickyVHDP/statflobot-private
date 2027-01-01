@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
-import { isAdminEmail } from '@/lib/admin';
-import { classifyReliabilityLog, isReportableFailure } from '@/lib/reliability';
-import { compareVersions, getPublicAppVersion } from '@/lib/supportReports';
+import { isAdminEmail, isOwnerEmail } from '@/lib/admin';
+import { classifyReliabilityLog, classifySkips, isReportableFailure, needsLineReview, runDiagnostics, runPositions, skipEventExcerpt } from '@/lib/reliability';
+import { compareVersions, getPublicAppVersion, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
+import { loadOwnerSkipFeedback } from '@/lib/ownerSkipFeedback';
 
+export const dynamic = 'force-dynamic';
 const HISTORY_DAYS = 30;
 const HISTORY_LIMIT = 500;
 
@@ -38,6 +40,10 @@ export async function GET(req: NextRequest) {
   if (!isAdminEmail(user.email)) {
     return NextResponse.json({ ok: false, error: 'Admin access required' }, { status: 403 });
   }
+  // Extra support admins are not owners of the fleet-wide activity view.
+  if (!isOwnerEmail(user.email)) {
+    return NextResponse.json({ ok: false, error: 'Owner access required' }, { status: 403 });
+  }
 
   const cutoff = new Date(Date.now() - HISTORY_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const svc = createServiceClient();
@@ -56,16 +62,19 @@ export async function GET(req: NextRequest) {
 
   const rows = (data ?? []) as ReliabilityRunRow[];
   const userIds = [...new Set(rows.map((run) => run.user_id).filter(Boolean))];
-  const { data: profiles, error: profilesError } = userIds.length
-    ? await svc.from('profiles').select('id, email, full_name').in('id', userIds)
-    : { data: [], error: null };
-  const { data: licenses, error: licensesError } = userIds.length
-    ? await svc
-        .from('licenses')
-        .select('user_id, statflo_identity, statflo_identity_raw, created_at')
-        .in('user_id', userIds)
-        .order('created_at', { ascending: false })
-    : { data: [], error: null };
+  const [{ data: profiles, error: profilesError }, { data: licenses, error: licensesError }, feedback] = await Promise.all([
+    userIds.length
+      ? svc.from('profiles').select('id, email, full_name').in('id', userIds)
+      : { data: [], error: null },
+    userIds.length
+      ? svc
+          .from('licenses')
+          .select('user_id, statflo_identity, statflo_identity_raw, created_at')
+          .in('user_id', userIds)
+          .order('created_at', { ascending: false })
+      : { data: [], error: null },
+    loadOwnerSkipFeedback(svc, rows),
+  ]);
   if (profilesError) {
     console.warn(`[api/admin/reliability] profile lookup failed: ${profilesError.message}`);
   }
@@ -89,23 +98,35 @@ export async function GET(req: NextRequest) {
   const runs = rows.map((run) => {
     const reportableFailure = isReportableFailure(run);
     const allSkipped = run.sent_count === 0 && run.skipped_count > 0;
-    const needsReview = reportableFailure || allSkipped;
+    const skip = classifySkips(run);
+    const diagnostics = runDiagnostics(run.raw_log_sanitized);
+    const lineReview = needsLineReview(diagnostics, run.raw_log_sanitized);
+    const needsReview = reportableFailure || allSkipped || !!skip?.needsReview || lineReview;
     const classification = reportableFailure
       ? classifyReliabilityLog(run.raw_log_sanitized)
-      : allSkipped
-        ? { category: 'all_skipped', categoryLabel: 'No messages sent', markers: [] }
-        : { category: 'successful', categoryLabel: 'Completed run', markers: [] };
+      : lineReview && !skip?.needsReview
+        ? { category: 'line_review', categoryLabel: 'Check line activity', markers: [] }
+        : { category: skip?.category ?? 'successful', categoryLabel: skip?.categoryLabel ?? 'Completed run', markers: [] };
     const profile: any = profilesById.get(run.user_id);
     const { user_id: _userId, raw_log_sanitized, ...safeRun } = run;
+    // Never return arbitrary structured header values, even inside a failure log.
+    const excerpt = reportableFailure
+      ? sanitizeSupportDiagnosticText(raw_log_sanitized?.replace(/^.*\[RUN_DIAGNOSTICS\].*$/gm, '')).trim().slice(0, 10_000)
+      : skip?.needsReview || lineReview ? skipEventExcerpt(raw_log_sanitized) : null;
     return {
       ...safeRun,
       ...classification,
       reportableFailure,
       needsReview,
+      skipCategory: skip?.category ?? null,
+      skipFeedback: feedback?.get(run.id) ?? null,
+      diagnostics,
+      positions: runPositions(raw_log_sanitized),
+      lineReview,
       actorEmail: profile?.email ?? authEmailsById.get(run.user_id) ?? 'Unknown account',
       actorName: profile?.full_name || null,
       lockedUsername: lockedIdentityByUser.get(run.user_id) ?? null,
-      raw_log_sanitized: reportableFailure ? raw_log_sanitized : null,
+      raw_log_sanitized: excerpt || null,
     };
   });
   const failureRuns = runs.filter((run) => run.reportableFailure);
@@ -144,6 +165,7 @@ export async function GET(req: NextRequest) {
     totalCount: count ?? runs.length,
     failureCount: failureRuns.length,
     needsReviewCount: reviewRuns.length,
+    feedbackAvailable: feedback !== null,
     truncated: (count ?? runs.length) > runs.length,
     privacy: 'owner-only account identity; Statflo customer identities and message content omitted; diagnostics sanitized',
     categories,
@@ -152,5 +174,5 @@ export async function GET(req: NextRequest) {
     publicAppVersion,
     outdatedUsers,
     runs,
-  });
+  }, { headers: { 'Cache-Control': 'private, no-store' } });
 }

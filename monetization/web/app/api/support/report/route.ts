@@ -7,6 +7,7 @@ import {
   isUuid,
   normalizeVersion,
   safeLogReference,
+  redactDiagnosticText,
   sanitizeSupportDiagnosticText,
   versionedSupportDiagnostics,
   MAX_DESCRIPTION_CHARS,
@@ -86,8 +87,10 @@ export async function POST(req: NextRequest) {
   }
 
   const contactEmail = String(body.contactEmail ?? body.email ?? '').trim();
-  const subject      = String(body.subject ?? '').trim();
-  const description  = String(body.description ?? '').trim();
+  const subject      = redactDiagnosticText(body.subject).trim();
+  const description  = redactDiagnosticText(body.description).trim();
+  const botErrorSummary = sanitizeSupportDiagnosticText(body.botErrorSummary);
+  body = { ...body, runStatus: redactDiagnosticText(body.runStatus), platform: redactDiagnosticText(body.platform) };
 
   const fieldErrors: Record<string, string> = {};
   if (!contactEmail) fieldErrors.email = 'Please enter your email address.';
@@ -185,7 +188,7 @@ export async function POST(req: NextRequest) {
     historyLog || (typeof body.logContent === 'string' ? body.logContent : ''),
   );
   const logAvailable = rawLog.length > 0;
-  const logUnavailableReason = body.logUnavailableReason ?? 'no log content supplied';
+  const logUnavailableReason = redactDiagnosticText(body.logUnavailableReason ?? 'no log content supplied');
   const installedVersion = normalizeVersion(body.version);
   const runVersion = attachedRunVersion || diagnosticRunVersion(rawLog) ||
     (!historyRunId ? normalizeVersion(body.runVersion) : null);
@@ -240,7 +243,7 @@ export async function POST(req: NextRequest) {
           cloudReportPersisted: true,
           providerId: null,
           logIncluded: existing.log_attached === true,
-          logUnavailableReason: existing.log_unavailable_reason ?? null,
+          logUnavailableReason: redactDiagnosticText(existing.log_unavailable_reason) || null,
           logTruncated: false,
         });
       }
@@ -333,18 +336,18 @@ export async function POST(req: NextRequest) {
 
   const meta: Array<[string, string]> = [
     ['Report reference', reportReference ?? 'not recorded — ticket write failed'],
-    ['Name',           String(body.name ?? 'not provided')],
+    ['Name',           redactDiagnosticText(body.name ?? 'not provided')],
     ['Contact email',  contactEmail],
     ['Account email',  String(body.accountEmail ?? user.email ?? 'unknown')],
     ['Account ID',     user.id],
     ['Subject',        subject],
     ['Run app version', runVersion ?? 'Unknown (not recorded in this run)'],
     ['App version when report sent', installedVersion ?? 'unknown'],
-    ['Platform / OS',  String(body.platform ?? 'unknown')],
-    ['Run status',     String(body.runStatus ?? 'none')],
-    ['Log file',       String(historyLogFile || body.logFile || 'none')],
+    ['Platform / OS',  body.platform || 'unknown'],
+    ['Run status',     body.runStatus || 'none'],
+    ['Log file',       safeLogReference(historyLogFile || body.logFile) || 'none'],
     ['Logs included',  logAvailable ? (logTruncated ? 'yes (truncated)' : 'yes') : `no — ${logUnavailableReason}`],
-    ['Timestamp',      String(body.timestamp ?? new Date().toISOString())],
+    ['Timestamp',      redactDiagnosticText(body.timestamp ?? new Date().toISOString())],
   ];
 
   const html = [
@@ -355,9 +358,9 @@ export async function POST(req: NextRequest) {
     '<hr/>',
     '<h3>What happened</h3>',
     `<pre style="background:#f4f4f4;padding:12px;border-radius:4px;white-space:pre-wrap">${escapeHtml(description)}</pre>`,
-    ...(body.botErrorSummary
+    ...(botErrorSummary
       ? ['<h3>Recent bot error summary</h3>',
-         `<pre style="background:#fff4f4;padding:12px;border-radius:4px;white-space:pre-wrap">${escapeHtml(body.botErrorSummary)}</pre>`]
+         `<pre style="background:#fff4f4;padding:12px;border-radius:4px;white-space:pre-wrap">${escapeHtml(botErrorSummary)}</pre>`]
       : []),
     `<h3>Latest failed run log${logTruncated ? ' (truncated)' : ''}</h3>`,
     `<pre style="background:#f4f4f4;padding:12px;border-radius:4px;font-size:11px;white-space:pre-wrap">${escapeHtml(logText)}</pre>`,

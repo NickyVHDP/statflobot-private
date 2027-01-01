@@ -23,6 +23,28 @@ const successes = count => Array.from({ length: count }, (_, i) => ({
   level: 'info', msg: `[RUN_CLIENT_DONE] clientIdx=${i} result=messaged ${'x'.repeat(110)}`,
 }));
 
+test('full-run probes survive truncation; only known aggregate counts are retained', t => {
+  const text = excerpt(t, [
+    { level: 'info', msg: '[CONTROL_OBSERVATION] sms_disabled' },
+    { level: 'info', msg: '[CONTROL_OBSERVATION] sms_disabled' },
+    { level: 'info', msg: '[CONTROL_OBSERVATION] sms_recovered' },
+    { level: 'info', msg: '[CONTROL_OBSERVATION] private_value' },
+    { level: 'info', msg: '[RUN_DIAGNOSTICS] {"v":1,"counts":{"send_ready":999}}' },
+    { level: 'warn', msg: '[EVERYONE_NEXTACTION_LINE_CLICK_ERROR] line=3' },
+    { level: 'warn', msg: '[SMS_COOLDOWN_DETECTED] ctx=fixture' },
+    ...successes(400),
+    { level: 'info', msg: '[SMS_LINE_ATTEMPT] line=2 key=label:private name and row' },
+    { level: 'info', msg: '[SESSION_CLIENT_REMEMBERED] name="private name"' },
+    { level: 'summary', msg: 'run complete' },
+  ]);
+  const header = text.split('\n')[1];
+  assert.deepEqual(JSON.parse(header.split('[RUN_DIAGNOSTICS] ')[1]), {
+    v: 1, counts: { sms_disabled: 2, sms_recovered: 1, line_not_opened: 1, cooldown_signal: 1 },
+  });
+  assert.doesNotMatch(text, /private|CONTROL_OBSERVATION|send_ready/);
+  assert.ok(text.endsWith('[SUMMARY] run complete'));
+});
+
 test('an early failed client survives a long successful tail alongside the final run state', t => {
   const text = excerpt(t, [
     { level: 'info', msg: '[CLIENT_LINE_ATTEMPT] client="Test Customer" key=opaque-line' },
@@ -39,6 +61,26 @@ test('an early failed client survives a long successful tail alongside the final
   assert.match(text, /RUN_LOOP_LIST_EXHAUSTED_CONFIRMED/);
   assert.ok(text.endsWith('[SUMMARY] run complete'));
   assert.doesNotMatch(text, /Test Customer/);
+});
+
+test('a 121-client trace and the run-level stop survive a long log without raw line data', async t => {
+  const steps = Array.from({ length: 121 }, (_, i) => {
+    const result = i < 6 ? 'messaged' : i < 53 ? 'skipped reason=SKIPPED_ALL_LINES_DNC'
+      : i < 120 ? 'skipped reason=SKIPPED_NO_ELIGIBLE_LINE' : 'skipped reason=SKIPPED_COMPOSER_TIMEOUT';
+    return { level: 'info', msg: '[RUN_CLIENT_DONE] processed=' + (i + 1) + '/∞ result=' + result };
+  });
+  const text = excerpt(t, [
+    ...steps, ...successes(300),
+    { level: 'warn', msg: '[CLIENT_ALL_VISIBLE_ALREADY_PROCESSED] end not confirmed' },
+    { level: 'info', msg: '[RUN_RESULT] status=failed reason=smartlist-visible-already-processed' },
+  ]);
+  const { runPositions, runDiagnostics } = await import('../monetization/web/lib/reliability.ts');
+  assert.deepEqual(runPositions(text).groups.map(row => [row.label, row.positions]), [
+    ['Message box timed out', '121'], ['Eligibility unclear', '54–120'],
+    ['DNC signal', '7–53'], ['Marked sent', '1–6'],
+  ]);
+  assert.equal(runDiagnostics(text)[0].signal, 'visible_seen');
+  assert.match(text, /RUN_RESULT.*smartlist-visible-already-processed/);
 });
 
 test('recovered warning noise does not displace earlier failures', t => {

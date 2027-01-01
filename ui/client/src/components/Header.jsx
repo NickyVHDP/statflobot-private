@@ -5,6 +5,9 @@ const RUN_STATUS = {
   idle:     { label: 'Standing by',  color: 'text-slate-400',  dot: 'bg-slate-500' },
   running:  { label: 'Running',      color: 'text-green-400',  dot: 'bg-green-400 pulse-running' },
   complete: { label: 'Run complete', color: 'text-indigo-400', dot: 'bg-indigo-400' },
+  error:    { label: 'Run failed', color: 'text-red-400', dot: 'bg-red-400' },
+  stopped:  { label: 'Run stopped', color: 'text-slate-400', dot: 'bg-slate-500' },
+  review:   { label: 'Needs review', color: 'text-amber-400', dot: 'bg-amber-400' },
 };
 
 function SessionBadge({ loginState, runState }) {

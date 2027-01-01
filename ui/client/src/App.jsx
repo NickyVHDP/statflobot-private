@@ -7,6 +7,7 @@ import LogPanel from './components/LogPanel.jsx';
 import RunMap from './components/RunMap.jsx';
 import EmbeddedBrowserPanel from './components/EmbeddedBrowserPanel.jsx';
 import CompletionModal from './components/CompletionModal.jsx';
+import { completionStatus, runFailed, runGuidance, runNeedsReview } from './lib/runGuidance.js';
 import LoginBanner from './components/LoginBanner.jsx';
 import MessageEditor from './components/MessageEditor.jsx';
 import WelcomeModal, { shouldShowWelcome } from './components/WelcomeModal.jsx';
@@ -398,6 +399,8 @@ function AppInner() {
         fetch('/api/status').then(r => r.json()).then(data => {
           console.log('[SOCKET_STATE_RESYNC] state=' + data.state);
           setRunState(data.state);
+          setLastRunStatus(data.lastRunStatus ?? null);
+          if (data.state === 'complete') setLoginState(null);
           if (data.stats) setStats(data.stats);
         }).catch(() => {});
         fetch('/api/last-identity-block').then(r => r.json()).then(data => {
@@ -418,8 +421,10 @@ function AppInner() {
       setSocketReconnectBanner(true);
     });
 
-    socket.on('status', ({ state, stats }) => {
+    socket.on('status', ({ state, stats, lastRunStatus }) => {
       setRunState(state);
+      setLastRunStatus(lastRunStatus ?? null);
+      if (state === 'complete') setLoginState(null);
       if (stats) setStats(stats);
     });
 
@@ -438,6 +443,8 @@ function AppInner() {
 
     socket.on('run:started', () => {
       setRunState('running');
+      setLastRunStatus(null);
+      setCompletionStats(null);
       setLoginState(null);
       setIdentityBlockMessage(null);
       setIdentityMismatch(null);
@@ -447,9 +454,10 @@ function AppInner() {
     });
 
     socket.on('run:complete', ({ stats: finalStats, logFile, exitCode }) => {
-      const status = (exitCode === 0 || exitCode == null) ? 'complete' : 'error';
+      const status = completionStatus(finalStats, exitCode);
       window.electron?.embeddedBrowser?.hide?.();
       setNetworkPaused(false);
+      setLoginState(null);
       setRunState('complete');
       setLastRunStatus(status);
       if (logFile) setLastRunLogFile(logFile);
@@ -747,11 +755,18 @@ function AppInner() {
   // isElectron: true when running inside the Electron desktop app
   const isElectron = !!window.electron?.isElectron;
 
+  // "complete" is the process lifecycle state, not proof the list finished.
+  // Reconnected dashboards may have only the server stats, not the exit event.
+  const headerState = runState !== 'complete' ? runState
+    : runFailed(stats) || lastRunStatus === 'error' ? 'error'
+    : lastRunStatus === 'stopped' || ['browser_closed', 'stopped'].includes(stats?.status) ? 'stopped'
+    : runNeedsReview(stats) ? 'review' : 'complete';
+
   // ── Authed shell ─────────────────────────────────────────────────────────────
   return (
     <div className="min-h-screen flex flex-col" style={{ background: '#0a0a0f' }}>
       <Header
-        runState={runState}
+        runState={headerState}
         connected={connected}
         loginState={loginState}
         user={user}
@@ -771,6 +786,12 @@ function AppInner() {
           : 'flex-1 container mx-auto px-4 py-6 max-w-7xl'
         }>
           <LoginBanner loginState={loginState} />
+
+          {headerState === 'error' && !showCompletion && !identityMismatch && (
+            <div role="status" className="mb-4 rounded-xl border border-red-400/25 bg-red-400/10 px-4 py-3 text-sm text-red-200">
+              {runGuidance({ ...stats, status: 'failed' })}
+            </div>
+          )}
 
           {socketReconnectBanner && !connected && (
             <div

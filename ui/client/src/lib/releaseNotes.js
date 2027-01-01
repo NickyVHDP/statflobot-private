@@ -2,6 +2,26 @@
 // build can explain its own changes, even before the network is available.
 // Add an entry only when a release changes something a customer can see or use.
 export const RELEASE_NOTES = {
+  '1.5.90': {
+    customerFacing: true,
+    title: 'Clearer run summaries and safer sending',
+    intro: 'Run summaries now separate Statflo restrictions from problems loading a page or finding a message box.',
+    changes: [
+      {
+        title: 'A final check before Send',
+        description: 'StatfloBot waits for the message controls to load and checks the conversation again before clicking Send. A missing button or a recent message is not treated as an opt-out.',
+      },
+      {
+        title: 'More useful support reports',
+        description: 'When a run stops early, reports include more detail about where it stopped. You can still add a note about what you saw.',
+      },
+      {
+        title: 'Lifetime referral progress',
+        description: 'Open Referral Rewards to see your tier, progress toward the next reward rate, and payout status.',
+      },
+    ],
+    action: 'If a send is marked uncertain, check the conversation in Statflo before retrying.',
+  },
   '1.5.89': {
     customerFacing: true,
     title: 'Help us understand skipped contacts',

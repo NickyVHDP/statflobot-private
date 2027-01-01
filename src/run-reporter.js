@@ -17,6 +17,8 @@ const fs   = require('fs');
 const path = require('path');
 const os   = require('os');
 const { readRunVersion } = require('./run-version');
+const { OutcomeTrace } = require('./outcome-trace');
+const { isPrivateDiagnostic, redactDiagnosticText } = require('./diagnostic-privacy');
 
 // ── Sanitization ──────────────────────────────────────────────────────────────
 
@@ -47,7 +49,47 @@ const CUSTOMER_CONTENT_MARKERS = [
   /\bDEBUG_VISIBLE_TEXT\b/i,
   /\bDEBUG_COMPOSER_STATE\b/i,
   /\bDEBUG_CLICKABLE_SMS_LINES\b/i,
+  /\b(?:SESSION_MEMORY_COOLDOWN_CLIENT_SKIPPED|SMS_LINE_KEYS|CLIENT_CARD_SKIPPED_ALREADY_SEEN|SESSION_CLIENT_ALREADY_SEEN|SESSION_CLIENT_REMEMBERED|CLIENT_CARD_SELECTED|CLIENT_CARD_CLICK_STALE)\b/i,
 ];
+
+// Count observations across the entire run BEFORE selecting the support tail.
+// Only fixed keys and integers leave this collector. Never retain DOM text,
+// line identities, user-provided labels or a prebuilt diagnostic header.
+const OBSERVATIONS = new Set([
+  'sms_missing', 'sms_hidden', 'sms_disabled', 'sms_ready', 'sms_recovered',
+  'session_transition', 'sign_in_required', 'transition_timeout', 'composer_timeout',
+  'composer_late', 'send_late', 'send_lookup_timeout', 'composer_extended', 'send_target_changed',
+  'composer_missing', 'composer_hidden', 'composer_disabled', 'composer_ready',
+  'send_missing', 'send_hidden', 'send_disabled', 'send_ready', 'send_ambiguous',
+  'hold_hidden', 'hold_unscoped', 'hold_notice', 'line_uncertain', 'profile_unavailable',
+]);
+const MARKERS = new Map(Object.entries({
+  CLIENT_ALL_VISIBLE_ALREADY_PROCESSED: 'visible_seen',
+  SMARTLIST_EXHAUSTION_UNVERIFIED: 'end_unverified',
+  STATUS_LIST_RETURN_DEFERRED: 'return_deferred',
+  SMS_LINE_KEYS_AMBIGUOUS: 'sms_ambiguous',
+  SMS_COOLDOWN_DETECTED: 'cooldown_signal',
+  SMS_LINE_DNC_DETECTED: 'dnc_signal',
+  DNC_WITHHELD_UNVERIFIED: 'dnc_unverified',
+  CLIENT_PROFILE_UNAVAILABLE_NO_DNC: 'profile_unavailable',
+  NEXT_ACTION_ACCOUNT_VIEW_UNAVAILABLE: 'profile_unavailable',
+  SMS_LINE_NOT_CONFIRMED_OPEN: 'line_not_opened',
+  SMS_LINE_CLICK_ERROR: 'line_not_opened',
+  EVERYONE_NEXTACTION_LINE_CLICK_ERROR: 'line_not_opened',
+  EVERYONE_NEXTACTION_FILL_ERROR: 'composer_mismatch',
+  NEXT_ACTION_ACCOUNT_VIEW_RESTORE_FAILED: 'recovery_failed',
+  SMS_SEND_BLOCKED_SELECTOR_UNCERTAIN: 'line_uncertain',
+  SEND_CONFIRMATION_TIMEOUT: 'line_uncertain',
+  COMPOSER_SIGNAL_REFRESH_MISMATCH: 'composer_mismatch',
+  STATFLO_IDENTITY_UNKNOWN_BLOCKED: 'identity_block',
+  STATFLO_IDENTITY_MISMATCH_BLOCKED: 'identity_block',
+  EVERYONE_LINE_WALK_RESTRICTED: 'identity_block',
+  LINE_IDENTITY_CHANGED: 'identity_block',
+  SMS_LINE_FULL_RECOVERY_FAILED: 'recovery_failed',
+  SMS_LINE_PROFILE_RESTORE_FAILED: 'recovery_failed',
+  RUN_ABORT_NAVIGATION_RECOVERY_FAILED: 'recovery_failed',
+  DUPLICATE_PROTECTION: 'duplicate_block',
+}));
 
 // Replace absolute paths with just the last segment to avoid leaking filesystem layout
 function sanitizePaths(str) {
@@ -58,6 +100,11 @@ function sanitizePaths(str) {
 
 function sanitizeCustomerData(str) {
   return str
+    // These older events interpolate an unquoted display name and sometimes
+    // a profile URL. Keep the machine evidence, never guess a name's alphabet.
+    .replace(/(\[(?:DUPLICATE_PROTECTION|DUPLICATE_VISIBLE_CLIENT_SKIPPED_THIS_RUN|SEND_NOT_CONFIRMED|CLIENT_SUCCESS_TRACKED|CLIENT_HANDLED_TRACKED)\])\s+.*/g, '$1 [REDACTED]')
+    .replace(/^(\[[A-Z]+\]\s+).+:(?= (?:\d+ enabled SMS|trying SMS line|SMS line \d+ failed|reloading client profile|Message SENT|.{1,64} complete — Send button confirmed enabled))/, '$1[REDACTED]:')
+    .replace(/\bkey=(?:label|tel|pos):[^\r\n]*/gi, 'key=[REDACTED]')
     .replace(/\bclient=(['"])[\s\S]*?\1/gi, 'client="[REDACTED]"')
     .replace(/\bclient=[^\s].*?\s+key=\S+/gi, 'client=[REDACTED] key=[REDACTED]')
     .replace(/\bname=(['"])[\s\S]*?\1/gi, 'name="[REDACTED]"')
@@ -73,7 +120,7 @@ function sanitizeCustomerData(str) {
 function isSafe(line) {
   if (!SAFE_LEVELS.has(line.level)) return false;
   const haystack = [line.msg, JSON.stringify(line.data ?? '')].join(' ');
-  return !SENSITIVE_PATTERNS.some(re => re.test(haystack)) &&
+  return !isPrivateDiagnostic(haystack) && !SENSITIVE_PATTERNS.some(re => re.test(haystack)) &&
     !CUSTOMER_CONTENT_MARKERS.some(re => re.test(haystack));
 }
 
@@ -82,7 +129,7 @@ function isSafe(line) {
 // existing size budget for the final run state. This never changes bot actions.
 function logExcerpt(entries, header) {
   const bodyLimit = MAX_LOG_CHARS - header.length;
-  const lineLimit = MAX_LOG_LINES - 1;
+  const lineLimit = MAX_LOG_LINES - (header.match(/\n/g) || []).length;
   const full = entries.map(entry => entry.text).join('\n');
   if (entries.length <= lineLimit && full.length <= bodyLimit) return header + full;
 
@@ -130,21 +177,30 @@ function logExcerpt(entries, header) {
 }
 
 /**
- * Read the run log file, sanitize it, and return a capped text string.
+ * Read the run log file and sanitize it. History is capped here; an explicit
+ * support attachment keeps its larger existing server-side delivery budget.
  * Returns null if the file is missing or unreadable.
  */
-function sanitizeLog(logFilePath) {
+function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
   if (!logFilePath) return null;
   try {
     const raw   = fs.readFileSync(logFilePath, 'utf8');
     const lines = raw.trim().split('\n');
     const safe  = [];
+    const counts = Object.create(null);
+    const trace = new OutcomeTrace();
     for (const line of lines) {
       try {
         const parsed = JSON.parse(line);
         if (!isSafe(parsed)) continue;
-        const text = sanitizeCustomerData(sanitizePaths(`[${parsed.level.toUpperCase()}] ${parsed.msg}`))
-          .replace(/[\r\n]+/g, ' ');
+        const msg = String(parsed.msg ?? '');
+        if (msg.includes('[RUN_DIAGNOSTICS]')) continue;
+        trace.record(msg);
+        const probe = msg.match(/^\[CONTROL_OBSERVATION\] ([a-z_]+)$/)?.[1];
+        const key = OBSERVATIONS.has(probe) ? probe : MARKERS.get(msg.match(/^\[([A-Z_]+)\]/)?.[1]);
+        if (key) counts[key] = Math.min(999999, (counts[key] ?? 0) + 1);
+        if (msg.includes('[CONTROL_OBSERVATION]')) continue;
+        const text = sanitizeCustomerData(sanitizePaths(`[${parsed.level.toUpperCase()}] ${parsed.msg}`).replace(/[\r\n]+/g, ' '));
         const failure = parsed.level === 'error' ||
           /\[(?:RUN_FAIL|RUN_ABORT[^\]]*|CLIENT_FAILURE_SUMMARY)\]/.test(text) ||
           (/\[CLIENT_FINAL_DECISION\]/.test(text) && /\bresult=failed\b/.test(text));
@@ -153,11 +209,16 @@ function sanitizeLog(logFilePath) {
         // skip malformed JSON lines
       }
     }
-    if (!safe.length) return null;
+    const outcomes = trace.snapshot();
+    const diagnostics = outcomes || Object.keys(counts).length
+      ? '[INFO] [RUN_DIAGNOSTICS] ' + JSON.stringify({ v: 1, counts, outcomes }) + '\n' : '';
+    if (!safe.length && !diagnostics) return null;
     // Keep the version outside the capped excerpt. Preserve earlier failures
     // as well as the tail so support can identify what went wrong in busy runs.
     const header = `[INFO] [RUN_VERSION] appVersion=${readRunVersion(raw) || 'unknown'}\n`;
-    return logExcerpt(safe, header);
+    return supportAttachment
+      ? header + diagnostics + safe.map(entry => entry.text).join('\n')
+      : logExcerpt(safe, header + diagnostics);
   } catch {
     return null;
   }
@@ -180,7 +241,7 @@ async function report(stats, opts = {}) {
   const reportToken = process.env.RUFLO_REPORT_TOKEN;
 
   console.log(
-    `[RUN_REPORT_START] list=${stats.list ?? 'none'} mode=${stats.mode ?? 'none'} ` +
+    `[RUN_REPORT_START] list=${redactDiagnosticText(stats.list ?? 'none')} mode=${redactDiagnosticText(stats.mode ?? 'none')} ` +
     `status=${opts.status ?? 'auto'} messaged=${stats.messaged ?? 0} ` +
     `skipped=${(stats.skipped ?? 0) + (stats.dnc ?? 0)} failed=${stats.failed ?? 0}`
   );
@@ -218,8 +279,8 @@ async function report(stats, opts = {}) {
   }
 
   const payload = {
-    list_name:         stats.list    ?? null,
-    mode:              stats.mode    ?? null,
+    list_name:         stats.list ? redactDiagnosticText(stats.list) : null,
+    mode:              stats.mode ? redactDiagnosticText(stats.mode) : null,
     status,
     sent_count:        Math.max(0, stats.messaged  ?? 0),
     skipped_count:     totalSkipped,
@@ -262,7 +323,7 @@ async function report(stats, opts = {}) {
         // its response was interrupted.
         if (localErr?.name === 'AbortError') throw localErr;
         if (!canUseCloud) throw localErr;
-        console.log(`[RUN_REPORT_LOCAL_UNREACHABLE] ${localErr.message} — trying direct cloud`);
+        console.log(`[RUN_REPORT_LOCAL_UNREACHABLE] ${redactDiagnosticText(localErr.message)} — trying direct cloud`);
         res = await post(`${cloudUrl}/api/runs`, {
           Authorization: `Bearer ${token}`,
           'X-StatfloBot-Version': appVersion || 'unknown',
@@ -276,10 +337,10 @@ async function report(stats, opts = {}) {
     }
     if (res?.ok) return console.log(`[RUN_REPORT_SUCCESS] status=${res.status} run summary saved`);
     let body = '';
-    try { body = res ? (await res.text()).slice(0, 300) : 'no available route'; } catch { /* ignore */ }
+    try { body = res ? redactDiagnosticText(await res.text()).slice(0, 300) : 'no available route'; } catch { /* ignore */ }
     console.log(`[RUN_REPORT_FAILED] status=${res?.status ?? 'none'} body=${body}`);
   } catch (err) {
-    console.log(`[RUN_REPORT_FAILED] err=${err.message}`);
+    console.log(`[RUN_REPORT_FAILED] err=${redactDiagnosticText(err.message)}`);
   }
 }
 

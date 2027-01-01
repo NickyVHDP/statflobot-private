@@ -22,6 +22,11 @@ const dns       = require('dns');
 const config    = require('./config');
 const SELECTORS = require('./selectors');
 const logger    = require('./logger');
+const { readState, inspectSend } = require('./control-readiness');
+
+function observe(key) {
+  logger.info('[CONTROL_OBSERVATION] ' + key);
+}
 
 // ─── Safe JSON serialiser ────────────────────────────────────────────────────
 // Prevents "Converting circular structure to JSON" crashes when logging
@@ -397,10 +402,102 @@ async function retry(label, fn, retries = config.maxRetries) {
       return await fn();
     } catch (err) {
       logger.warn(`${label} — attempt ${attempt}/${retries} failed`, err);
-      if (attempt === retries) throw err;
+      if (err.runReason || attempt === retries) throw err;
       await new Promise(r => setTimeout(r, 1000 * attempt));
     }
   }
+}
+
+// Use the live document, not the embedded adapter's cached URL. A callback
+// can linger on a working page: it is a reason to wait, not proof of logout.
+// This function runs in the renderer. Return only fixed categories.
+function inspectSession(selectors) {
+  if (typeof location === 'undefined') return 'normal';
+  const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+  if (Array.from(document.querySelectorAll('input[type="password"], form#kc-form-login, form#okta-signin-form')).some(visible)) {
+    return 'signin';
+  }
+  if (/^(?:sso|login|auth)\./i.test(location.hostname) || /(?:^|\.)okta\.com$/i.test(location.hostname)) return 'redirect';
+  const callback = /[?&#](?:code|session_state|id_token|access_token|error_description)=/i.test(location.search + location.hash) ||
+    /\/(?:callback|signin-oidc)(?:\/|$)/i.test(location.pathname);
+  if (!callback) {
+    return /\/(?:login|sign-in|signin|authorize|oauth2?|auth|sso)(?:\/|$)/i.test(location.pathname)
+      ? 'redirect' : 'normal';
+  }
+  const settled = document.readyState === 'complete' && [selectors.statusDropdown, selectors.smartListsNav,
+    selectors.smartListsTab, selectors.smartListCard].some(selector => visible(document.querySelector(selector)));
+  return settled ? 'callback-with-controls' : 'callback';
+}
+
+async function waitForSessionTransition(page, timeoutMs = 8000) {
+  const until = Date.now() + timeoutMs;
+  let previous;
+  do {
+    const state = await page.evaluate(inspectSession, SELECTORS).catch(() => 'transition');
+    if (state === 'normal') return;
+    if (state === 'callback-with-controls' && previous === state) return;
+    if (!previous) observe('session_transition');
+    if (state === 'signin' && previous === state) {
+      observe('sign_in_required');
+      const err = new Error('Statflo sign-in screen detected; run stopped before further actions');
+      err.runReason = 'statflo-sign-in-required';
+      throw err;
+    }
+    previous = state;
+    await page.waitForTimeout(250);
+  } while (Date.now() < until);
+  observe('transition_timeout');
+  const err = new Error('Navigation did not settle on a verified Statflo page');
+  err.runReason = 'statflo-transition-unresolved';
+  throw err;
+}
+
+// A return failure must never undo a customer outcome, or allow a stale
+// account link to become the next client. Retry navigation, never the send.
+const pendingReturns = new WeakMap();
+async function verifyPendingReturn(page, listName) {
+  const prior = pendingReturns.get(page);
+  if (!prior) return;
+  if (prior.runReason) throw prior;
+  await navigateToSmartList(page, listName);
+  const state = await waitForStatusListReady(page, listName);
+  pendingReturns.delete(page);
+  return state;
+}
+
+// Poll without mutating the form. "Visible" alone is not sufficient: late
+// options, disabled optgroups, duplicate widgets, and busy modals must settle.
+async function waitForDropdown(page, selector, value, timeoutMs) {
+  let previous;
+  const deadline = Date.now() + timeoutMs;
+  do {
+    const state = await page.evaluate(({ selector, value }) => {
+      const controls = Array.from(document.querySelectorAll(selector));
+      if (controls.length !== 1) return controls.length ? 'ambiguous' : 'missing';
+      const el = controls[0];
+      const style = getComputedStyle(el);
+      if (!el.getClientRects().length || style.visibility !== 'visible' || style.opacity === '0' ||
+          el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return 'hidden';
+      if (el.matches(':disabled') || el.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"],[aria-busy="true"]')) return 'disabled';
+      const options = Array.from(el.options).filter(opt => opt.value === value);
+      if (options.length !== 1 || options[0].matches(':disabled, [hidden], [aria-disabled="true"]')) return 'option-unavailable';
+      return 'ready';
+    }, { selector, value: String(value) }).catch(() => 'unreadable');
+    if (state === 'ready' && previous === state) return state;
+    previous = state;
+    await page.waitForTimeout(150);
+  } while (Date.now() < deadline);
+  return previous === 'ready' ? 'unstable' : previous;
+}
+
+async function selectStatusWhenReady(page, statusValue, timeout) {
+  const state = await waitForDropdown(page, SELECTORS.statusDropdown, statusValue, timeout);
+  if (state !== 'ready') {
+    await waitForSessionTransition(page);
+    logger.warn('[STATUS_FILTER_NOT_READY] ' + state);
+    throw new Error('Status filter not ready: ' + state);
+  }
+  await page.selectOption(SELECTORS.statusDropdown, { value: statusValue });
 }
 
 // ─── Safe element helpers ────────────────────────────────────────────────────
@@ -723,17 +820,13 @@ async function navigateToSmartList(page, listName) {
   const navMode = listConfig.navMode || 'nextActionFilter';
 
   await retry('navigate to smart list', async () => {
+    await waitForSessionTransition(page);
 
     if (navMode === 'statusFilter') {
       // ── 1st Attempt: Smart Lists nav → Status dropdown → Apply ─────────────
       await safeClick(page, SELECTORS.smartListsNav, 'Smart Lists nav');
       // Gate: wait for the status dropdown — confirms the accounts filter page is loaded.
-      await page.waitForSelector(SELECTORS.statusDropdown, {
-        state: 'visible',
-        timeout: config.defaultTimeout,
-      });
-
-      await page.selectOption(SELECTORS.statusDropdown, { value: listConfig.statusValue || '1' });
+      await selectStatusWhenReady(page, listConfig.statusValue || '1', config.defaultTimeout);
       logger.debug(`Status dropdown set to "${listConfig.statusValue || '1'}"`);
       // 200 ms: selectOption is sync once resolved; let the DOM register the change.
       await page.waitForTimeout(200);
@@ -762,9 +855,11 @@ async function navigateToSmartList(page, listName) {
         logger.info('Clicked Conversations nav');
         await page.locator(SELECTORS.smartListsTab).waitFor({ state: 'visible', timeout: config.defaultTimeout });
       } catch (navErr) {
+        await waitForSessionTransition(page);
         const conversationsUrl = new URL('/t/conversations', config.accountsUrl).href;
         logger.warn(`[CONVERSATIONS_NAV_UI_FAILED] ${navErr.message} — using trusted direct-route fallback`);
         await page.goto(conversationsUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout });
+        await waitForSessionTransition(page);
         await page.locator(SELECTORS.smartListsTab).waitFor({ state: 'visible', timeout: config.defaultTimeout });
         logger.info(`[CONVERSATIONS_NAV_ROUTE_FALLBACK_SUCCESS] url=${conversationsUrl}`);
       }
@@ -918,80 +1013,49 @@ async function waitForStatusListReady(page, listName, timeoutMs = config.default
 
 // ─── Line / SMS inspection ───────────────────────────────────────────────────
 
-/**
- * Inspect all phone lines on the client profile.
- * Returns { hasActiveSms: boolean, profileReady: boolean }
- *
- * A client is only DNC-eligible when EVERY line is unavailable.
- */
-async function inspectLines(page) {
-  // No leading spaSettle — the caller already navigated and settled.
-  // waitForSelector below is the authoritative readiness gate.
-  await page.waitForSelector(SELECTORS.smsButton, {
-    state: 'attached',
-    timeout: 8000,   // reduced from defaultTimeout (15 s) — if not present in 8 s, treat as no-SMS
-  }).catch(() => {
-    // Selector did not appear — we'll handle the empty case below.
-  });
-
-  const allSmsButtons = await page.$$(SELECTORS.smsButton);
-  logger.info(`Found SMS line buttons: ${allSmsButtons.length}`);
-
-  if (allSmsButtons.length === 0) {
-    // A missing profile produces the same zero count as a genuine no-SMS
-    // account. Require a confirmed profile control before allowing the latter
-    // to reach the existing DNC workflow. Never navigate to guess a profile.
-    let profileReady = false;
-    for (const selector of [SELECTORS.accountDetailsButton, 'button:has-text("Log an Activity")']) {
-      const control = await page.$(selector).catch(() => null);
-      if (control && await control.isVisible().catch(() => false)) {
-        profileReady = true;
-        break;
-      }
+// Recheck one time if the profile arrives before its controls become usable.
+// Do not delay a normal, already actionable account.
+async function scanSmsControls(page, timeout) {
+  for (let pass = 0; pass < 2; pass++) {
+    await page.waitForSelector(SELECTORS.smsButton, { state: 'attached', timeout }).catch(() => {});
+    const all = await page.$$(SELECTORS.smsButton);
+    const enabled = [];
+    const states = new Set();
+    for (const btn of all) {
+      const state = await readState(btn, 'sms');
+      states.add(state);
+      if (state === 'ready') enabled.push(btn);
     }
-    logger.warn(`[SMS_SCAN_NO_BUTTONS] profileReady=${profileReady}`);
-    return { hasActiveSms: false, profileReady };
+    if (!all.length) states.add('missing');
+    for (const state of states) observe('sms_' + state);
+    if (enabled.length || pass || (!all.length && timeout === 8000)) {
+      if (pass && enabled.length) observe('sms_recovered');
+      logger.info(`[SMS_LINE_SCAN_RESULT] total=${all.length} enabled=${enabled.length}`);
+      return { total: all.length, enabled };
+    }
+    await page.waitForTimeout(1000);
   }
-
-  // Check each button individually for disabled state.
-  let activeCount = 0;
-  for (const btn of allSmsButtons) {
-    const isDisabled = await btn.evaluate(el =>
-      el.disabled ||
-      el.getAttribute('aria-disabled') === 'true' ||
-      el.classList.contains('disabled')
-    );
-    if (!isDisabled) activeCount++;
-  }
-
-  logger.info(`Enabled SMS line buttons: ${activeCount}`);
-  return { hasActiveSms: activeCount > 0, profileReady: true };
 }
 
-// ─── SMS button ───────────────────────────────────────────────────────────────
+async function inspectLines(page) {
+  const { total, enabled } = await scanSmsControls(page, 8000);
+  if (total) return { hasActiveSms: enabled.length > 0, profileReady: true };
 
-/**
- * Collect all currently enabled SMS line buttons on the client profile.
- * Returns an array of element handles (may be empty).
- */
-async function getEnabledSmsButtons(page) {
-  await page.waitForSelector(SELECTORS.smsButton, {
-    state: 'attached',
-    timeout: 8000,
-  }).catch(() => {});
-
-  const allButtons = await page.$$(SELECTORS.smsButton);
-  const enabled = [];
-  for (const btn of allButtons) {
-    const isDisabled = await btn.evaluate(el =>
-      el.disabled ||
-      el.getAttribute('aria-disabled') === 'true' ||
-      el.classList.contains('disabled')
-    ).catch(() => true);
-    if (!isDisabled) enabled.push(btn);
+  // Distinguish missing account content from a rendered profile without SMS.
+  let profileReady = false;
+  for (const selector of [SELECTORS.accountDetailsButton, 'button:has-text("Log an Activity")']) {
+    const control = await page.$(selector).catch(() => null);
+    if (control && await control.isVisible().catch(() => false)) {
+      profileReady = true;
+      break;
+    }
   }
-  logger.info(`SMS buttons: ${allButtons.length} total, ${enabled.length} enabled`);
-  return enabled;
+  logger.warn(`[SMS_SCAN_NO_BUTTONS] profileReady=${profileReady}`);
+  return { hasActiveSms: false, profileReady };
+}
+
+async function getEnabledSmsButtons(page) {
+  return (await scanSmsControls(page, 8000)).enabled;
 }
 
 /**
@@ -1015,6 +1079,51 @@ async function getEnabledSmsLines(page) {
   return keySmsLineHandles(await getEnabledSmsButtons(page));
 }
 
+// Embedded handles are selector/index references, not stable DOM nodes.
+// Compare the selected row again inside the same evaluation that clicks it.
+// Snapshots live only as long as the handle; never log their contents.
+const smsSnapshots = new WeakMap();
+function inspectSms(el, expected) {
+  const parts = [
+    el.getAttribute('data-phone'),
+    el.getAttribute('data-number'),
+    el.getAttribute('data-testid'),
+    el.getAttribute('aria-label'),
+    el.getAttribute('title'),
+    el.value,
+    el.textContent,
+    // The number is often on an ancestor row rather than the button itself.
+    el.closest('[data-phone]')?.getAttribute('data-phone'),
+    el.closest('li,tr,[role="listitem"]')?.textContent,
+  ];
+  const raw = parts.filter(Boolean).join(' ').trim().replace(/\s+/g, ' ');
+  if (expected === undefined) return raw;
+  if (raw !== expected || !el.isConnected) return 'changed';
+  const doc = el.ownerDocument;
+  const style = doc.defaultView.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height || style.visibility !== 'visible' || style.display === 'none' ||
+      style.opacity === '0' || el.closest('[hidden], [aria-hidden="true"]') ||
+      el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return 'hidden';
+  if (el.disabled || el.matches(':disabled, .disabled') || el.closest('[inert], [aria-disabled="true"]') ||
+      style.pointerEvents === 'none') return 'disabled';
+  if (doc.elementFromPoint) {
+    const top = doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (!top || !el.contains(top)) return 'hidden';
+  }
+  el.click();
+  return 'clicked';
+}
+
+async function openSmsControl(handle) {
+  const expected = smsSnapshots.get(handle);
+  const result = typeof expected === 'string' && await handle.evaluate(inspectSms, expected);
+  if (result === 'clicked') return;
+  if (result === 'hidden' || result === 'disabled') observe('sms_' + result);
+  else logger.warn('[LINE_IDENTITY_CHANGED] selected SMS control changed before click');
+  throw new Error('SMS line no longer available at the selected control');
+}
+
 /** Same identity scheme, applied to any already-collected handle array. */
 async function keySmsLineHandles(handles) {
   const seen = new Map();
@@ -1028,21 +1137,9 @@ async function keySmsLineHandles(handles) {
     // when their visible text carried different numbers — and once keys
     // collide, the positional tie-break below is no longer stable across a
     // reorder, which in Everyone Mode could re-send to a line already messaged.
-    const raw = await handle.evaluate(el => {
-      const parts = [
-        el.getAttribute('data-phone'),
-        el.getAttribute('data-number'),
-        el.getAttribute('data-testid'),
-        el.getAttribute('aria-label'),
-        el.getAttribute('title'),
-        el.value,
-        el.textContent,
-        // The number is often on an ancestor row rather than the button itself.
-        el.closest('[data-phone]')?.getAttribute('data-phone'),
-        el.closest('li,tr,[role="listitem"]')?.textContent,
-      ];
-      return parts.filter(Boolean).join(' ').trim().replace(/\s+/g, ' ');
-    }).catch(() => '');
+    const snapshot = await handle.evaluate(inspectSms).catch(() => null);
+    smsSnapshots.set(handle, snapshot);
+    const raw = snapshot ?? '';
 
     // Longest digit run anywhere in that text — a formatted number survives
     // "(555) 111-0000" vs "+1 555 111 0000".
@@ -1073,7 +1170,7 @@ async function keySmsLineHandles(handles) {
   }
 
   const ambiguousCount = lines.filter(l => l.ambiguous).length;
-  logger.info(`[SMS_LINE_KEYS] count=${lines.length} ambiguous=${ambiguousCount} keys=${safeJson(lines.map(l => l.key))}`);
+  logger.info(`[SMS_LINE_KEYS] count=${lines.length} ambiguous=${ambiguousCount}`);
   if (ambiguousCount > 0) {
     logger.warn(`[SMS_LINE_KEYS_AMBIGUOUS] ${ambiguousCount} line(s) could not be identified uniquely — position-based tie-break in use`);
   }
@@ -1101,59 +1198,15 @@ function hasLineBoundIdentity(lines) {
   return lines.length > 0 && lines.every(l => !l.ambiguous && l.key.startsWith('tel:'));
 }
 
-/**
- * Re-query SMS line buttons globally from the page root.
- *
- * Unlike getEnabledSmsButtons, this logs with structured markers so the
- * fallback flow can trace exactly what the DOM looks like at each step.
- * If 0 buttons are found on first pass, waits 1 s then retries once.
- *
- * Returns array of enabled element handles (may be empty).
- */
 async function querySmsLinesGlobally(page) {
-  logger.info('[SMS_LINE_SCAN_START] querying SMS buttons from page root');
-
-  const attempt = async () => {
-    await page.waitForSelector(SELECTORS.smsButton, {
-      state: 'attached',
-      timeout: 4000,
-    }).catch(() => {});
-    const all = await page.$$(SELECTORS.smsButton);
-    const enabled = [];
-    for (const btn of all) {
-      const disabled = await btn.evaluate(el =>
-        el.disabled ||
-        el.getAttribute('aria-disabled') === 'true' ||
-        el.classList.contains('disabled')
-      ).catch(() => true);
-      if (!disabled) enabled.push(btn);
-    }
-    return { total: all.length, enabled };
-  };
-
-  let result = await attempt();
-
-  if (result.total === 0) {
-    logger.warn('[SMS_LINES_DISAPPEARED] 0 SMS buttons found — waiting 1 s and retrying');
-    await page.waitForTimeout(1000);
-    result = await attempt();
-    if (result.total === 0) {
-      logger.warn('[SMS_LINES_STILL_MISSING] SMS buttons still 0 after retry');
-    } else {
-      logger.info('[SMS_LINES_RESTORED] SMS buttons re-appeared after wait');
-    }
-  }
-
-  logger.info(`[SMS_LINE_SCAN_RESULT] total=${result.total} enabled=${result.enabled.length}`);
-  return result.enabled;
+  return (await scanSmsControls(page, 4000)).enabled;
 }
 
 /**
  * Inspect the current page for any sign that Statflo is blocking the send
  * because this number was messaged too recently.
  *
- * Checks: visible body text (banners, modals, toasts), composer disabled state,
- * and SMS-button availability. Logs debug snapshots then returns a result.
+ * A visible text match is only a restriction signal, not a verified opt-out.
  *
  * Returns { blocked: boolean, reason: string, details: string }.
  */
@@ -1174,13 +1227,12 @@ const COOLDOWN_PATTERNS = [
   /wait\s+before\s+(texting|messaging|sending)/i,
   /wait\s+until/i,
   /cooldown/i,
-  /try\s+again\s+later/i,
-  /send\s+limit/i,
-  /daily\s+limit/i,
+  /waiting\s+for\s+a\s+reply/i,
+  /before\s+you\s+send\s+more\s+messages/i,
 ];
 
 /**
- * True DNC — a PERMANENT opt-out on the line. Distinct from cooldown: these
+ * Signals of a line restriction. Distinct from cooldown: these
  * lines are skipped outright, and seeing one must never be downgraded to
  * "recently messaged" (nor the reverse, which is what caused cooldown-only
  * clients to be treated as DNC candidates).
@@ -1188,7 +1240,7 @@ const COOLDOWN_PATTERNS = [
 const DNC_PATTERNS = [
   /do\s*not\s*contact/i,
   /\bdnc\b/i,
-  /opted?\s*[-\s]?out/i,
+  /\bopted[\s-]*out\b/i,
   // Deliberately NOT a bare /unsubscrib/ match. The detector reads the whole
   // visible account view, which includes the message thread, and outbound
   // marketing copy routinely ends with "Reply STOP to unsubscribe". That bare
@@ -1196,9 +1248,8 @@ const DNC_PATTERNS = [
   // that states the contact's status rather than merely mentioning the word.
   /has\s+unsubscribed/i,
   /unsubscribed\s+from/i,
-  /has\s+blocked/i,
-  /messaging\s+has\s+been\s+disabled/i,
-  /not\s+available\s+for\s+messaging/i,
+  /has\s+blocked\s+(?:you|this\s+number)/i,
+  // "Messaging unavailable" alone is not evidence of an opt-out.
 ];
 
 async function detectSmsBlockedOrCooldownState(page, contextLabel = '') {
@@ -1208,7 +1259,8 @@ async function detectSmsBlockedOrCooldownState(page, contextLabel = '') {
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
           const el = node.parentElement;
-          if (!el) return NodeFilter.FILTER_REJECT;
+          if (!el || el.closest('script, style, [hidden], [aria-hidden="true"], textarea, [contenteditable="true"], [role="log"], [data-testid="message-bubble"]') ||
+              el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return NodeFilter.FILTER_REJECT;
           const s = window.getComputedStyle(el);
           if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return NodeFilter.FILTER_REJECT;
           if (!el.offsetWidth && !el.offsetHeight) return NodeFilter.FILTER_REJECT;
@@ -1244,27 +1296,6 @@ async function detectSmsBlockedOrCooldownState(page, contextLabel = '') {
       }
     }
 
-    const composerState = await page.evaluate(() => {
-      const el = document.querySelector('#message-input, textarea[placeholder*="message" i], textarea');
-      if (!el) return { found: false };
-      return {
-        found:    true,
-        disabled: el.disabled || el.getAttribute('aria-disabled') === 'true',
-        readOnly: el.readOnly,
-      };
-    }).catch(() => ({ found: false }));
-    logger.info(`[DEBUG_COMPOSER_STATE] ctx=${contextLabel} ${safeJson(composerState)}`);
-
-    const smsInfo = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('button[data-testid="sms-button"], button[aria-label*="SMS" i]'))
-        .map(b => ({
-          label:    b.textContent.trim().substring(0, 40),
-          disabled: b.disabled || b.getAttribute('aria-disabled') === 'true',
-          visible:  b.offsetWidth > 0 && b.offsetHeight > 0,
-        }))
-    ).catch(() => []);
-    logger.info(`[DEBUG_CLICKABLE_SMS_LINES] ctx=${contextLabel} count=${smsInfo.length}`);
-
     return { blocked: false, kind: 'none', reason: 'none', details: '' };
   } catch (err) {
     logger.warn(`[SMS_COOLDOWN_DETECT_ERROR] ctx=${contextLabel} error="${err.message}"`);
@@ -1277,9 +1308,15 @@ async function detectSmsBlockedOrCooldownState(page, contextLabel = '') {
 // the Statflo UI actually broke — never because a line was DNC or already
 // messaged recently.
 const SKIP_REASONS = {
+  HOLD_UNVERIFIED:                    'SKIPPED_HOLD_UNVERIFIED',
+  COMPOSER_TIMEOUT:                   'SKIPPED_COMPOSER_TIMEOUT',
+  DRAFT_CHANGED:                     'SKIPPED_DRAFT_CHANGED',
+  MATCHING_MESSAGE:                  'SKIPPED_MATCHING_MESSAGE',
   RECENTLY_MESSAGED_SINGLE_LINE:      'SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE',
   ALL_LINES_RECENTLY_MESSAGED:        'SKIPPED_ALL_LINES_RECENTLY_MESSAGED',
   ALL_LINES_DNC:                      'SKIPPED_ALL_LINES_DNC',
+  MIXED_LINE_BLOCKS:                  'SKIPPED_MIXED_LINE_BLOCKS',
+  DNC_UNVERIFIED:                     'SKIPPED_DNC_UNVERIFIED',
   SEND_STATE_UNCERTAIN:               'SKIPPED_SEND_STATE_UNCERTAIN',
   NO_ELIGIBLE_LINE:                   'SKIPPED_NO_ELIGIBLE_LINE',
   NO_TEXT_AREA_OR_PREMADE_AVAILABLE:  'SKIPPED_NO_TEXT_AREA_OR_PREMADE_AVAILABLE',
@@ -1289,6 +1326,16 @@ const SKIP_REASONS = {
   LINES_NOT_FULLY_ATTEMPTED:          'SKIPPED_LINES_NOT_FULLY_ATTEMPTED',
 };
 
+function matchingMessageSkip() {
+  return { result: 'skipped', reason: SKIP_REASONS.MATCHING_MESSAGE };
+}
+
+// The current adapter cannot prove account-wide opt-outs from SMS controls.
+function unverifiedLinesSkip() {
+  logger.warn('[DNC_WITHHELD_UNVERIFIED] No usable SMS controls; cannot verify every line opted out');
+  return { result: 'skipped', reason: SKIP_REASONS.DNC_UNVERIFIED };
+}
+
 /**
  * Decide the final skip reason for a client from its per-line outcomes.
  *
@@ -1296,7 +1343,14 @@ const SKIP_REASONS = {
  * cooldown reason (never DNC), so that downstream reporting and the operator
  * can tell "come back later" apart from "never contact".
  */
-function resolveSkipReason({ totalLines, cooldownCount, dncCount, noComposeCount }) {
+function resolveSkipReason({ totalLines, cooldownCount, dncCount, noComposeCount, lineReport, timeoutCount = 0 }) {
+  if (lineReport?.some(line => line.state === 'unverified-hold')) return SKIP_REASONS.HOLD_UNVERIFIED;
+  if (timeoutCount > 0) return SKIP_REASONS.COMPOSER_TIMEOUT;
+  if (totalLines === 0) return SKIP_REASONS.NO_ELIGIBLE_LINE;
+  if (cooldownCount + dncCount + noComposeCount !== totalLines) {
+    return SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED;
+  }
+  if (cooldownCount > 0 && dncCount > 0 && !noComposeCount) return SKIP_REASONS.MIXED_LINE_BLOCKS;
   if (cooldownCount > 0 && dncCount === 0 && noComposeCount === 0) {
     return totalLines === 1
       ? SKIP_REASONS.RECENTLY_MESSAGED_SINGLE_LINE
@@ -1332,14 +1386,9 @@ async function classifyLineState(page, contextLabel) {
     };
   }
 
-  const composer = await page.evaluate(() => {
-    const textarea = document.querySelector('#message-input, textarea[placeholder*="message" i], textarea, [contenteditable="true"]');
-    const usable = !!textarea &&
-      !textarea.disabled &&
-      textarea.getAttribute('aria-disabled') !== 'true' &&
-      !textarea.readOnly;
-    return { hasTextArea: usable };
-  }).catch(() => ({ hasTextArea: false }));
+  const probe = await probeComposer(page);
+  observe('composer_' + probe.state);
+  const composer = { hasTextArea: !!probe.handle };
 
   let hasPremade = false;
   for (const sel of [...SELECTORS.premadeCardItem, SELECTORS.chatStarterButton]) {
@@ -1360,35 +1409,32 @@ async function classifyLineState(page, contextLabel) {
   return { state: 'eligible', details: composer.hasTextArea ? 'text-area' : 'premade' };
 }
 
-/**
- * Poll for the SMS composer textarea after clicking a line button.
- *
- * After an SMS line click the SPA navigates and re-mounts the composer.
- * This is deliberately more generous than findFirst — the poll is every
- * 200 ms for up to timeoutMs (default 6 000 ms).
- *
- * Returns { found: true, element } or { found: false, reason }.
- */
-async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000) {
-  const SELECTORS_COMPOSER = [
-    '#message-input',
-    'textarea#message-input',
-    'textarea[placeholder="Write a message"]',
-    'textarea[placeholder*="message" i]',
-    'textarea[placeholder*="reply" i]',
-    'textarea',
-    '[contenteditable="true"]',
-    '[role="textbox"]',
-    'input[placeholder*="message" i]',
-    '[data-testid*="message" i]',
-    '[data-testid*="composer" i]',
-    '[class*="message" i] textarea',
-    '[class*="composer" i] textarea',
-  ];
+// Use the same known inputs for detection, filling and refresh. A message
+// wrapper, search field or unrelated notes textarea isn't an SMS composer.
+const COMPOSER_SELECTORS = [
+  '#message-input', ...SELECTORS.messageInput.split(', '),
+  'textarea[placeholder*="reply" i]', 'input[placeholder*="message" i]',
+];
 
+async function probeComposer(page, selectors = COMPOSER_SELECTORS) {
+  let state = 'missing';
+  for (const selector of selectors) {
+    const handles = await page.$$(selector).catch(() => []);
+    for (const handle of handles) {
+      const result = await readState(handle, 'composer');
+      if (result === 'ready') return { handle, selector, state: result };
+      if (result === 'disabled' || state === 'missing') state = result;
+    }
+  }
+  return { state };
+}
+
+async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000) {
+  let lastState = 'missing';
   logger.info(`[SMS_LINE_STRONG_COMPOSER_WAIT_START] polling for composer (${timeoutMs} ms)`);
 
-  const deadline = Date.now() + timeoutMs;
+  let deadline = Date.now() + timeoutMs;
+  let extended = false;
   const INTERVAL = 200;
 
   // First-contact UI selectors — shown when a phone number has never been messaged.
@@ -1397,22 +1443,30 @@ async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000) {
     SELECTORS.chatStarterButton,
   ];
 
-  while (Date.now() < deadline) {
+  while (true) {
     if (page.isClosed()) {
       logger.warn('[PAGE_CLOSED_GRACEFUL_STOP] page closed during composer wait');
       return { found: false, reason: 'page-closed' };
     }
-    for (const sel of SELECTORS_COMPOSER) {
-      try {
-        const el = await page.$(sel);
-        if (el) {
-          const visible = await el.isVisible().catch(() => false);
-          if (visible) {
-            logger.info(`[SMS_LINE_COMPOSER_FOUND] selector="${sel}"`);
-            return { found: true, element: el, type: 'textarea' };
-          }
-        }
-      } catch { /* element may have been detached during SPA re-render */ }
+    if (Date.now() >= deadline) {
+      if (extended) break;
+      const loading = await page.evaluate(() =>
+        document.readyState === 'loading' || Array.from(document.querySelectorAll(
+          '[aria-busy="true"], [role="progressbar"], [data-testid*="loading"]'
+        )).some(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible')
+      ).catch(() => false);
+      if (!loading) break;
+      extended = true;
+      observe('composer_extended');
+      deadline = Date.now() + 4000;
+    }
+    const field = await probeComposer(page);
+    lastState = field.state;
+    if (field.handle) {
+      if (extended) observe('composer_late');
+      observe('composer_ready');
+      logger.info(`[SMS_LINE_COMPOSER_FOUND] selector="${field.selector}"`);
+      return { found: true, element: field.handle, selector: field.selector, type: 'textarea' };
     }
     // Check for first-contact UI (premade cards / Chat Starter) before timing out.
     for (const sel of FIRST_CONTACT_SELECTORS) {
@@ -1421,6 +1475,7 @@ async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000) {
         if (el) {
           const visible = await el.isVisible().catch(() => false);
           if (visible) {
+            if (extended) observe('composer_late');
             logger.info(`[SMS_LINE_FIRST_CONTACT_DETECTED] selector="${sel}"`);
             return { found: true, element: el, type: 'firstContact' };
           }
@@ -1430,6 +1485,8 @@ async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000) {
     await page.waitForTimeout(INTERVAL);
   }
 
+  observe('composer_' + lastState);
+  observe('composer_timeout');
   logger.warn('[SMS_LINE_COMPOSER_TIMEOUT] composer did not appear within timeout');
   logger.warn('[SMS_LINE_COMPOSER_NOT_FOUND] will attempt back-navigation');
   const cooldownCheck = await detectSmsBlockedOrCooldownState(page, 'composer-timeout');
@@ -1547,95 +1604,13 @@ async function restoreProfileAndRequerySmsLines(page, accountProfileUrl) {
 }
 
 /**
- * Before logging DNC, verify the page is still in an account/profile view
- * where "Log an Activity" is reachable.
- *
- * If not: attempt to re-navigate. If still not reachable, throws so the
- * caller can skip DNC and move on rather than crash.
- */
-async function ensureAccountViewForDnc(page) {
-  const LOG_BTN_SELECTORS = [
-    SELECTORS.logActivityMenuItem,
-    SELECTORS.accountDetailsButton,
-    SELECTORS.threeDotsMenuButton,
-    // Text fallbacks in case the XPath selector mismatches
-    'button:has-text("Log an Activity")',
-    '[role="menuitem"]:has-text("Log an Activity")',
-  ];
-
-  // Quick check: is any DNC-relevant element visible right now?
-  for (const sel of LOG_BTN_SELECTORS) {
-    try {
-      const el = await page.$(sel);
-      if (el && await el.isVisible().catch(() => false)) {
-        logger.info(`[DNC_MENU_RECOVERED] account view confirmed — selector="${sel}"`);
-        return true;
-      }
-    } catch { /* ignore */ }
-  }
-
-  // Not visible — try navigating back
-  logger.warn('[DNC_ACCOUNT_VIEW_RESTORE] Log Activity not visible — attempting back-navigation');
-  try {
-    await page.goBack({ timeout: 4000, waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(800);
-  } catch { /* ignore */ }
-
-  // Re-check
-  for (const sel of LOG_BTN_SELECTORS) {
-    try {
-      const el = await page.$(sel);
-      if (el && await el.isVisible().catch(() => false)) {
-        logger.info(`[DNC_MENU_RECOVERED] account view restored — selector="${sel}"`);
-        return true;
-      }
-    } catch { /* ignore */ }
-  }
-
-  logger.warn('[DNC_MENU_NOT_FOUND] cannot confirm account view — DNC may fail');
-  return false;
-}
-
-/**
- * Click a specific SMS line button (three-tier: locator → mouse → JS) and
- * wait for the message UI to be ready.
- *
- * Returns the readySignal string (same as waitForFirstAttemptMessageUiReady).
- * Throws if the message UI never appears.
+ * Only open the same SMS line we inspected. A stale selector or an overlay
+ * must not fall through to a blind coordinate click.
  */
 async function clickSmsButton(page, btn) {
   await btn.scrollIntoViewIfNeeded();
-
-  let clicked = false;
-  try {
-    await btn.click();
-    clicked = true;
-    logger.info('Clicked SMS line button');
-  } catch (_) {
-    logger.debug('SMS line button.click() failed — trying mouse fallback');
-  }
-
-  if (!clicked) {
-    try {
-      const bbox = await btn.boundingBox();
-      if (bbox) {
-        await page.mouse.click(
-          Math.round(bbox.x + bbox.width / 2),
-          Math.round(bbox.y + bbox.height / 2)
-        );
-        clicked = true;
-        logger.info('Clicked SMS line button (mouse fallback)');
-      }
-    } catch (_) {
-      logger.debug('SMS line mouse click failed — trying JS fallback');
-    }
-  }
-
-  if (!clicked) {
-    await btn.evaluate(el => el.click());
-    logger.info('Clicked SMS line button (JS fallback)');
-  }
-
+  await openSmsControl(btn);
+  logger.info('Clicked SMS line button');
   return waitForFirstAttemptMessageUiReady(page);
 }
 
@@ -1644,11 +1619,11 @@ async function clickSmsButton(page, btn) {
  * Kept for backward compatibility; delegates to getEnabledSmsButtons + clickSmsButton.
  */
 async function clickActiveSmsButton(page) {
-  const enabled = await getEnabledSmsButtons(page);
+  const enabled = await getEnabledSmsLines(page);
   if (!enabled.length) {
     throw new Error('All SMS buttons disabled — should have been caught by inspectLines()');
   }
-  return clickSmsButton(page, enabled[0]);
+  return clickSmsButton(page, enabled[0].handle);
 }
 
 // ─── 1st Attempt message-UI readiness ────────────────────────────────────────
@@ -1720,11 +1695,20 @@ async function waitForFirstAttemptMessageUiReady(page) {
         let node;
         while ((node = walker.nextNode())) {
           const t = node.textContent.toLowerCase();
-          if (patterns.some(p => t.includes(p))) return true;
+          if (!patterns.some(p => t.includes(p))) continue;
+          const el = node.parentElement;
+          const visible = el && el.getClientRects().length && !el.closest('[hidden], [aria-hidden="true"]') &&
+            el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false;
+          if (!visible) return 'hold_hidden';
+          return el.closest('[role="alert"], [role="dialog"], [aria-live]') ? 'hold_notice' : 'hold_unscoped';
         }
         return false;
       }, HOLD_ON_PATTERNS);
-      if (blocked) return 'holdOn';
+      if (blocked) {
+        // Keep the existing conservative block; report how strong the signal was.
+        observe(blocked);
+        return 'holdOn';
+      }
     } catch { /* non-fatal */ }
 
     // PRIORITY 2: Send already enabled — skip premade/Chat Starter.
@@ -1782,6 +1766,7 @@ async function waitForFirstAttemptMessageUiReady(page) {
   }
 
   // Hard timeout
+  observe('composer_timeout');
   const totalMs = STAGE_A_MS + STAGE_B_MS + STAGE_C_MS;
   throw new Error(
     `1st Attempt message UI did not load after ${totalMs} ms — ` +
@@ -1797,27 +1782,7 @@ async function waitForFirstAttemptMessageUiReady(page) {
  * first-contact flows (where .primary may not yet be applied) are not missed.
  */
 async function isSendEnabled(page) {
-  const SEND_SELECTORS = [
-    'button.btn.primary[data-testid="btn"]',
-    'button[data-testid="btn"]:has-text("Send")',
-    'button[aria-label="Send"]',
-  ];
-  try {
-    for (const sel of SEND_SELECTORS) {
-      const btns = await page.$$(sel);
-      for (const btn of btns) {
-        const disabled = await btn.evaluate(el =>
-          el.disabled ||
-          el.getAttribute('aria-disabled') === 'true' ||
-          el.classList.contains('disabled')
-        ).catch(() => true);
-        if (!disabled) return true;
-      }
-    }
-    return false;
-  } catch (_) {
-    return false;
-  }
+  return (await page.evaluate(inspectSend, false).catch(() => null)) === 'ready';
 }
 
 // ─── 1st Attempt flow helpers ─────────────────────────────────────────────────
@@ -1840,12 +1805,17 @@ async function highlightClickTarget(page, element, durationMs = 500) {
 /**
  * Poll for Send enabled. Returns true if Send becomes enabled within timeoutMs.
  */
-async function pollSendEnabled(page, timeoutMs = 4000, intervalMs = 150) {
+async function pollSendEnabled(page, timeoutMs = 4000, intervalMs = 150, target) {
+  const probe = target?.wizard ? { wizard: target.wizard, probeOnly: true } : false;
   const deadline = Date.now() + timeoutMs;
+  let state;
   while (Date.now() < deadline) {
-    if (await isSendEnabled(page)) return true;
+    state = await page.evaluate(inspectSend, probe).catch(() => null);
+    if (state === 'scope-lost') return false;
+    if (state === 'ready') return true;
     await page.waitForTimeout(intervalMs);
   }
+  observe('send_' + (state || 'missing'));
   return false;
 }
 
@@ -1860,26 +1830,15 @@ async function pollSendEnabled(page, timeoutMs = 4000, intervalMs = 150) {
  */
 async function refreshComposerInputSignals(page, selector, messageText) {
   if (!messageText || !String(messageText).trim()) return false;
+  // Textarea values normalize Windows CRLF to LF. Change no other characters.
+  messageText = String(messageText).replace(/\r\n?/g, '\n');
   try {
-    const selectors = Array.isArray(selector) ? selector : [
-      selector,
-      'textarea[placeholder="Write a message"]',
-      'textarea.message-compose',
-      'textarea[placeholder*="message" i]',
-      '[data-testid="inline-field"][contenteditable="true"]',
-      '[role="textbox"]',
-    ].filter(Boolean);
-
-    let composer = null;
-    let matchedSelector = null;
-    for (const candidate of selectors) {
-      composer = await page.$(candidate);
-      if (composer) {
-        matchedSelector = candidate;
-        break;
-      }
+    const selectors = Array.isArray(selector) ? selector : [...new Set([selector, ...COMPOSER_SELECTORS].filter(Boolean))];
+    const { handle: composer, selector: matchedSelector, state } = await probeComposer(page, selectors);
+    if (!composer) {
+      observe('composer_' + state);
+      return false;
     }
-    if (!composer) return false;
 
     await composer.evaluate((el, text) => {
       const isTextArea = el.tagName === 'TEXTAREA';
@@ -1941,35 +1900,35 @@ async function refreshComposerInputSignals(page, selector, messageText) {
   }
 }
 
-/**
- * Collect visible+enabled Next buttons scoped INSIDE a specific container element.
- * Never queries page-globally — if containerEl is null, returns [].
- *
- * containerEl must be an ElementHandle captured before clicking Chat Starter.
- * It remains valid after the click since it is a parent, not the button itself.
- */
-async function getInContainerNextButtons(containerEl) {
-  if (!containerEl) return [];
-  try {
-    const candidates = await containerEl.$$(
-      'button[aria-label="Next"][data-testid="btn"], button[aria-label="Next"]'
-    ).catch(() => []);
-
-    const visible = [];
-    for (const btn of candidates) {
-      const ok = await btn.evaluate(el => {
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return false;
-        const s = window.getComputedStyle(el);
-        if (s.display === 'none' || s.visibility === 'hidden') return false;
-        return !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-      }).catch(() => false);
-      if (ok) visible.push(btn);
+// Electron's bridge serializes handles as selector/index references. A DOM
+// node returned by evaluateHandle cannot be used as a live parent there.
+// Scope Next to the actual wizard container, even if Chat Starter disappears.
+async function markChatScope(button, marker) {
+  return button.evaluate((btn, id) => {
+    for (let el = btn.parentElement; el && el !== document.body; el = el.parentElement) {
+      if (el.getBoundingClientRect().width < 200) continue;
+      el.setAttribute('data-statflobot-chat-scope', id);
+      return true;
     }
-    return visible;
-  } catch (_) {
-    return [];
+    return false;
+  }, marker).catch(() => false);
+}
+
+async function findReadyControl(page, selectors) {
+  for (const selector of selectors) {
+    for (const handle of await page.$$(selector).catch(() => [])) {
+      if (await readState(handle, 'action') === 'ready') return handle;
+    }
   }
+  return null;
+}
+
+// Navigation and wizard controls only. Send and SMS selection have stricter
+// identity and draft checks of their own.
+async function activateControl(handle) {
+  if (!handle) return false;
+  await handle.scrollIntoViewIfNeeded();
+  return (await readState(handle, 'activate')) === 'ready';
 }
 
 /**
@@ -1977,89 +1936,16 @@ async function getInContainerNextButtons(containerEl) {
  * Works for 1 or 2 cards. Clicks first card, verifies insertion, retries if needed.
  */
 async function runTopPremadeFlow(page) {
-  let card = null;
-  let cardSelector = null;
-  for (const sel of SELECTORS.premadeCardItem) {
-    try {
-      const handles = await page.$$(sel);
-      for (const h of handles) {
-        if (await h.isVisible().catch(() => false)) { card = h; cardSelector = sel; break; }
-      }
-      if (card) break;
-    } catch { /* invalid selector */ }
-  }
+  let card = await findReadyControl(page, SELECTORS.premadeCardItem);
 
   if (!card) {
     logger.warn('[PREMADE_FLOW_FAILED] no visible premade card found');
     return false;
   }
 
-  const bbox = await card.boundingBox().catch(() => null);
-  if (bbox) {
-    logger.info(`Top premade: card bbox x=${Math.round(bbox.x)} y=${Math.round(bbox.y)} w=${Math.round(bbox.width)} h=${Math.round(bbox.height)}`);
-  }
-
-  /**
-   * Check whether the premade was actually inserted into the composer.
-   * Returns true if any of: textarea has content, send is enabled.
-   */
-  async function composerHasContent() {
-    // Check textarea value
-    const val = await page.evaluate(() => {
-      const ta = document.querySelector('#message-input') ||
-                 document.querySelector('textarea[placeholder]');
-      return ta ? ta.value : '';
-    }).catch(() => '');
-    const len = val.length;
-    logger.info(`[PREMADE_TEXTAREA_VALUE_LEN] len=${len}`);
-    if (len > 0) return true;
-    // Check send enabled
-    return pollSendEnabled(page, 300);
-  }
-
-  /**
-   * Attempt a single click strategy and verify insertion within verifyMs.
-   */
-  async function attemptClick(strategy, verifyMs = 2000) {
-    try {
-      if (strategy === 'standard') {
-        await card.scrollIntoViewIfNeeded();
-        await card.click();
-      } else if (strategy === 'mouse') {
-        if (!bbox) return false;
-        await page.mouse.click(bbox.x + bbox.width / 2, bbox.y + bbox.height / 2);
-      } else if (strategy === 'nested-button') {
-        const btn = await card.$('button').catch(() => null);
-        if (!btn) return false;
-        await btn.click();
-      } else if (strategy === 'dblclick') {
-        await card.dblclick().catch(() => card.evaluate(el => el.click()));
-      } else if (strategy === 'force') {
-        await page.locator(cardSelector).first().click({ force: true });
-      } else if (strategy === 'js') {
-        await card.evaluate(el => el.click());
-      }
-    } catch (_) {
-      return false;
-    }
-
-    logger.info(`[PREMADE_RETRY_CLICK] strategy=${strategy}`);
-    // Wait briefly then verify
-    await page.waitForTimeout(500);
-    const deadline = Date.now() + verifyMs;
-    while (Date.now() < deadline) {
-      if (await composerHasContent()) return true;
-      await page.waitForTimeout(200);
-    }
-    return false;
-  }
-
-  // ── Initial click ─────────────────────────────────────────────────────────
-  await card.scrollIntoViewIfNeeded();
-  try { await card.click(); } catch (_) {
-    if (bbox) await page.mouse.click(bbox.x + bbox.width / 2, bbox.y + bbox.height / 2).catch(() => {});
-    else await card.evaluate(el => el.click()).catch(() => {});
-  }
+  // A stale or hidden textarea with text is not proof of successful insertion.
+  // Wait for the actual Send control; never force a click or reuse coordinates.
+  if (!await activateControl(card)) return false;
   logger.info('[PREMADE_CLICKED]');
 
   // ── Verification phase (up to 8 s total) ─────────────────────────────────
@@ -2067,7 +1953,7 @@ async function runTopPremadeFlow(page) {
   const verifyDeadline = Date.now() + 8000;
   let confirmed = false;
   while (Date.now() < verifyDeadline && !confirmed) {
-    confirmed = await composerHasContent();
+    confirmed = await pollSendEnabled(page, 300);
     if (!confirmed) await page.waitForTimeout(200);
   }
 
@@ -2078,23 +1964,13 @@ async function runTopPremadeFlow(page) {
   }
 
   // ── Retry strategies ──────────────────────────────────────────────────────
-  const strategies = ['mouse', 'nested-button', 'dblclick', 'force', 'js'];
-  for (const strategy of strategies) {
-    logger.info(`[PREMADE_RETRY_CLICK] attempting strategy=${strategy}`);
-    // Re-acquire card handle in case DOM changed
-    try {
-      const handles = await page.$$(cardSelector ?? SELECTORS.premadeCardItem[0]);
-      for (const h of handles) {
-        if (await h.isVisible().catch(() => false)) { card = h; break; }
-      }
-    } catch { /* keep existing handle */ }
-
-    const ok = await attemptClick(strategy, 2500);
-    if (ok) {
-      logger.info(`[PREMADE_SEND_READY] confirmed after retry strategy=${strategy}`);
-      logger.info('[PREMADE_FLOW_CONFIRMED]');
-      return true;
-    }
+  // Re-query once if the SPA re-rendered the chooser. A newly enabled
+  // Send takes precedence over clicking the option a second time.
+  card = await findReadyControl(page, SELECTORS.premadeCardItem);
+  if (card && (await isSendEnabled(page) ||
+      (await activateControl(card) && await pollSendEnabled(page, 3000)))) {
+    logger.info('[PREMADE_FLOW_CONFIRMED] after recheck');
+    return true;
   }
 
   logger.warn('[PREMADE_FLOW_FAILED] premade content never inserted and Send never enabled after all retry strategies');
@@ -2113,26 +1989,39 @@ async function runTopPremadeFlow(page) {
  * Never fails just because Next/arrow is unavailable.
  * Returns true when Send is confirmed ready; caller handles the actual send.
  */
-async function runBottomChatStarterFlow(page) {
+async function runBottomChatStarterFlow(page, target) {
   const chatStarter = await findFirst(page, SELECTORS.chatStarterButton, 5000);
   if (!chatStarter) {
     logger.warn('Bottom Chat Starter flow: Chat Starter button not found');
     return false;
   }
 
-  // Capture the container BEFORE clicking so we have a stable scope for
-  // querying Next buttons after the wizard opens.
-  const containerEl = await page.evaluateHandle((btn) => {
-    let el = btn.parentElement;
-    while (el && el !== document.body) {
-      if (el.getBoundingClientRect().width >= 200) return el;
-      el = el.parentElement;
-    }
-    return btn.parentElement;
-  }, chatStarter).catch(() => null);
+  const marker = String(Date.now());
+  const scoped = await markChatScope(chatStarter, marker);
+  const scope = scoped ? `[data-statflobot-chat-scope="${marker}"]` : null;
+  try {
+    if (!scoped) return false;
+    const ready = await completeChatStarter(page, chatStarter, scope);
+    if (!ready) return false;
+    // Hold a weak reference, not a selector/index that may resolve to
+    // another panel between wizard readiness and actual dispatch.
+    const bound = await page.evaluate(selector => {
+      const panel = document.querySelector(selector);
+      if (!panel?.isConnected) return false;
+      document[Symbol.for('statflobot.wizard')] = { selector, panel: new WeakRef(panel) };
+      return true;
+    }, scope).catch(() => false);
+    if (bound && target) target.wizard = scope;
+    return bound;
+  } finally {
+    if (scope) await page.evaluate(selector => {
+      document.querySelector(selector)?.removeAttribute('data-statflobot-chat-scope');
+    }, scope).catch(() => {});
+  }
+}
 
-  await chatStarter.scrollIntoViewIfNeeded();
-  await chatStarter.click();
+async function completeChatStarter(page, chatStarter, scope) {
+  if (!await activateControl(chatStarter)) return false;
   logger.info('Bottom Chat Starter: clicked Chat Starter');
   await quickSettle(page, 600);
 
@@ -2146,11 +2035,8 @@ async function runBottomChatStarterFlow(page) {
 
   // ── Path B: click the visible premade card/item ───────────────────────────
   const premadeItem = await findFirst(page, SELECTORS.premadeItem, 1500).catch(() => null);
-  if (premadeItem) {
-    logger.info('[BOTTOM_PREMADE_NEXT_FALLBACK] clicking visible premade item');
-    try { await premadeItem.click(); } catch (_) {
-      await premadeItem.evaluate(el => el.click()).catch(() => {});
-    }
+  if (premadeItem && await activateControl(premadeItem)) {
+    logger.info('[BOTTOM_PREMADE_NEXT_FALLBACK] clicked visible premade item');
     await page.waitForTimeout(400);
     const afterItemClick = await pollSendEnabled(page, 1200);
     if (afterItemClick) {
@@ -2161,14 +2047,15 @@ async function runBottomChatStarterFlow(page) {
   }
 
   // ── Path C: click in-container Next/arrow button ──────────────────────────
-  const nextButtons = await getInContainerNextButtons(containerEl?.asElement?.() ?? containerEl);
+  const nextButtons = [];
+  if (scope) {
+    for (const button of await page.$$(`${scope} button[aria-label="Next"]`)) {
+      if (await readState(button, 'action') === 'ready') nextButtons.push(button);
+    }
+  }
   if (nextButtons.length > 0) {
-    logger.info(`[BOTTOM_PREMADE_NEXT_FALLBACK] ${nextButtons.length} Next button(s) found — clicking`);
-    const btn = nextButtons[0];
-    await btn.scrollIntoViewIfNeeded();
-    let clicked = false;
-    try { await btn.click(); clicked = true; } catch (_) {}
-    if (!clicked) { await btn.evaluate(el => el.click()); }
+    logger.info(`[BOTTOM_PREMADE_NEXT_FALLBACK] ${nextButtons.length} available Next control(s) in wizard`);
+    if (nextButtons.length !== 1 || !await activateControl(nextButtons[0])) return false;
     logger.info('Bottom Chat Starter: clicked Next');
 
     const afterNext = await pollSendEnabled(page, 2000);
@@ -2196,12 +2083,13 @@ async function runBottomChatStarterFlow(page) {
  * click Send or confirm delivery.  This helper wraps both flows and completes the
  * full send cycle: option click → poll send enabled → clickSend → delivery confirm.
  *
- * Returns true on confirmed send, false on any failure.
- * Never throws — caller decides whether to restore and continue or abort.
+ * Returns false before dispatch if the picker never became ready. Once
+ * clicked, missing confirmation must stop the walk to prevent a second send.
  */
 async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDisplay) {
   logger.info(`[EVERYONE_FIRST_CONTACT_FLOW_START] client=${clientNum} line=${lineDisplay}`);
 
+  const premadeTarget = {};
   let optionClicked = false;
 
   try {
@@ -2214,7 +2102,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
 
   if (!optionClicked) {
     try {
-      const chatOk = await runBottomChatStarterFlow(page);
+      const chatOk = await runBottomChatStarterFlow(page, premadeTarget);
       if (chatOk) {
         optionClicked = true;
         logger.info(`[EVERYONE_FIRST_CONTACT_OPTION_CLICKED] client=${clientNum} line=${lineDisplay} method=chatStarter`);
@@ -2227,14 +2115,14 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
     return false;
   }
 
-  const sendReady = await pollSendEnabled(page, 5000);
+  const sendReady = await pollSendEnabled(page, 5000, 150, premadeTarget);
   if (!sendReady) {
     logger.warn(`[EVERYONE_FIRST_CONTACT_SEND_FAILED] client=${clientNum} line=${lineDisplay} reason=send-not-enabled`);
     return false;
   }
   logger.info(`[EVERYONE_FIRST_CONTACT_SEND_READY] client=${clientNum} line=${lineDisplay}`);
 
-  await clickSend(page);
+  await clickSend(page, undefined, premadeTarget);
   logger.info(`[EVERYONE_FIRST_CONTACT_SEND_CLICKED] client=${clientNum} line=${lineDisplay}`);
 
   const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
@@ -2245,7 +2133,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
   }
 
   logger.warn(`[EVERYONE_FIRST_CONTACT_SEND_FAILED] client=${clientNum} line=${lineDisplay} reason=not-confirmed`);
-  return false;
+  throw new UncertainSendError();
 }
 
 
@@ -2262,7 +2150,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
  * No custom-text fallback. If both UI flows fail on this SMS line, the line is
  * exhausted and the caller moves to the next SMS line on the same client.
  */
-async function runFirstAttemptFlow(page, readySignal) {
+async function runFirstAttemptFlow(page, readySignal, premadeTarget) {
   logger.info(`[PLATFORM_SHARED_FLOW] platform=${process.platform} attempt=1st engine=runFirstAttemptFlow signal=${readySignal}`);
 
   // ── PRIORITY 0: page closed ───────────────────────────────────────────────
@@ -2320,7 +2208,7 @@ async function runFirstAttemptFlow(page, readySignal) {
 
   if (chatStarterVisible || readySignal === 'chatStarter') {
     logger.info('1st Attempt: bottom Chat Starter flow');
-    const ok = await runBottomChatStarterFlow(page);
+    const ok = await runBottomChatStarterFlow(page, premadeTarget);
     if (ok) return 'bottomChatStarter';
     throw new Error('1st Attempt: Chat Starter flow failed — SMS line unusable');
   }
@@ -2454,7 +2342,7 @@ async function selectPremadeMessage(page, listConfig) {
  * Playwright's fill() replaces the entire content of the field reliably.
  * For contenteditable divs it falls back to triple-click + type.
  */
-async function typeDirectMessage(page, text) {
+async function typeDirectMessage(page, text, input) {
   if (!text || text.trim().length === 0) {
     throw new Error(
       'Message text is empty in config.\n' +
@@ -2462,15 +2350,8 @@ async function typeDirectMessage(page, text) {
     );
   }
 
-  logger.info('Typing direct message text…', { preview: text.slice(0, 60) + (text.length > 60 ? '…' : '') });
-
-  const input = await findFirst(page, SELECTORS.messageInput, config.defaultTimeout);
-  if (!input) {
-    throw new Error(
-      'Message compose input not found.\n' +
-      'TODO: update SELECTORS.messageInput in src/selectors.js'
-    );
-  }
+  logger.info('Typing direct message text…', { length: text.length });
+  if (await readState(input, 'composer') !== 'ready') throw new DncFallbackNeeded();
 
   await input.scrollIntoViewIfNeeded();
   await input.click();
@@ -2482,9 +2363,7 @@ async function typeDirectMessage(page, text) {
   if (tag === 'textarea' || tag === 'input') {
     await input.fill(text);
   } else if (isContentEditable) {
-    // Select all existing text then overwrite
-    await input.press('Control+A');
-    await input.type(text, { delay: 20 });
+    if (!await refreshComposerInputSignals(page, SELECTORS.draftField, text)) throw new DncFallbackNeeded();
   } else {
     // Fallback: fill (works for most cases)
     await input.fill(text);
@@ -2509,68 +2388,56 @@ async function verifyMessagePopulated(page) {
     logger.warn('Message input appears empty');
     return false;
   }
-  logger.debug('Message input confirmed populated', { preview: value.slice(0, 60) });
+  logger.debug('Message input confirmed populated', { length: value.length });
   return true;
 }
 
 // ─── Send ────────────────────────────────────────────────────────────────────
 
-async function clickSend(page) {
-  const TIMEOUT_MS = 20_000;
-  const deadline   = Date.now() + TIMEOUT_MS;
+async function clickSend(page, expectedText, premadeTarget) {
+  // Premades are chosen by Statflo. For custom messages, require the same
+  // exact draft in a single, editable composer at the instant of dispatch.
+  const dispatch = premadeTarget ? (premadeTarget.wizard ? premadeTarget : true) : {
+    expectedText, composerSelector: COMPOSER_SELECTORS.join(', '),
+  };
+  const deadline = Date.now() + 20000;
   logger.info('[SEND_BUTTON_LOOKUP_START]');
-
-  let sendEl = null;
-
-  while (Date.now() < deadline) {
+  let state;
+  let checks = 0;
+  do {
     try {
-      // Primary: button.btn.primary[data-testid="btn"] (valid CSS, no :has-text needed)
-      const btns = await page.$$('button.btn.primary[data-testid="btn"]').catch(() => []);
-      for (const btn of btns) {
-        const disabled = await btn.evaluate(el =>
-          el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled')
-        ).catch(() => true);
-        if (!disabled) { sendEl = btn; break; }
-      }
-
-      if (!sendEl) {
-        // Fallback: any non-disabled button[data-testid="btn"] with "Send" text
-        const found = await page.evaluate(() => {
-          const all = Array.from(document.querySelectorAll('button[data-testid="btn"]'));
-          return all.some(btn => {
-            if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
-            const t = (btn.textContent || '').trim();
-            return t === 'Send' || t.startsWith('Send');
-          });
-        }).catch(() => false);
-        if (found) {
-          sendEl = await page.$('button[data-testid="btn"]').catch(() => null);
-        }
-      }
-    } catch { /* retry */ }
-
-    if (sendEl) break;
+      checks++;
+      state = await page.evaluate(inspectSend, dispatch);
+    } catch {
+      // An interrupted bridge response may have happened AFTER dispatch.
+      // Never click a second time or move to another number in this case.
+      state = null;
+    }
+    if (state === 'scope-lost') {
+      observe('send_target_changed');
+      throw new Error('[SEND_TARGET_CHANGED] Original message panel no longer available; no click');
+    }
+    if (state === 'mismatch') {
+      logger.warn('[COMPOSER_SIGNAL_REFRESH_MISMATCH] draft missing, ambiguous or changed; Send not clicked');
+      throw new DraftChangedError();
+    }
+    if (!state) {
+      observe('line_uncertain');
+      throw new UncertainSendError();
+    }
+    if (state === 'ready') {
+      if (checks > 1) observe('send_late');
+      observe('send_ready');
+      logger.info('[SEND_BUTTON_CLICKED]');
+      // Probe immediately: waiting for the SPA here could miss a brief Sending signal.
+      logger.success('Send clicked');
+      return;
+    }
     await page.waitForTimeout(200);
-  }
-
-  if (!sendEl) {
-    logger.error(`[SEND_BUTTON_NOT_FOUND] Send button not visible after ${TIMEOUT_MS}ms — failing client`);
-    throw new Error('[SEND_BUTTON_NOT_FOUND] Send button not found within timeout');
-  }
-
-  const btnText     = await sendEl.textContent().catch(() => '?');
-  const btnDisabled = await sendEl.evaluate(el =>
-    el.disabled || el.getAttribute('aria-disabled') === 'true'
-  ).catch(() => false);
-  logger.info(`[SEND_BUTTON_FOUND] text="${btnText.trim()}" disabled=${btnDisabled}`);
-
-  logger.info('[SEND_BUTTON_CLICK_START]');
-  await sendEl.scrollIntoViewIfNeeded();
-  await sendEl.click();
-  logger.info('[SEND_BUTTON_CLICKED]');
-
-  await spaSettle(page);
-  logger.success('Send clicked');
+  } while (Date.now() < deadline);
+  observe('send_' + state);
+  observe('send_lookup_timeout');
+  throw new Error('[SEND_BUTTON_NOT_FOUND] No unique, visible and enabled Send button');
 }
 
 /**
@@ -2578,43 +2445,17 @@ async function clickSend(page) {
  * Used by both the fast-path and the long-wait confirmation phase.
  */
 async function probeSendState(page) {
-  return page.evaluate(() => {
-    // Sending indicator: leaf text "Sending"/"Sending…"
-    const hasSendingText = Array.from(document.querySelectorAll('*')).some(el => {
-      if (el.children.length > 0) return false;
-      const t = el.textContent?.trim() ?? '';
-      return t === 'Sending' || t === 'sending' || t === 'Sending…' || t === 'sending…';
-    });
-
-    // Sending indicator: reduced-opacity message bubble
-    const bubbles = document.querySelectorAll(
-      '[class*="message"], [class*="bubble"], [data-testid*="message"], [class*="chat-item"]'
-    );
-    let hasFadedBubble = false;
-    for (const el of bubbles) {
-      const opacity = parseFloat(window.getComputedStyle(el).opacity ?? '1');
-      if (opacity < 0.9 && opacity > 0) { hasFadedBubble = true; break; }
-    }
-
-    // Sending indicator: aria-label or data-status
-    const hasStatusEl = !!document.querySelector('[aria-label="Sending"], [data-status="sending"]');
-
-    // Send button disabled/reset — means the send action was accepted
-    const sendBtn = document.querySelector('button.btn.primary[data-testid="btn"]');
-    const sendBtnDisabled = sendBtn ? sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true' : false;
-
-    const sendingActive = hasSendingText || hasFadedBubble || hasStatusEl;
-    return { sendingActive, sendBtnDisabled };
-  }).catch(() => ({ sendingActive: false, sendBtnDisabled: false }));
+  // The same serialized predicate that clicked Send has the pre-click status
+  // snapshot. Never infer acceptance from unrelated page controls or opacity.
+  return await page.evaluate(inspectSend, 'probe').catch(() => null) ??
+    { sendingActive: false, sendBtnDisabled: false };
 }
 
 /**
  * Fast-path: detect that the send action was accepted within a short window.
  *
- * Looks for ANY of:
- *   a) "Sending" indicator appears in DOM
- *   b) new outbound message bubble with reduced opacity
- *   c) Send button becomes disabled/reset
+ * A new Sending status in the same conversation or the exact clicked
+ * button becoming disabled. A generic busy screen is not a receipt.
  *
  * Returns true as soon as any signal fires. Does NOT wait for full delivery.
  */
@@ -2622,7 +2463,7 @@ async function waitForSendStarted(page, timeoutMs = 1800) {
   const INTERVAL = 100;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const { sendingActive, sendBtnDisabled } = await probeSendState(page);
+    const { sendingActive, sendBtnDisabled } = await probeSendState(page) || {};
     if (sendingActive || sendBtnDisabled) return true;
     await page.waitForTimeout(INTERVAL);
   }
@@ -2635,13 +2476,8 @@ async function waitForSendStarted(page, timeoutMs = 1800) {
  *   Phase 1 (fast, ≤1.8 s): waitForSendStarted — any send-accepted signal.
  *     → If detected: log [SEND_STARTED_FAST], return true immediately.
  *
- *   Phase 2 (slow, up to remaining timeoutMs): wait for sending indicator to CLEAR.
- *     → Only reached if Phase 1 sees nothing at all.
- *     → If clears: [SEND_CONFIRMATION_SUCCESS].
- *     → If timeout: [SEND_CONFIRMATION_TIMEOUT], return false.
- *
- * This keeps normal sends fast (Phase 1 fires in < 200 ms) while still
- * protecting against the rare case where the SPA emits no transient indicator.
+ *   Phase 2: continue waiting for positive evidence. A missing indicator
+ *   that was never seen in the first place cannot establish acceptance.
  */
 async function waitForMessageDeliveryConfirmation(page, timeoutMs = 10000) {
   logger.info('[SEND_CONFIRMATION_WAIT_START]');
@@ -2656,18 +2492,9 @@ async function waitForMessageDeliveryConfirmation(page, timeoutMs = 10000) {
     return true;
   }
 
-  // ── Phase 2: slow-path — wait for sending indicator to clear ─────────────
-  logger.info('[SEND_FALLBACK_WAIT] no fast signal — waiting for sending indicator to clear');
-  const INTERVAL = 200;
-  const deadline = Date.now() + (timeoutMs - FAST_MS);
-
-  while (Date.now() < deadline) {
-    const { sendingActive } = await probeSendState(page);
-    if (!sendingActive) {
-      logger.info('[SEND_CONFIRMATION_SUCCESS] sending indicator cleared — delivery confirmed');
-      return true;
-    }
-    await page.waitForTimeout(INTERVAL);
+  if (await waitForSendStarted(page, Math.max(0, timeoutMs - FAST_MS))) {
+    logger.info('[SEND_CONFIRMATION_SUCCESS] delayed acceptance signal detected');
+    return true;
   }
 
   logger.warn('[SEND_CONFIRMATION_TIMEOUT] no confirmation signal within timeout');
@@ -2682,7 +2509,13 @@ async function waitForMessageDeliveryConfirmation(page, timeoutMs = 10000) {
  * Returns true if a duplicate is detected.
  */
 async function checkForDuplicateMessage(page, messageText) {
-  if (!messageText) return false;
+  // Chat Starter chooses the template in Statflo, not in our list config.
+  // Compare only a readable draft. Never log its contents.
+  if (!messageText) {
+    const { handle } = await probeComposer(page);
+    messageText = await handle?.evaluate(el => el.value ?? el.textContent ?? '').catch(() => '');
+    if (!messageText?.trim()) return false;
+  }
   try {
     const lastMsg = await page.evaluate(() => {
       // Look for outbound message bubbles — typically right-aligned or have a specific class
@@ -2708,120 +2541,6 @@ async function checkForDuplicateMessage(page, messageText) {
   }
 }
 
-// ─── DNC flow ────────────────────────────────────────────────────────────────
-
-/**
- * Log a DNC activity for the current client.
- *
- * Flow:
- *   1. Click "Log an Activity" directly via confirmed XPath.
- *      Fallback: open account menu first, then click it.
- *   2. Select Customer Interaction = SMS (value 4) from confirmed <select>.
- *   3. Select Outcome = DNC from confirmed <select>.
- *   4. Click the "All Channels" radio button.
- *   5. Fill note textarea with "DNC".
- *   6. Click the confirmed Save button.
- */
-async function logDncActivity(page) {
-  logger.info('Logging DNC activity…');
-
-  // ── Step 1: Click "Log an Activity" ──────────────────────────────────────
-  // Try direct selectors first (CSS text match is broader than XPath).
-  // Only open the account menu if direct click fails or button not found.
-  const LOG_ACTIVITY_SELECTORS = [
-    'button:has-text("Log an Activity")',
-    SELECTORS.logActivityMenuItem,
-    'xpath=//button[contains(normalize-space(.), "Log an Activity")]',
-    '[role="button"]:has-text("Log an Activity")',
-  ];
-
-  let logBtn = await findFirst(page, LOG_ACTIVITY_SELECTORS, 4000);
-  let modalTriggered = false;
-
-  if (logBtn) {
-    logger.info('[DNC_LOG_ACTIVITY_DIRECT_FOUND]');
-    try {
-      await logBtn.scrollIntoViewIfNeeded();
-      await logBtn.click();
-      logger.info('[DNC_LOG_ACTIVITY_DIRECT_CLICKED]');
-      modalTriggered = true;
-    } catch (directErr) {
-      logger.warn(`[DNC_LOG_ACTIVITY_DIRECT_FAILED] error="${directErr.message}" — trying menu fallback`);
-    }
-  }
-
-  if (!modalTriggered) {
-    logger.info('[DNC_LOG_ACTIVITY_MENU_FALLBACK_START]');
-    const menuBtn = await findFirst(page, [
-      SELECTORS.accountDetailsButton,
-      SELECTORS.threeDotsMenuButton,
-    ], 5000);
-    if (!menuBtn) {
-      logger.warn('[DNC_LOG_SKIPPED] Could not find "Log an Activity" button or account menu trigger — skipping DNC log');
-      return false;
-    }
-    await menuBtn.scrollIntoViewIfNeeded();
-    await menuBtn.click();
-    await page.waitForTimeout(800);
-    logBtn = await findFirst(page, LOG_ACTIVITY_SELECTORS, 5000);
-    if (!logBtn) {
-      logger.warn('[DNC_LOG_SKIPPED] "Log an Activity" not found in account menu — skipping DNC log');
-      return false;
-    }
-    await logBtn.scrollIntoViewIfNeeded();
-    await logBtn.click();
-    modalTriggered = true;
-  }
-
-  await spaSettle(page);
-  logger.debug('Log Activity modal triggered');
-
-  const { dncValues } = SELECTORS;
-
-  // ── Step 2: Customer Interaction = SMS (confirmed value: 4) ──────────────
-  await page.waitForSelector(SELECTORS.customerInteractionDropdown, {
-    state: 'visible',
-    timeout: config.defaultTimeout,
-  });
-  await page.selectOption(SELECTORS.customerInteractionDropdown, { value: dncValues.customerInteractionValue });
-  logger.debug(`Customer Interaction set to value ${dncValues.customerInteractionValue}`);
-  await page.waitForTimeout(400);
-
-  // ── Step 3: Outcome = DNC (confirmed value: 'DNC') ───────────────────────
-  await page.waitForSelector(SELECTORS.outcomeDropdown, {
-    state: 'visible',
-    timeout: config.defaultTimeout,
-  });
-  await page.selectOption(SELECTORS.outcomeDropdown, { value: dncValues.outcomeValue });
-  logger.debug(`Outcome set to value ${dncValues.outcomeValue}`);
-  await page.waitForTimeout(400);
-
-  // ── Step 4: All Channels radio ────────────────────────────────────────────
-  const radio = await findFirst(page, SELECTORS.dncAllChannelsRadio, 5000);
-  if (radio) {
-    await radio.click();
-    logger.debug('All Channels radio clicked');
-    await page.waitForTimeout(300);
-  } else {
-    logger.warn('All Channels radio not found — TODO: verify SELECTORS.dncAllChannelsRadio');
-  }
-
-  // ── Step 5: Note = DNC ────────────────────────────────────────────────────
-  const noteField = await findFirst(page, SELECTORS.activityNoteTextarea, 5000);
-  if (noteField) {
-    await noteField.fill(dncValues.note);
-    logger.debug('Note filled');
-  } else {
-    logger.warn('Note textarea not found — TODO: verify SELECTORS.activityNoteTextarea');
-  }
-
-  // ── Step 6: Save ──────────────────────────────────────────────────────────
-  await safeClick(page, SELECTORS.activityConfirmButton, 'Save DNC activity');
-  await spaSettle(page);
-  logger.success('DNC activity logged');
-  return true;
-}
-
 // ─── Return to list ──────────────────────────────────────────────────────────
 
 /**
@@ -2833,11 +2552,23 @@ async function logDncActivity(page) {
  * to restore the list — no browser.back(), no multi-step cascade.
  */
 async function returnToSmartListsDirect(page, listName) {
+  try {
+    await restoreStatusList(page, listName);
+    pendingReturns.delete(page);
+  } catch (err) {
+    pendingReturns.set(page, err);
+    logger.warn('[STATUS_LIST_RETURN_DEFERRED] Will verify the filtered list before the next account');
+    throw err;
+  }
+}
+
+async function restoreStatusList(page, listName) {
+  await waitForSessionTransition(page);
   logger.info('Returning to Smart Lists once');
 
   // Already on the list? Nothing to do.
   const alreadyOnList = await page.$(SELECTORS.clientNameLink).catch(() => null);
-  if (alreadyOnList) {
+  if (alreadyOnList && await waitForStatusListReady(page, listName, 800).catch(() => false)) {
     logger.info('Already on Smart Lists list — no navigation needed');
     return;
   }
@@ -2869,21 +2600,12 @@ async function returnToSmartListsDirect(page, listName) {
       await navEl.click();
       logger.info('1st Attempt return: Smart Lists nav clicked');
 
-      // Gate: wait for the client list to appear (New Accounts filter restores
-      // automatically when navigating back to the same filtered URL).
-      const listAppeared = await page.waitForSelector(SELECTORS.clientNameLink, {
-        state:   'visible',
-        timeout: 6000,
-      }).then(() => true).catch(() => false);
-
-      if (listAppeared) {
-        logger.info('1st Attempt return: Smart Lists list restored via nav');
-        return;
-      }
-
-      // Nav clicked but list did not appear — filter may have reset.
-      logger.warn('1st Attempt return: list not visible after nav click — falling back to hard recovery');
+      await waitForSessionTransition(page);
+      await waitForStatusListReady(page, listName, 6000);
+      logger.info('1st Attempt return: verified filtered list via nav');
+      return;
     } catch (navErr) {
+      if (navErr.runReason) throw navErr;
       logger.warn(`1st Attempt return: nav click error (${navErr.message}) — falling back to hard recovery`);
     }
   } else {
@@ -2891,6 +2613,7 @@ async function returnToSmartListsDirect(page, listName) {
   }
 
   // Step 2: hard navigate to the accounts URL + re-apply the New Accounts filter.
+  await waitForSessionTransition(page);
   await recover1stAttemptList(page, listName);
 }
 
@@ -2910,18 +2633,14 @@ async function recover1stAttemptList(page, listName) {
     waitUntil: 'domcontentloaded',
     timeout: config.defaultTimeout,
   }, 'recover1stAttemptList');
+  await waitForSessionTransition(page);
   // Gate: wait for the status dropdown — confirms the accounts filter UI is loaded.
   // Replaces quickSettle(600) with a real readiness signal.
 
   // Re-apply the status filter
   logger.info('1st Attempt recovery: reapplying New Accounts filter');
 
-  await page.waitForSelector(SELECTORS.statusDropdown, {
-    state: 'visible',
-    timeout: 8000,
-  });
-
-  await page.selectOption(SELECTORS.statusDropdown, { value: statusValue });
+  await selectStatusWhenReady(page, statusValue, 8000);
 
   // 150 ms: selectOption is synchronous once resolved; just let DOM settle.
   await page.waitForTimeout(150);
@@ -3013,6 +2732,7 @@ async function runFirstAttemptShared(page, ctx) {
   let lastError      = null;
   const lineReport   = [];
 
+  const premadeTarget = {};
   /** Record one line's outcome for the run log and the final decision. */
   function recordLine(lineNum, state, details) {
     lineReport.push({ line: lineNum, state, details });
@@ -3022,7 +2742,7 @@ async function runFirstAttemptShared(page, ctx) {
     );
     if (state === 'dnc')                    dncCount++;
     else if (state === 'recently-messaged') cooldownCount++;
-    else if (state === 'no-compose')        noComposeCount++;
+    else if (state === 'no-compose' || state === 'unverified-hold') noComposeCount++;
     else if (state === 'error')             { errorCount++; }
   }
 
@@ -3047,7 +2767,7 @@ async function runFirstAttemptShared(page, ctx) {
 
   for (let pass = 0; pass < MAX_PASSES && !flowSucceeded; pass++) {
     const liveLines = await getEnabledSmsLines(page);
-    const target = liveLines.find(l => !attemptedLines.has(l.key));
+    const target = liveLines.find(l => initialLines.some(initial => initial.key === l.key) && !attemptedLines.has(l.key));
 
     if (!target) {
       logger.info(
@@ -3124,13 +2844,13 @@ async function runFirstAttemptShared(page, ctx) {
       // move to the next line on this same account.
       if (readySignal === 'holdOn') {
         const cls = await classifyLineState(page, ctxLabel);
-        const state = cls.state === 'eligible' ? 'recently-messaged' : cls.state;
+        const state = ['recently-messaged', 'dnc'].includes(cls.state) ? cls.state : 'unverified-hold';
         recordLine(lineNum, state, cls.details);
         await reloadForNextLine(lineNum);
         continue;
       }
 
-      flowName = await runFirstAttemptFlow(page, readySignal);
+      flowName = await runFirstAttemptFlow(page, readySignal, premadeTarget);
       flowSucceeded = true;
       sentOnLine = lineNum;
     } catch (lineErr) {
@@ -3141,7 +2861,7 @@ async function runFirstAttemptShared(page, ctx) {
 
       if (lineErr.isHoldOnBlock) {
         const cls = await classifyLineState(page, ctxLabel);
-        const state = cls.state === 'eligible' ? 'recently-messaged' : cls.state;
+        const state = ['recently-messaged', 'dnc'].includes(cls.state) ? cls.state : 'unverified-hold';
         logger.warn(`[FIRST_ATTEMPT_HOLD_ON_DETECTED] client="${clientName}" line=${lineNum} state=${state}`);
         logger.info(`[FIRST_ATTEMPT_LINE_SKIPPED_HOLD_ON] client="${clientName}" line=${lineNum}`);
         recordLine(lineNum, state, cls.details);
@@ -3197,7 +2917,7 @@ async function runFirstAttemptShared(page, ctx) {
       return { result: 'failed', reason: 'bot-error', error: lastError, lineReport };
     }
 
-    const reason = resolveSkipReason({ totalLines, cooldownCount, dncCount, noComposeCount });
+    const reason = resolveSkipReason({ totalLines, cooldownCount, dncCount, noComposeCount, lineReport });
     if (errorCount > 0) {
       logger.warn(`[CLIENT_LINE_MIXED_OUTCOME] client="${clientName}" ${errorCount} line error(s) alongside blocked lines — skipping rather than failing`);
     }
@@ -3218,17 +2938,15 @@ async function runFirstAttemptShared(page, ctx) {
   if (isDupe1st) {
     logger.warn(`[DUPLICATE_PROTECTION] ${clientName}: skipping send — last message already matches template`);
   } else {
-    await clickSend(page);
-    // Brief fast-signal check — any Statflo send-accepted indicator (max 1.5 s).
-    // Do NOT wait for Phase 2 delivery confirmation: Statflo may hold the message
-    // in a pending/queued state for a long time before final delivery.
-    const fastSignal = await waitForSendStarted(page, 1500).catch(() => false);
-    sendAccepted = !!fastSignal;
-    if (fastSignal) {
-      logger.info('[SEND_STARTED_FAST] send-accepted signal detected');
+    await clickSend(page, undefined, premadeTarget);
+    // A click can be accepted without proving final delivery. Without any
+    // acceptance signal, preserve the client in run memory and do not resend.
+    sendAccepted = await waitForSendStarted(page, 1500).catch(() => false);
+    if (!sendAccepted) {
+      observe('line_uncertain');
+      throw new UncertainSendError();
     }
-    // Treat as queued regardless of signal — Statflo will deliver later.
-    logger.info('[SEND_ASSUMED_QUEUED_CONTINUE] send assumed queued by Statflo — not waiting for final delivery confirmation');
+    logger.info('[SEND_STARTED_FAST] send-accepted signal detected');
     logger.success(`${clientName}: Message SENT`);
     logger.info('[SMS_SENT] mode=normal');
     logger.info(`[CLIENT_REMEMBERED_AFTER_SEND_CLICK] client="${clientName}" — will be skipped if still visible on list return`);
@@ -3250,6 +2968,7 @@ async function runFirstAttemptShared(page, ctx) {
     `[CLIENT_LINE_SUMMARY] client="${clientName}" lines=${totalLines} attempted=${attemptedLines.size} ` +
     `dnc=${dncCount} recentlyMessaged=${cooldownCount} noCompose=${noComposeCount} errors=${errorCount} sentOnLine=${sentOnLine}`
   );
+  if (isDupe1st) return { ...matchingMessageSkip(), lineReport };
   logger.info(`[CLIENT_FINAL_DECISION] client="${clientName}" result=sent reason=sent-line-${sentOnLine}`);
   return { result: 'messaged', reason: `sent-line-${sentOnLine}`, sentOnLine, lineReport };
 }
@@ -3348,7 +3067,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
     );
     if (state === 'dnc')                    dncCount++;
     else if (state === 'recently-messaged') cooldownCount++;
-    else if (state === 'no-compose')        noComposeCount++;
+    else if (state === 'no-compose' || state === 'unverified-hold') noComposeCount++;
     else if (state === 'error')             errorCount++;
   }
 
@@ -3411,17 +3130,15 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
         readySignal = await clickSmsButton(page, targetButton);
       }
 
-      await runFirstAttemptFlow(page, readySignal);
+      const premadeTarget = {};
+      await runFirstAttemptFlow(page, readySignal, premadeTarget);
 
       const isDupe = await checkForDuplicateMessage(page, listConfig.text);
       if (isDupe) {
-        logger.warn(`[DUPLICATE_PROTECTION] ${clientName} line=${lineIdx + 1}: last message matches template — counting as sent`);
-        anySent = true;
-        sentCount++;
-        recordLine(lineIdx + 1, 'sent', 'duplicate-protection (already matches template)');
-        logger.info(`[EVERYONE_LINE_SENT] index=${lineIdx} displayLine=${lineIdx + 1} client="${clientName}" source=dupe`);
+        logger.warn(`[DUPLICATE_PROTECTION] ${clientName} line=${lineIdx + 1}: last message already matches template`);
+        recordLine(lineIdx + 1, 'matching-message', 'no new send');
       } else {
-        await clickSend(page);
+        await clickSend(page, undefined, premadeTarget);
         const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
         if (confirmed) {
           logger.success(`[EVERYONE_LINE_SENT] index=${lineIdx} displayLine=${lineIdx + 1} client="${clientName}"`);
@@ -3434,11 +3151,15 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
           await page.waitForTimeout(rateDelay);
         } else {
           logger.warn(`[EVERYONE_LINE_SKIPPED] index=${lineIdx} displayLine=${lineIdx + 1} reason=delivery-not-confirmed`);
-          recordLine(lineIdx + 1, 'error', 'delivery not confirmed');
+          recordLine(lineIdx + 1, 'uncertain', 'acceptance not confirmed');
+          throw new UncertainSendError();
         }
       }
     } catch (lineErr) {
-      if (lineErr.isUncertainSend) throw lineErr;
+      if (lineErr.isUncertainSend) {
+        if (!anySent) throw lineErr;
+        break; // keep earlier confirmed sends, but no further actions on this account
+      }
       if (!isPageAlive(page) || lineErr.message?.includes('Target page, context or browser has been closed')) {
         logger.warn(`[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed during line ${lineIdx + 1} — stopping Everyone Mode (1st)`);
         break;
@@ -3447,7 +3168,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
       const ctxLabel = `everyone-${clientName}-line${lineIdx + 1}`;
       if (lineErr.isHoldOnBlock) {
         const cls = await classifyLineState(page, ctxLabel);
-        const state = cls.state === 'eligible' ? 'recently-messaged' : cls.state;
+        const state = ['recently-messaged', 'dnc'].includes(cls.state) ? cls.state : 'unverified-hold';
         logger.warn(`[FIRST_ATTEMPT_HOLD_ON_DETECTED] client="${clientName}" line=${lineIdx + 1} state=${state}`);
         logger.info(`[FIRST_ATTEMPT_LINE_SKIPPED_HOLD_ON] client="${clientName}" line=${lineIdx + 1}`);
         recordLine(lineIdx + 1, state, cls.details);
@@ -3467,18 +3188,24 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
     // Reload profile AFTER each line so the next iteration starts clean.
     // This applies to every line including index 0 — never skip.
     if (lineIdx < totalLines - 1) {
-      await navigationWithNetworkRetry(page, clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout }, 'everyone-mode-1st-reload');
-      await waitForClientDetailReady(page, 'statusFilter');
-      await waitForEveryoneModeReady(page, `profile-reload-line${lineIdx + 1}`);
-      const rateDelay = 1200 + Math.floor(Math.random() * 800);
-      logger.info(`[EVERYONE_MODE_RATE_LIMIT_DELAY] waiting ${rateDelay}ms before next line`);
-      await page.waitForTimeout(rateDelay);
+      try {
+        await navigationWithNetworkRetry(page, clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout }, 'everyone-mode-1st-reload');
+        await waitForClientDetailReady(page, 'statusFilter');
+        await waitForEveryoneModeReady(page, `profile-reload-line${lineIdx + 1}`);
+        const rateDelay = 1200 + Math.floor(Math.random() * 800);
+        logger.info(`[EVERYONE_MODE_RATE_LIMIT_DELAY] waiting ${rateDelay}ms before next line`);
+        await page.waitForTimeout(rateDelay);
+      } catch (error) {
+        if (!anySent) throw error;
+        logger.warn('[SMS_LINE_PROFILE_RESTORE_FAILED] Stopped this account after a confirmed send; remaining lines not attempted');
+        break;
+      }
     }
   }
 
   logger.info(`[EVERYONE_FIRST_COMPLETE] client="${clientName}" anySent=${anySent}`);
   try { await humanDelay(page, delayProfile); } catch { /* page closed */ }
-  await returnToSmartListsDirect(page, list);
+  await returnToSmartListsDirect(page, list).catch(e => logger.warn('[EVERYONE_RETURN_WARN] ' + e.message));
 
   logger.info(
     `[CLIENT_LINE_SUMMARY] client="${clientName}" mode=everyone lines=${totalLines} sent=${sentCount} ` +
@@ -3490,13 +3217,17 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
     return { result: 'messaged', reason: `everyone-sent-${sentCount}-lines`, sentCount, lineReport };
   }
 
+  if (lineReport.some(line => line.state === 'matching-message')) {
+    return { ...matchingMessageSkip(), lineReport };
+  }
+
   // Nothing sent — fail only on a genuine bot/UI error, skip otherwise.
   if (errorCount > 0 && cooldownCount === 0 && dncCount === 0 && noComposeCount === 0) {
     logger.error(`[CLIENT_FINAL_DECISION] client="${clientName}" result=failed reason=bot-error error="${lastError?.message ?? 'unknown'}"`);
     return { result: 'failed', reason: 'bot-error', error: lastError, lineReport };
   }
 
-  const reason = resolveSkipReason({ totalLines, cooldownCount, dncCount, noComposeCount });
+  const reason = resolveSkipReason({ totalLines: initialLines.length, cooldownCount, dncCount, noComposeCount, lineReport });
   if (errorCount > 0) {
     logger.warn(`[CLIENT_LINE_MIXED_OUTCOME] client="${clientName}" ${errorCount} line error(s) alongside blocked lines — skipping rather than failing`);
   }
@@ -3515,30 +3246,40 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
   logger.info(`[EVERYONE_NEXTACTION_START] client=${clientNum} list="${listName}"`);
 
   let anySent             = false;
-  let directSent          = false; // tracks whether direct composer already used line 0
+  let primaryHandled = false;
+  let matchingMessage = false;
   let cooldownBlockedCount = 0;    // lines skipped due to recent-contact cooldown
   let dncBlockedCount      = 0;    // lines skipped because that line is truly DNC
+  let detectedLines = 0;
+  let profileOpened = false;
+  let missingComposerCount = 0;
+  let timeoutCount = 0;
+  let unclearSendCount = 0;
   let unavailableLineCount = 0;    // lines detected up front that vanished before their turn
 
   // ── Step 1: Try direct composer ────────────────────────────────────────────
   try {
     logger.info(`[EVERYONE_NEXTACTION_DIRECT_TRY] client=${clientNum}`);
-    await runNextActionAttemptShared(page, clientNum, listConfig, mode, delayProfile);
-    logger.info(`[EVERYONE_NEXTACTION_DIRECT_SENT] client=${clientNum}`);
-    anySent    = true;
-    directSent = true; // direct composer sent on the primary (first) SMS line
+    const directResult = await runNextActionAttemptShared(page, clientNum, listConfig, mode, delayProfile);
+    primaryHandled = true;
+    matchingMessage = directResult?.reason === SKIP_REASONS.MATCHING_MESSAGE;
+    if (!matchingMessage) {
+      logger.info(`[EVERYONE_NEXTACTION_DIRECT_SENT] client=${clientNum}`);
+      anySent = true;
+    }
   } catch (directErr) {
-    if (directErr.isUncertainSend) throw directErr;
+    if (directErr.isUncertainSend || directErr.isDraftChanged) throw directErr;
     logger.info(`[EVERYONE_NEXTACTION_DIRECT_SKIP] reason=${directErr.message}`);
   }
 
   // ── Step 2: View Account → send to remaining SMS lines ────────────────────
   // Skip line 0 when direct composer already sent to it to prevent double-message.
-  const startLineIdx = directSent ? 1 : 0;
+  const startLineIdx = primaryHandled ? 1 : 0;
 
   try {
     await dismissOneSignalOverlay(page);
     await clickViewAccount(page);
+    profileOpened = true;
     await page.waitForTimeout(600);
 
     const accountProfileUrl = page.url();
@@ -3553,12 +3294,13 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
     let enabledLines   = await keySmsLineHandles(await querySmsLinesGlobally(page));
     // Same duplicate-send protection as the 1st-attempt Everyone engine: if the
     // lines cannot be told apart reliably, message only the first one.
-    const keysAreAmbiguous = !hasLineBoundIdentity(enabledLines);
+    detectedLines = enabledLines.length;
+    const keysAreAmbiguous = enabledLines.length > 1 && !hasLineBoundIdentity(enabledLines);
     const lineKeys     = keysAreAmbiguous
       ? enabledLines.slice(0, 1).map(l => l.key)
       : enabledLines.map(l => l.key);
     const totalLines   = lineKeys.length;
-    if (keysAreAmbiguous) {
+    if (keysAreAmbiguous && enabledLines.length > 1) {
       logger.warn(
         `[EVERYONE_LINE_WALK_RESTRICTED] client=${clientNum} — SMS lines are not identified by phone number; ` +
         `messaging only line 1 of ${enabledLines.length} to rule out a duplicate send`
@@ -3606,10 +3348,11 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         await safeWait(page, 150);
         await highlightClickTarget(page, btn, 600);
         logger.info(`[CLICK_TARGET_HIGHLIGHT] type=sms-line index=${lineIdx} displayLine=${lineIdx + 1}`);
-        await btn.evaluate(el => el.click());
+        await openSmsControl(btn);
         logger.info(`[EVERYONE_SMS_LINE_CLICK_SAFE_DONE] line=${lineIdx + 1}`);
         logger.info(`[EVERYONE_NEXTACTION_LINE_CLICK] line=${lineIdx + 1}`);
       } catch (clickErr) {
+        unavailableLineCount++;
         logger.warn(`[EVERYONE_NEXTACTION_LINE_CLICK_ERROR] line=${lineIdx + 1}: ${clickErr.message}`);
         continue;
       }
@@ -3619,7 +3362,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       // verifying by URL caused false failures (~7 s wasted restore per line).
       await safeWait(page, 600);
       const urlAfterClick = page.url();
-      if (urlAfterClick === (page._everyoneProfileUrl ?? accountProfileUrl)) {
+      if (urlAfterClick === accountProfileUrl) {
         logger.info(`[SMS_LINE_CLICK_NO_URL_CHANGE_IGNORED] line=${lineIdx + 1} — URL unchanged; verifying by composer UI`);
       }
       logger.info(`[SMS_LINE_CLICK_VERIFY_BY_UI] line=${lineIdx + 1} — waiting for composer/first-contact UI`);
@@ -3646,7 +3389,11 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
           logger.warn(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineIdx + 1} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
           logger.warn(`[EVERYONE_LINE_COOLDOWN_SKIPPED] line=${lineIdx + 1} client=${clientNum}`);
         }
-        logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=${cooldown.blocked ? 'cooldown' : 'no-composer'} mode=everyone`);
+        if (!cooldown.blocked) {
+          missingComposerCount++;
+          if (composerResult.reason === 'timeout') timeoutCount++;
+        }
+        logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=${cooldown.blocked ? cooldown.kind : 'no-composer'} mode=everyone`);
         logger.warn(`[EVERYONE_NEXTACTION_COMPOSER_NOT_FOUND] line=${lineIdx + 1}`);
         continue;
       }
@@ -3659,6 +3406,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
           logger.success(`[EVERYONE_LINE_SENT] index=${lineIdx} displayLine=${lineIdx + 1} client=${clientNum}`);
           anySent = true;
         } else {
+          missingComposerCount++;
           logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=first-contact-failed mode=everyone`);
           logger.warn(`[NEXTACTION_PREMADE_FALLBACK_SKIPPED] line=${lineIdx + 1} — first-contact send failed; restoring profile`);
           enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, accountProfileUrl));
@@ -3670,6 +3418,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         await focusAndFillComposerAfterDnc(page, listConfig.text);
         logger.info(`[EVERYONE_NEXTACTION_FILLED] line=${lineIdx + 1}`);
       } catch (fillErr) {
+        missingComposerCount++;
         logger.warn(`[EVERYONE_NEXTACTION_FILL_ERROR] line=${lineIdx + 1}: ${fillErr.message}`);
         continue;
       }
@@ -3691,18 +3440,22 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
           logger.warn(`[SMS_LINE_UNAVAILABLE_RECENT_CONTACT] line=${lineIdx + 1} client=${clientNum} — ${cooldown.details}`);
           logger.warn(`[SMS_LINE_COOLDOWN_SKIP_NO_DNC] line=${lineIdx + 1} client=${clientNum} cooldownCount=${cooldownBlockedCount}`);
         }
-        logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=${cooldown.blocked ? 'cooldown' : 'disabled'} mode=everyone`);
-        logger.warn(`[EVERYONE_LINE_COOLDOWN_SKIPPED] line=${lineIdx + 1} client=${clientNum}`);
-        logger.warn(`[EVERYONE_NEXTACTION_SEND_BLOCKED] line=${lineIdx + 1}: cooldown — skipping`);
+        if (!cooldown.blocked) {
+          unclearSendCount++;
+          observe('line_uncertain');
+        }
+        const reason = cooldown.blocked ? cooldown.kind : 'disabled';
+        logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=${reason} mode=everyone`);
+        logger.warn(`[EVERYONE_NEXTACTION_SEND_BLOCKED] line=${lineIdx + 1}: ${reason} — skipping`);
         continue;
       }
 
       const isDupe = await checkForDuplicateMessage(page, listConfig.text);
       if (isDupe) {
-        logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum} line=${lineIdx + 1}: matches template — counting as sent`);
-        anySent = true;
+        logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum} line=${lineIdx + 1}: last message already matches template`);
+        matchingMessage = true;
       } else {
-        await clickSend(page);
+        await clickSend(page, listConfig.text);
         const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
         if (confirmed) {
           logger.success(`[EVERYONE_LINE_SENT] index=${lineIdx} displayLine=${lineIdx + 1} client=${clientNum}`);
@@ -3717,38 +3470,39 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
           logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=not-confirmed mode=everyone`);
           logger.warn(`[EVERYONE_LINE_SKIPPED] index=${lineIdx} displayLine=${lineIdx + 1} reason=delivery-not-confirmed`);
           logger.warn(`[SEND_NOT_CONFIRMED] client=${clientNum} line=${lineIdx + 1}: delivery not confirmed`);
+          throw new UncertainSendError();
         }
       }
     }
   } catch (fallbackErr) {
-    if (fallbackErr.isUncertainSend) throw fallbackErr;
+    if (fallbackErr.isUncertainSend || fallbackErr.isDraftChanged) {
+      if (anySent) return 'messaged';
+      throw fallbackErr;
+    }
     if (!isPageAlive(page) || fallbackErr.message?.includes('Target page, context or browser has been closed') || fallbackErr.message?.includes('Target closed')) {
       logger.warn('[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed during Everyone Mode — stopping gracefully');
       logger.info(`[RUN_STOPPED_PAGE_CLOSED] client=${clientNum}`);
       return anySent ? 'messaged' : 'skipped';
     }
+    if (!profileOpened) observe('profile_unavailable');
+    else observe('line_uncertain');
     logger.warn(`[EVERYONE_NEXTACTION_FALLBACK_ERROR] ${fallbackErr.message}`);
   }
 
   logger.info(`[EVERYONE_NEXTACTION_COMPLETE] client=${clientNum} anySent=${anySent} cooldownBlocked=${cooldownBlockedCount} dncBlocked=${dncBlockedCount} unavailable=${unavailableLineCount}`);
   logger.info(`[CLIENT_LINE_SUMMARY] client=${clientNum} mode=everyone-next dnc=${dncBlockedCount} recentlyMessaged=${cooldownBlockedCount} unavailable=${unavailableLineCount}`);
 
-  if (!anySent && (cooldownBlockedCount > 0 || dncBlockedCount > 0)) {
+  if (!anySent && matchingMessage) return matchingMessageSkip();
+  if (!anySent && !profileOpened) return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
+  if (!anySent && !detectedLines) return unverifiedLinesSkip();
+  if (!anySent && unclearSendCount) return { result: 'skipped', reason: SKIP_REASONS.SEND_STATE_UNCERTAIN };
+  if (!anySent) {
     const reason = resolveSkipReason({
-      totalLines:     cooldownBlockedCount + dncBlockedCount,
-      cooldownCount:  cooldownBlockedCount,
-      dncCount:       dncBlockedCount,
-      noComposeCount: 0,
+      totalLines: detectedLines, cooldownCount: cooldownBlockedCount,
+      dncCount: dncBlockedCount, noComposeCount: missingComposerCount, timeoutCount,
     });
-    logger.warn(`[EVERYONE_CLIENT_SKIPPED_RECENT_CONTACT_NO_DNC] client=${clientNum} — cooldown=${cooldownBlockedCount} dnc=${dncBlockedCount}, no send path`);
     logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=${reason}`);
     return { result: 'skipped', reason };
-  }
-
-  if (!anySent) {
-    logger.warn(`[CLIENT_SKIPPED_NO_AVAILABLE_LINES] client=${clientNum} — no lines available`);
-    logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=${SKIP_REASONS.NO_ELIGIBLE_LINE}`);
-    return { result: 'skipped', reason: SKIP_REASONS.NO_ELIGIBLE_LINE };
   }
 
   logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=messaged reason=everyone-sent`);
@@ -3869,7 +3623,7 @@ async function processClient(page, rowIndex, runConfig) {
       await humanDelay(page, delayProfile);
 
       // Type the configured message
-      await typeDirectMessage(page, listConfig.text);
+      await typeDirectMessage(page, listConfig.text, textarea);
       logger.info('Typed configured message');
       await humanDelay(page, delayProfile);
 
@@ -3891,7 +3645,7 @@ async function processClient(page, rowIndex, runConfig) {
       if (isNavDupe) {
         logger.warn(`[DUPLICATE_PROTECTION] ${clientName}: skipping send — last message already matches template`);
       } else {
-        await clickSend(page);
+        await clickSend(page, listConfig.text);
         const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
         if (confirmed) {
           logger.success(`${clientName}: Message SENT`);
@@ -3909,6 +3663,7 @@ async function processClient(page, rowIndex, runConfig) {
       await applyFastReturnDelay(page);
       logger.info('Returning to smart list');
       await returnToList(page, list);
+      if (isNavDupe) return matchingMessageSkip();
       // Post-send bookkeeping — wrapped so it never converts a successful send into 'failed'.
       try {
         runConfig.processedClients?.add(normalizeClientName(clientName));
@@ -3932,34 +3687,11 @@ async function processClient(page, rowIndex, runConfig) {
     }
 
     if (!hasActiveSms) {
-      logger.info(`${clientName}: No active SMS lines`);
-
-      if (listConfig.dncEnabled) {
-        const dncOk = await logDncActivity(page);
-        if (!dncOk) {
-          logger.warn(`[DNC_LOG_ACTIVITY_FAILED_NONFATAL] ${clientName}: Log Activity not found — skipping DNC, continuing run`);
-          logger.info('[SMARTLIST_RESTORE_AFTER_DNC_FAILURE_START]');
-          await returnToSmartListsDirect(page, list).catch(e => logger.warn('[RETURNTOLIST_AFTER_DNC_WARN] ' + e.message));
-          logger.info('[SMARTLIST_RESTORE_AFTER_DNC_FAILURE_DONE]');
-          return 'skipped';
-        }
-        logger.success(`${clientName}: DNC activity logged`);
-        // Bookkeeping before navigation — wrapped defensively.
-        try {
-          const dncKey = clientKey || clientName;
-          if (!dncKey) logger.warn('[CLIENT_KEY_MISSING] falling back to clientName for DNC tracking');
-          runConfig.processedClients?.add(dncKey || normalizeClientName(clientName));
-        } catch (trackErr) {
-          logger.warn(`[CLIENT_TRACK_WARN] DNC bookkeeping error: ${trackErr.message}`);
-        }
-        await returnToSmartListsDirect(page, list);
-        await humanDelay(page, delayProfile);
-        return 'dnc';
-      }
-
-      logger.info(`${clientName}: DNC disabled for this list — skipping`);
-      await returnToSmartListsDirect(page, list);
-      return 'skipped';
+      // A profile with zero active SMS controls is not proof of consent status.
+      // Mark it handled in this run, but never change the customer's record.
+      if (clientKey) runConfig.processedClients?.add(clientKey);
+      await returnToSmartListsDirect(page, list).catch(e => logger.warn('[RETURNTOLIST_AFTER_SKIP_WARN] ' + e.message));
+      return unverifiedLinesSkip();
     }
 
     // Statflo opens account detail as SPA state while page.url() can remain the
@@ -4010,10 +3742,19 @@ async function processClient(page, rowIndex, runConfig) {
     return 'messaged';
 
   } catch (err) {
+    if (err.isDraftChanged) {
+      const key = clientKey || normalizeClientName(clientName);
+      if (key) runConfig.processedClients?.add(key);
+      await returnToList(page, list).catch(() => {});
+      return { result: 'skipped', reason: err.message };
+    }
     if (err.isUncertainSend) {
       // Send was clicked but delivery unconfirmed — skip safely, do not retry or DNC.
       logger.warn(`[UNCERTAIN_SEND_SKIP_CLIENT] client ${rowIndex + 1}: uncertain send — skipping safely`);
-      return 'skipped';
+      const key = clientKey || normalizeClientName(clientName);
+      if (key) runConfig.processedClients?.add(key);
+      await returnToSmartListsDirect(page, list).catch(() => {});
+      return { result: 'skipped', reason: SKIP_REASONS.SEND_STATE_UNCERTAIN };
     }
     if (err.isBrowserClosed || !isPageAlive(page) || err.message?.includes('Target page, context or browser has been closed')) {
       logger.warn('[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed');
@@ -4055,8 +3796,7 @@ async function runDoctor(page) {
   const chalk = require('chalk');
   logger.banner('Doctor Mode — Selector Check');
 
-  const currentUrl = page.url();
-  console.log(`  Current URL: ${currentUrl}\n`);
+  // Never print a live URL: it may still contain a sign-in callback.
 
   // Detect page context by presence of known confirmed elements.
   const onAccountsList = !!(await page.$(SELECTORS.clientNameLink).catch(() => null));
@@ -4123,8 +3863,7 @@ async function runDoctor(page) {
     ['Return to list',       SELECTORS.returnToListButton,         'profile'],
     ['Account details btn',  SELECTORS.accountDetailsButton,       'profile'],
     ['Log Activity button',  SELECTORS.logActivityMenuItem,        'profile'],
-    ['Interaction dropdown', SELECTORS.customerInteractionDropdown,'profile (modal open)'],
-    ['Outcome dropdown',     SELECTORS.outcomeDropdown,            'profile (modal open)'],
+
     ['All Channels radio',   SELECTORS.dncAllChannelsRadio,        'profile (modal open)'],
     ['Note textarea',        SELECTORS.activityNoteTextarea,       'profile (modal open)'],
     ['DNC Save button',      SELECTORS.activityConfirmButton,      'profile (modal open)'],
@@ -4135,6 +3874,15 @@ async function runDoctor(page) {
     console.log(chalk.yellow('  SKIPPED — open a client profile page, then re-run doctor.\n'));
   } else {
     await runSelectorChecks(page, profileChecks, chalk);
+    // Diagnostic only. Never open, fill or save an activity. The outcome
+    // dropdown may depend on a manually chosen interaction type.
+    for (const [label, selector, value] of [
+      ['Interaction', SELECTORS.customerInteractionDropdown, SELECTORS.dncValues.customerInteractionValue],
+      ['Outcome', SELECTORS.outcomeDropdown, SELECTORS.dncValues.outcomeValue],
+    ]) {
+      const readiness = await waitForDropdown(page, selector, value, 3000);
+      logger.info('[ACTIVITY_DROPDOWN_CHECK] ' + label + ': ' + readiness + ' (read only)');
+    }
   }
 
   // ── Summary ───────────────────────────────────────────────────────────────
@@ -4252,6 +4000,7 @@ async function openFirstSmartListCard(page) {
  * an unfiltered conversation view.
  */
 async function restoreSmartListsContextIfNeeded(page, listName) {
+  await waitForSessionTransition(page);
   logger.info(`[SMARTLIST_RESTORE_SHARED] checking list context for "${listName}"`);
 
   // Fast path: cards are still in the left panel — no action needed.
@@ -4317,17 +4066,26 @@ async function assertCorrectListContext(page, listName) {
  * Tries stable selectors first; falls back to the DOM-path as a last resort.
  */
 async function clickViewAccount(page) {
-  const candidates = SELECTORS.viewAccountLink; // array defined in selectors.js
-  const el = await findFirst(page, candidates, 8000);
-  if (!el) {
-    throw new Error(
-      'View Account link not found.\n' +
-      `Tried: ${candidates.slice(0, 3).join(', ')} …`
-    );
-  }
-  await el.scrollIntoViewIfNeeded();
-  await el.click();
-  logger.info('Clicked View Account');
+  const candidates = SELECTORS.viewAccountLink;
+  const deadline = Date.now() + 8000;
+  do {
+    // Prefer explicit View Account controls. Never guess between multiple
+    // generic /accounts/ links while a contact panel is still loading.
+    for (const selector of candidates) {
+      const ready = [];
+      for (const el of await page.$$(selector).catch(() => [])) {
+        if (await readState(el, 'action') === 'ready') ready.push(el);
+      }
+      if (ready.length > 1) break;
+      if (ready.length === 1) {
+        if (!await activateControl(ready[0])) throw new Error('View Account is hidden, disabled or covered');
+        logger.info('Clicked View Account');
+        return;
+      }
+    }
+    await page.waitForTimeout(200);
+  } while (Date.now() < deadline);
+  throw new Error('No unique, usable View Account control');
 }
 
 /**
@@ -4346,27 +4104,13 @@ async function clickViewAccount(page) {
  *   - If found → focus, fill, verify length, poll Send, click Send
  *   - If not found → page.goBack() → return to State A → re-query → next line
  *
- * Before DNC: ensureAccountViewForDnc() verifies State A is reachable.
+ * Unverified or exhausted lines are skipped, never written as All Channels DNC.
  */
 /**
- * Aggressive fallback: restore the smart list → reopen the top card → click
- * View Account → re-query SMS buttons.  Called when restoreProfileAndRequerySmsLines
- * has already returned [] and a complete page-state recovery is needed.
+ * Recover only the captured profile. Reopening the first card in a refreshed
+ * list can silently select another account.
  */
-async function performFullSmsLineRecovery(page, accountProfileUrl, listName) {
-  // Attempt 1: restore smart list context, reopen the card, then View Account.
-  try {
-    await restoreSmartListsContextIfNeeded(page, listName);
-    await page.waitForTimeout(600);
-    await openFirstSmartListCard(page);
-    await page.waitForTimeout(500);
-    await clickViewAccount(page);
-    await page.waitForTimeout(600);
-    const btns = await querySmsLinesGlobally(page);
-    if (btns.length > 0) return btns;
-  } catch { /* continue to next strategy */ }
-
-  // Attempt 2: direct URL goto as a last resort.
+async function performFullSmsLineRecovery(page, accountProfileUrl) {
   if (accountProfileUrl && !accountProfileUrl.startsWith('about:')) {
     try {
       await page.goto(accountProfileUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
@@ -4413,7 +4157,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
   await page.waitForTimeout(600);
 
   // Capture account profile URL immediately for reliable restoration.
-  let accountProfileUrl = page.url();
+  const accountProfileUrl = page.url();
   logger.info(`[SMS_LINE_PROFILE_URL_CAPTURED] url=${accountProfileUrl}`);
 
   let lineAttempts       = 0; // number of lines actually entered the attempt body
@@ -4423,19 +4167,18 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
   let composerFound      = false;
   let fillFailed         = false; // composer was found but fill/send had automation error
   let resultReason       = 'unknown';
-  let dncLogged          = false;
 
   // ── Initial SMS line scan ─────────────────────────────────────────────────
   logger.info('[NEXT_ACTION_SHARED_SMS_SCAN] scanning SMS lines after View Account');
   let enabledLines        = await keySmsLineHandles(await querySmsLinesGlobally(page));
   const initialTotalLines = enabledLines.length;
+  const initialKeys = new Set(enabledLines.map(line => line.key));
   // Lines we have SELECTED — prevents re-picking the same line and looping.
   const attemptedKeys     = new Set();
-  // Lines we actually managed to CLICK. The DNC guard uses this one: a click
-  // that threw on a detached handle still marked the line attempted, so two
-  // failed clicks reached "attempted === detected" and let the DNC write
-  // through even though neither line was ever opened.
-  const enteredKeys       = new Set();
+  // Require evidence of a composer or line restriction before counting a
+  // selected line as inspected. A dispatched click alone isn't sufficient.
+  const enteredKeys = new Set();
+  let composerTimedOut = false;
   // Set when any collected line lacked a unique identity at any point. Tallies
   // built from ambiguous keys can double-count one physical line, so they are
   // not a sound basis for marking someone Do Not Contact.
@@ -4443,7 +4186,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
 
   if (initialTotalLines === 0) {
     resultReason = 'no-enabled-lines';
-    logger.warn('[NEXT_ACTION_SHARED_SMS_SCAN] no enabled SMS lines — will proceed to DNC check');
+    logger.warn('[NEXT_ACTION_SHARED_SMS_SCAN] no usable SMS controls — account unchanged');
   } else {
     logger.info(`[NEXT_ACTION_SHARED_SMS_SCAN] ${initialTotalLines} enabled SMS line(s) found`);
   }
@@ -4453,17 +4196,8 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
   // Lines are chosen by STABLE IDENTITY, not by position. `lineAttempts` counts
   // how many lines have been entered; `attemptedKeys` records which ones.
   //
-  // The previous design used `lineAttempts` as an index into a freshly
-  // re-queried button array. Positions are not stable across a reload: when the
-  // line just attempted stops being enabled, the remaining lines shift down a
-  // slot, the index runs past the end, the loop breaks early — and because no
-  // cooldown, DNC or fill error was recorded, execution fell through to the DNC
-  // write below. That marked a contact Do Not Contact while an eligible line had
-  // never been tried. A hard guard before the DNC write now backs this up.
-  //
-  // When a restore returns nothing, performFullSmsLineRecovery reopens the card
-  // and rebuilds the list; selection then simply resumes at the first line whose
-  // key has not been attempted yet.
+  // The enabled set may shrink or reorder after a reload.
+  // Recovery must stay on this profile and use only the original line keys.
 
   while (attemptedKeys.size < initialTotalLines) {
 
@@ -4474,19 +4208,14 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     }
 
     // ── Pick the first line we have not entered yet ──────────────────────────
-    let target = enabledLines.find(l => !attemptedKeys.has(l.key));
+    let target = enabledLines.find(l => initialKeys.has(l.key) && !attemptedKeys.has(l.key));
 
     // ── Nothing left in the current list — try full recovery ─────────────────
     if (!target) {
       logger.info(`[SMS_LINE_ATTEMPTED_SET] attempted=${lineAttempts} total=${initialTotalLines}`);
       logger.info('[SMS_LINE_FULL_RECOVERY_START]');
 
-      enabledLines = await keySmsLineHandles(await performFullSmsLineRecovery(page, accountProfileUrl, listName));
-      // Must propagate here too. Full recovery reopens the card from scratch, so
-      // it is the branch MOST likely to return differently-identified lines —
-      // and if that ambiguity is not recorded, colliding keys can count one
-      // physical line twice, reach the expected total, and release the DNC write
-      // while another line was never tried.
+      enabledLines = await keySmsLineHandles(await performFullSmsLineRecovery(page, accountProfileUrl));
       lineIdentityAmbiguous = lineIdentityAmbiguous || hasAmbiguousLineKeys(enabledLines);
 
       if (enabledLines.length === 0) {
@@ -4496,18 +4225,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
 
       logger.info(`[SMS_LINE_FULL_RECOVERY_SUCCESS] enabled=${enabledLines.length}`);
 
-      // After full recovery the card was reopened, so accountProfileUrl may have
-      // changed. Update it so Strategy B in future restores is still valid.
-      // This used to log the new URL and then keep using the stale one, because
-      // accountProfileUrl was a const — every later restore navigated to a URL
-      // the recovery had already moved away from.
-      const freshUrl = page.url();
-      if (freshUrl && !freshUrl.startsWith('about:') && freshUrl !== accountProfileUrl) {
-        logger.info(`[SMS_LINE_PROFILE_URL_UPDATED] newUrl=${freshUrl}`);
-        accountProfileUrl = freshUrl;
-      }
-
-      target = enabledLines.find(l => !attemptedKeys.has(l.key));
+      target = enabledLines.find(l => initialKeys.has(l.key) && !attemptedKeys.has(l.key));
       if (!target) {
         logger.warn(`[SMS_LINE_NEXT_AVAILABLE_NONE] recovery surfaced no untried line — attempted=${lineAttempts}/${initialTotalLines}`);
         break;
@@ -4542,7 +4260,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       await page.waitForTimeout(150);
       await highlightClickTarget(page, btn, 500);
       logger.info(`[CLICK_TARGET_HIGHLIGHT] type=sms-line displayLine=${lineNum} key=${target.key}`);
-      await btn.evaluate(el => el.click());
+      await openSmsControl(btn);
       clickOk = true;
       // NOTE: entering the line is confirmed further down, not here. A
       // dispatched click only proves JavaScript fired an event — not that
@@ -4572,10 +4290,11 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     // Statflo answered for that line. An unclassified composer timeout is
     // neither — it is automation/UI uncertainty, and treating it as a tried
     // line let a client whose lines all silently failed to open fall through
-    // to logDncActivity() with no positive evidence of anything.
+    // to an account-wide DNC with no positive evidence of anything.
     if (composerResult.found || composerResult.blockedByRecentContact) {
       enteredKeys.add(target.key);
     } else {
+      if (composerResult.reason === 'timeout') composerTimedOut = true;
       logger.warn(`[SMS_LINE_NOT_CONFIRMED_OPEN] line=${lineNum} key=${target.key} — click dispatched but no composer and no block verdict; not counted as tried`);
     }
 
@@ -4618,6 +4337,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       // regular textarea.  Use the same premade helpers as 1st Attempt / Everyone Mode.
       logger.info(`[SMS_LINE_FIRST_CONTACT_PREMADE_FLOW_START] line=${lineNum} client=${clientNum}`);
 
+      const premadeTarget = {};
       let premadeOk = false;
 
       try {
@@ -4630,7 +4350,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
 
       if (!premadeOk) {
         try {
-          const botOk = await runBottomChatStarterFlow(page);
+          const botOk = await runBottomChatStarterFlow(page, premadeTarget);
           if (botOk) {
             logger.info(`[SMS_LINE_PREMADE_BOTTOM_FOUND] line=${lineNum}`);
             premadeOk = true;
@@ -4650,7 +4370,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.info(`[SMS_LINE_PREMADE_CLICKED] line=${lineNum}`);
       logger.info(`[SMS_SEND_READY_WAIT_START] line=${lineNum} settle=${settleMs}ms`);
       await page.waitForTimeout(settleMs);
-      const premadeSendReady = await pollSendEnabled(page, config.sendConfirmTimeoutMs ?? 6000);
+      const premadeSendReady = await pollSendEnabled(page, config.sendConfirmTimeoutMs ?? 6000, 150, premadeTarget);
 
       if (!premadeSendReady) {
         logger.warn(`[SMS_LINE_PREMADE_SEND_READY] line=${lineNum} sendReady=false`);
@@ -4672,7 +4392,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.info(`[POST_DNC_SEND_CLICK] clicking Send (premade) on line ${lineNum}`);
       logger.info('[MODE] LIVE');
       // No duplicate-text check for premade flows — no template text to compare.
-      await clickSend(page);
+      await clickSend(page, undefined, premadeTarget);
       logger.info(`[SMS_LINE_PREMADE_SEND_SUCCESS] line=${lineNum}`);
       logger.info(`[SMS_LINE_SEND_CLICKED] line=${lineNum}`);
       const premadeConfirmed = await waitForMessageDeliveryConfirmation(page, 10000);
@@ -4729,8 +4449,9 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
         const isRecoveredDupeFallback = await checkForDuplicateMessage(page, listConfig.text);
         if (isRecoveredDupeFallback) {
           logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum} line=${lineNum}: skipping send — last message already matches template`);
+          return matchingMessageSkip();
         } else {
-          await clickSend(page);
+          await clickSend(page, listConfig.text);
           logger.info(`[SMS_LINE_SEND_CLICKED] line=${lineNum}`);
           const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
           if (confirmed) {
@@ -4788,9 +4509,9 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     const isDupeFallback = await checkForDuplicateMessage(page, listConfig.text);
     if (isDupeFallback) {
       logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum} line=${lineNum}: skipping send — last message already matches template`);
-      // treat as sent to avoid DNC
+      return matchingMessageSkip();
     } else {
-      await clickSend(page);
+      await clickSend(page, listConfig.text);
       logger.info(`[SMS_LINE_SEND_CLICKED] line=${lineNum}`);
       const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
       if (confirmed) {
@@ -4829,15 +4550,15 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
   // fill error recorded, execution fell straight through to the DNC write. The
   // eligible line was never attempted and the contact was marked Do Not Contact.
   //
-  // initialTotalLines === 0 is the genuine DNC case (no active SMS line at all)
-  // and is deliberately still allowed through.
+  // A zero count is handled separately as an unverified skip.
   // enteredKeys, not lineAttempts: a click that threw on a detached handle
   // still incremented lineAttempts, so two failed clicks satisfied
   // "attempted === detected" and let the DNC write through with neither line
   // ever opened. Ambiguous identity is refused for the same reason — tallies
   // built from colliding keys can count one physical line twice.
   if (initialTotalLines > 0 && (enteredKeys.size < initialTotalLines || lineIdentityAmbiguous)) {
-    resultReason = SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED;
+    resultReason = composerTimedOut && !lineIdentityAmbiguous
+      ? SKIP_REASONS.COMPOSER_TIMEOUT : SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED;
     logger.warn(
       `[SMS_LINE_INCOMPLETE_NO_DNC] client=${clientNum} — entered ${enteredKeys.size}/${initialTotalLines} line(s), ` +
       `selected=${lineAttempts}, identityAmbiguous=${lineIdentityAmbiguous}; ` +
@@ -4846,7 +4567,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     logger.info(`[NEXT_ACTION_SHARED_RESULT] client=${clientNum} list="${listName}" lineAttempts=${lineAttempts} composerFound=${composerFound} sent=false dncLogged=false reason=${resultReason}`);
     logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=${resultReason}`);
     await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
-    return { result: 'skipped', reason: SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
+    return { result: 'skipped', reason: resultReason };
   }
 
   // If the composer was reached but fill failed due to an automation error, do NOT
@@ -4857,7 +4578,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     logger.info(`[NEXT_ACTION_SHARED_RESULT] client=${clientNum} list="${listName}" lineAttempts=${lineAttempts} composerFound=true sent=false dncLogged=false reason=${resultReason}`);
     logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=automation-send-failed`);
     await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
-    return 'skipped';
+    return { result: 'skipped', reason: SKIP_REASONS.NO_TEXT_AREA_OR_PREMADE_AVAILABLE };
   }
 
   // A disabled Send button without a positive cooldown or DNC signal is an
@@ -4891,46 +4612,11 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
     return { result: 'skipped', reason };
   }
 
-  logger.info(`[SMS_LINE_DNC_ALLOWED] reason=all-lines-exhausted attempted=${lineAttempts} total=${initialTotalLines}`);
-
-  if (listConfig.dncEnabled) {
-    const accountReady = await ensureAccountViewForDnc(page);
-    if (!accountReady) {
-      logger.error('[DNC_MENU_NOT_FOUND] account view not recoverable — skipping DNC for this client');
-      resultReason = 'dnc-nav-failed';
-      logger.info(`[NEXT_ACTION_SHARED_RESULT] client=${clientNum} list="${listName}" lineAttempts=${lineAttempts} composerFound=${composerFound} sent=false dncLogged=false reason=${resultReason}`);
-      logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=dnc-nav-failed`);
-      await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
-      return 'skipped';
-    }
-
-    const dncOk = await logDncActivity(page);
-    if (!dncOk) {
-      logger.warn(`[DNC_LOG_ACTIVITY_FAILED_NONFATAL] client=${clientNum}: Log Activity not found — skipping DNC, continuing run`);
-      resultReason = 'dnc-log-failed';
-      logger.info(`[NEXT_ACTION_SHARED_RESULT] client=${clientNum} list="${listName}" lineAttempts=${lineAttempts} composerFound=${composerFound} sent=false dncLogged=false reason=${resultReason}`);
-      logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=dnc-log-failed`);
-      logger.info('[SMARTLIST_RESTORE_AFTER_DNC_FAILURE_START]');
-      await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
-      logger.info('[SMARTLIST_RESTORE_AFTER_DNC_FAILURE_DONE]');
-      return 'skipped';
-    }
-    dncLogged = true;
-    logger.success(`Client ${clientNum}: DNC activity logged`);
-    resultReason = 'dnc';
-    logger.info(`[NEXT_ACTION_SHARED_DNC] client=${clientNum} list="${listName}"`);
-    logger.info(`[NEXT_ACTION_SHARED_RESULT] client=${clientNum} list="${listName}" lineAttempts=${lineAttempts} composerFound=${composerFound} sent=false dncLogged=${dncLogged} reason=${resultReason}`);
-    logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=dnc reason=all-lines-exhausted`);
-    await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
-    return 'dnc';
-  }
-
-  resultReason = 'skipped-dnc-disabled';
-  logger.warn(`[CLIENT_SKIPPED_NO_AVAILABLE_LINES] client=${clientNum} — all lines exhausted, DNC disabled`);
-  logger.info(`[NEXT_ACTION_SHARED_RESULT] client=${clientNum} list="${listName}" lineAttempts=${lineAttempts} composerFound=${composerFound} sent=false dncLogged=false reason=${resultReason}`);
-  logger.info(`[CLIENT_FINAL_DECISION] client=${clientNum} result=skipped reason=dnc-disabled`);
+  // Neither an empty scan nor a failed premade flow establishes opt-out.
   await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
-  return 'skipped';
+  if (!initialTotalLines) return unverifiedLinesSkip();
+  logger.warn('[SMS_LINE_NO_USABLE_COMPOSER] No verified send path; account left unchanged');
+  return { result: 'skipped', reason: SKIP_REASONS.NO_TEXT_AREA_OR_PREMADE_AVAILABLE };
 }
 
 // Backward-compat alias — runNextActionList previously called this name.
@@ -4939,6 +4625,10 @@ const handleNextActionDncFallback = handleNextActionMultiLineFallback;
 // Sentinel error class — caught by runNextActionList to trigger DNC fallback.
 class DncFallbackNeeded extends Error {
   constructor() { super('DNC_FALLBACK'); this.isDncFallback = true; }
+}
+
+class DraftChangedError extends Error {
+  constructor() { super(SKIP_REASONS.DRAFT_CHANGED); this.isDraftChanged = true; }
 }
 
 // Sentinel error class — send was clicked but delivery unconfirmed.
@@ -4959,49 +4649,20 @@ class BrowserClosedError extends Error {
   constructor() { super('BROWSER_CLOSED'); this.isBrowserClosed = true; }
 }
 
-/**
- * Hard-timebox check for the direct-message textarea.
- *
- * Uses page.$$() on each poll — a synchronous DOM snapshot with no internal
- * Playwright wait — so each iteration costs only a single IPC round-trip.
- * Total timeout: 1500 ms. Poll interval: 150 ms (≤10 polls).
- *
- * Returns the element handle if found.
- * Throws DncFallbackNeeded immediately if not found within the timebox.
- */
+// Bound the direct lookup before trying View Account. Record just the final
+// state, not one event per poll.
 async function findDirectComposer(page, timeoutMs = 10000) {
-  const CANDIDATE_SELECTORS = [
-    'textarea#message-input',
-    'textarea[placeholder="Write a message"]',
-    'textarea[placeholder*="message" i]',
-    'textarea[placeholder*="reply" i]',
-    'textarea',
-    '[contenteditable="true"]',
-    '[role="textbox"]',
-    'input[placeholder*="message" i]',
-    '[data-testid*="message" i]',
-    '[data-testid*="composer" i]',
-    '[class*="message" i] textarea',
-    '[class*="composer" i] textarea',
-  ];
-  const INTERVAL = 200;
-
-  logger.info('Checking for direct-message composer');
   const start = Date.now();
-
-  while (Date.now() - start < timeoutMs) {
-    for (const sel of CANDIDATE_SELECTORS) {
-      try {
-        const els = await page.$$(sel);
-        for (const el of els) {
-          const visible = await el.isVisible().catch(() => false);
-          if (visible) return { handle: el, selector: sel };
-        }
-      } catch { /* stale or detached — continue */ }
+  let field;
+  do {
+    field = await probeComposer(page);
+    if (field.handle) {
+      observe('composer_ready');
+      return field;
     }
-    await page.waitForTimeout(INTERVAL);
-  }
-
+    await page.waitForTimeout(200);
+  } while (Date.now() - start < timeoutMs);
+  observe('composer_' + field.state);
   const elapsed = Date.now() - start;
   logger.warn(`[DIRECT_MESSAGE_COMPOSER_NOT_FOUND_AFTER_STRONG_WAIT] waited ${elapsed}ms — falling back to View Account`);
   throw new DncFallbackNeeded();
@@ -5017,18 +4678,18 @@ async function runNextActionAttemptShared(page, clientNum, listConfig, mode, del
   await textarea.scrollIntoViewIfNeeded();
   await textarea.click();
 
-  await typeDirectMessage(page, listConfig.text);
+  await typeDirectMessage(page, listConfig.text, textarea);
   logger.info(`[DIRECT_MESSAGE_PASTED] len=${listConfig.text?.length ?? 0}`);
 
   const refreshedSendReady = await retrySendReadyAfterComposerRefresh(page, clientNum, listConfig.text, matchedSelector);
   logger.info(`[DIRECT_MESSAGE_SEND_READY_AFTER_REFRESH] client=${clientNum} refreshedSendReady=${refreshedSendReady}`);
 
-  // Poll Send for 2 s. A disabled Send after typing means the line is in a
-  // cooldown / wait-to-send state — throw DncFallbackNeeded so the caller can
+  // A disabled Send alone does not establish a cooldown or opt-out.
+  // Use the existing fallback signal so the caller can
   // try the next available SMS line on this client.
   const sendReady = refreshedSendReady || await pollSendEnabled(page, 2000);
   if (!sendReady) {
-    logger.warn('Send not enabled after typing — line may be blocked by cooldown, triggering SMS line fallback');
+    logger.warn('Send unavailable after typing — checking the account for eligible lines');
     throw new DncFallbackNeeded();
   }
 
@@ -5037,8 +4698,9 @@ async function runNextActionAttemptShared(page, clientNum, listConfig, mode, del
   if (isNavSharedDupe) {
     logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum}: skipping send — last message already matches template`);
     logger.info(`[NEXT_ACTION_SHARED_RESULT] platform=${process.platform} client=${clientNum} result=duplicate-skipped`);
+    return matchingMessageSkip();
   } else {
-    await clickSend(page);
+    await clickSend(page, listConfig.text);
     logger.info('[DIRECT_SEND_CLICKED]');
     const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
     if (confirmed) {
@@ -5071,26 +4733,11 @@ const processNextActionClient = runNextActionAttemptShared;
  * Throws with [POST_DNC_FAILURE_REASON] marker if the textarea cannot be filled.
  */
 async function focusAndFillComposerAfterDnc(page, messageText) {
-  const SELECTOR = '#message-input';
-
-  // ── 1. Wait for visible ──────────────────────────────────────────────────
-  logger.info(`[POST_DNC_COMPOSER_WAIT] waiting for ${SELECTOR} visible (8 s)`);
-  try {
-    await page.waitForSelector(SELECTOR, { state: 'visible', timeout: 8000 });
-  } catch (waitErr) {
-    logger.error(`[POST_DNC_FAILURE_REASON] ${SELECTOR} never became visible: ${waitErr.message}`);
-    throw waitErr;
+  const { handle: textarea, selector: SELECTOR } = await findDirectComposer(page, 8000);
+  if (await textarea.evaluate(el => el.isContentEditable || el.tagName === 'INPUT')) {
+    if (!await refreshComposerInputSignals(page, SELECTOR, messageText)) throw new DncFallbackNeeded();
+    return;
   }
-
-  // ── 2. Fresh handle ──────────────────────────────────────────────────────
-  const textarea = await page.$(SELECTOR);
-  if (!textarea) {
-    const msg = `[POST_DNC_FAILURE_REASON] ${SELECTOR} disappeared after waitForSelector`;
-    logger.error(msg);
-    throw new Error(msg);
-  }
-  logger.info(`[POST_DNC_TEXTAREA_FOUND] ${SELECTOR} handle acquired`);
-
   await textarea.scrollIntoViewIfNeeded();
 
   // ── 3. Focus — three escalating strategies ───────────────────────────────
@@ -5108,12 +4755,10 @@ async function focusAndFillComposerAfterDnc(page, messageText) {
     isFocused = await textarea.evaluate(el => document.activeElement === el);
   }
 
-  // Strategy C: locator force click (ignores pointer-events / overlay)
-  if (!isFocused) {
-    logger.warn('[POST_DNC_TEXTAREA_FOCUSED] strategy B failed — using locator force click');
-    await page.locator(SELECTOR).click({ force: true });
-    await page.waitForTimeout(150);
-    isFocused = await textarea.evaluate(el => document.activeElement === el);
+  // Never force a field under an overlay or write into a stale control.
+  if (!isFocused || await readState(textarea, 'composer') !== 'ready') {
+    observe('composer_disabled');
+    throw new Error('[POST_DNC_FAILURE_REASON] Cannot focus a usable composer');
   }
 
   logger.info(`[POST_DNC_TEXTAREA_FOCUSED] activeElement === ${SELECTOR}: ${isFocused}`);
@@ -5223,9 +4868,10 @@ async function processNextActionClientAfterDnc(page, clientNum, listConfig, mode
   const isPostDncDupe = await checkForDuplicateMessage(page, listConfig.text);
   if (isPostDncDupe) {
     logger.warn(`[DUPLICATE_PROTECTION] client=${clientNum}: skipping send (post-DNC) — last message already matches template`);
+    return matchingMessageSkip();
   } else {
     logger.info('[POST_DNC_SEND_CLICK] clicking Send');
-    await clickSend(page);
+    await clickSend(page, listConfig.text);
     const confirmed = await waitForMessageDeliveryConfirmation(page, 10000);
     if (confirmed) {
       logger.success(`Client ${clientNum}: Message SENT (post-DNC transition)`);
@@ -5236,6 +4882,26 @@ async function processNextActionClientAfterDnc(page, clientNum, listConfig, mode
       throw new UncertainSendError();
     }
   }
+}
+
+async function confirmedEmptySmartList(page) {
+  // An empty DOM, a failed probe, and a spinner are not empty results.
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass) await page.waitForTimeout(300);
+    const empty = await page.evaluate(selectors => {
+      const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+      const tab = document.querySelector(selectors.smartListsTab);
+      if (!visible(tab) || tab.getAttribute('aria-selected') !== 'true' ||
+          document.querySelector(selectors.smartListCard)) return false;
+      const panel = document.getElementById(tab.getAttribute('aria-controls'));
+      if (!visible(panel) || panel.matches('[aria-busy=true]') ||
+          panel.querySelector('[aria-busy=true], [role=progressbar]')) return false;
+      return Array.from(panel.querySelectorAll('[role=status], [data-testid*="empty"], p'))
+        .some(el => visible(el) && /^no (?:matching )?(?:results|accounts|contacts|conversations|clients)(?: found)?[.!]?$/i.test(el.innerText.trim()));
+    }, SELECTORS).catch(() => false);
+    if (!empty) return false;
+  }
+  return true;
 }
 
 /**
@@ -5256,12 +4922,14 @@ async function runNextActionList(page, runConfig, liveStats = null) {
   let consecutiveErrors = 0;
   let lastOutcome = null;
   const maxDisplay = maxClients === Infinity ? '∞' : maxClients;
+  let repeatedScans = 0;
 
   logger.info(`[RUN_START] list="${runConfig.list}" target=${maxDisplay}`);
 
   while (true) {
     if (page.isClosed()) {
       logger.warn('[PAGE_CLOSED_GRACEFUL_STOP] browser was closed by user — stopping run');
+      stats._browserClosed = true;
       break;
     }
 
@@ -5270,6 +4938,14 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       break;
     }
 
+    try {
+      await waitForSessionTransition(page);
+    } catch (err) {
+      if (page.isClosed()) stats._browserClosed = true;
+      else stats._runError = err.runReason || 'smartlist-recovery-failed-before-exhaustion';
+      logger.warn('[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] Cannot verify the current Smart Lists page');
+      break;
+    }
     const cards = await pollForSmartListCards(page, 10000);
 
     logger.info(`[RUN_LOOP] list="${runConfig.list}" client=${stats.processed + 1}/${maxDisplay} cards=${cards.length} sent=${stats.messaged} dnc=${stats.dnc} skip=${stats.skipped} dupSkip=${stats.duplicateSkipped} fail=${stats.failed} consErr=${consecutiveErrors} prevOutcome=${lastOutcome ?? 'none'}`);
@@ -5281,7 +4957,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       try {
         await restoreSmartListsContextIfNeeded(page, runConfig.list);
       } catch (restoreErr) {
-        stats._runError = 'smartlist-recovery-failed-before-exhaustion';
+        stats._runError = restoreErr.runReason || 'smartlist-recovery-failed-before-exhaustion';
         logger.error(
           `[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] could not verify Smart Lists before exhaustion — ${restoreErr.message}`,
           restoreErr,
@@ -5290,7 +4966,12 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       }
       const retryCards = await page.$$(SELECTORS.smartListCard).catch(() => []);
       if (retryCards.length === 0) {
-        logger.info(`[RUN_COMPLETE] no cards remaining — list exhausted after ${stats.processed} clients`);
+        if (await confirmedEmptySmartList(page)) {
+          logger.info('[RUN_LOOP_LIST_EXHAUSTED_CONFIRMED] Smart Lists shows a stable empty state');
+        } else {
+          stats._runError = 'smartlist-exhaustion-unverified';
+          logger.warn('[SMARTLIST_EXHAUSTION_UNVERIFIED] No cards and no confirmed empty state');
+        }
         break;
       }
       logger.info(`[RUN_CARDS_RECOVERED] found ${retryCards.length} card(s) after context restore — continuing`);
@@ -5330,9 +5011,20 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       }
 
       if (selectedIdx < 0) {
-        logger.warn(`[CLIENT_ALL_VISIBLE_ALREADY_PROCESSED] all ${allCards.length} visible cards already seen this run — stopping`);
+        // Cards can change asynchronously. Rescan without reopening any
+        // client or inferring that the entire list has been exhausted.
+        if (++repeatedScans <= 2) {
+          await page.waitForTimeout(500);
+          continue;
+        }
+        const allKnown = cardNames.length > 0 && cardNames.every(Boolean);
+        stats._runError = allKnown ? 'smartlist-visible-already-processed' : 'smartlist-exhaustion-unverified';
+        logger.warn(allKnown
+          ? '[CLIENT_ALL_VISIBLE_ALREADY_PROCESSED] No unseen visible cards after recheck; end of list not confirmed'
+          : '[SMARTLIST_EXHAUSTION_UNVERIFIED] Could not identify all visible cards');
         break;
       }
+      repeatedScans = 0;
 
       cardClientName = cardNames[selectedIdx];
       logger.info(`[CLIENT_CARD_SELECTED] index=${selectedIdx} name="${cardClientName}"`);
@@ -5367,14 +5059,14 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         if (runConfig.everyoneMode === 'next') {
           outcome = await runNextActionEveryoneMode(page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list);
         } else {
-          await runNextActionAttemptShared(page, stats.processed + 1, listConfig, mode, delayProfile);
-          outcome = 'messaged';
+          outcome = await runNextActionAttemptShared(page, stats.processed + 1, listConfig, mode, delayProfile) ?? 'messaged';
         }
       } catch (innerErr) {
-        if (innerErr.isUncertainSend) {
+        if (innerErr.isDraftChanged) {
+          outcome = { result: 'skipped', reason: innerErr.message };
+        } else if (innerErr.isUncertainSend) {
           // Send was clicked but delivery unconfirmed — skip safely, never retry or DNC.
-          outcome = 'skipped';
-          await restoreSmartListsContextIfNeeded(page, runConfig.list);
+          outcome = { result: 'skipped', reason: SKIP_REASONS.SEND_STATE_UNCERTAIN };
         } else if (innerErr.isDncFallback) {
           // ── Fallback: View Account → inspect lines → DNC decision ────────
           outcome = await handleNextActionMultiLineFallback(
@@ -5396,7 +5088,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         runConfig.processedClients?.add(cardClientName);
         logger.info(`[SESSION_CLIENT_REMEMBERED] name="${cardClientName}" outcome=${outcomeResult} reason=${outcomeReason}`);
         if (outcomeResult === 'cooldown-skipped' || outcomeResult === 'skipped') {
-          logger.info(`[SESSION_MEMORY_COOLDOWN_CLIENT_SKIPPED] ${cardClientName} will not be retried this run`);
+          logger.info('[SESSION_SKIP_REMEMBERED] Skipped card will not be retried this run');
         }
       }
 
@@ -5424,6 +5116,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         await restoreSmartListsContextIfNeeded(page, runConfig.list);
       } catch (restoreErr) {
         stats._runError = 'smartlist-recovery-failed-after-outcome';
+        if (restoreErr.runReason) stats._runError = restoreErr.runReason;
         logger.error(
           `[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] client outcome preserved as ${reportOutcome}; stopping before another client — ${restoreErr.message}`,
           restoreErr,
@@ -5438,6 +5131,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       // Browser closed by user — stop cleanly, no error count increment.
       if (!isPageAlive(page) || err.message?.includes('Target page, context or browser has been closed') || err.message?.includes('Target closed')) {
         logger.warn('[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed by user — ending run');
+        stats._browserClosed = true;
         logger.info(`[RUN_STOPPED_PAGE_CLOSED] processed=${stats.processed} sent=${stats.messaged}`);
         break;
       }
@@ -5447,12 +5141,18 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         logger.info(`[SESSION_CLIENT_REMEMBERED] name="${cardClientName}" outcome=error`);
       }
 
-      if (err.isUncertainSend) {
-        // UncertainSendError escaped from handleNextActionMultiLineFallback — safe skip, not a failure.
-        logger.warn(`[UNCERTAIN_SEND_SKIP_CLIENT] client=${stats.processed + 1}: uncertain send in fallback path — skipping safely`);
+      let finalOutcome = 'result=failed';
+      if (err.isUncertainSend || err.isDraftChanged) {
+        // A custom draft changed or UncertainSendError escaped from handleNextActionMultiLineFallback — safe skip, not a failure.
+        if (!err.isDraftChanged) logger.warn(`[UNCERTAIN_SEND_SKIP_CLIENT] client=${stats.processed + 1}: uncertain send in fallback path — skipping safely`);
         await restoreSmartListsContextIfNeeded(page, runConfig.list).catch(() => {});
         stats.processed++;
         stats.skipped++;
+        stats.skipReasons ??= {};
+        const reason = err.isDraftChanged ? SKIP_REASONS.DRAFT_CHANGED : SKIP_REASONS.SEND_STATE_UNCERTAIN;
+        finalOutcome = 'result=skipped reason=' + reason;
+        stats.skipReasons[reason] = (stats.skipReasons[reason] ?? 0) + 1;
+        logger.info(`[RUN_SKIP_REASON] reason=${reason} total=${stats.skipReasons[reason]}`);
         consecutiveErrors = 0;
       } else {
         logger.error(`[RUN_FAIL] nextActionFilter client ${stats.processed + 1} failed`, err);
@@ -5462,7 +5162,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         logger.warn(`[RUN_FAIL] consecutive=${consecutiveErrors} processed=${stats.processed}/${maxDisplay}`);
       }
 
-      logger.info(`[RUN_CLIENT_DONE] processed=${stats.processed}/${maxDisplay} sent=${stats.messaged} dnc=${stats.dnc} skip=${stats.skipped} fail=${stats.failed}`);
+      logger.info(`[RUN_CLIENT_DONE] processed=${stats.processed}/${maxDisplay} ${finalOutcome} sent=${stats.messaged} dnc=${stats.dnc} skip=${stats.skipped} fail=${stats.failed}`);
       await safeWait(page, 400);
     }
   }
@@ -5475,6 +5175,8 @@ module.exports = {
   navigateToSmartList,
   getClientRows,
   waitForStatusListReady,
+  verifyPendingReturn,
+  waitForSessionTransition,
   recover1stAttemptList,
   inspectLines,
   getSmartListCards,

@@ -1,6 +1,6 @@
 import { motion, AnimatePresence } from 'framer-motion';
 import { AlertTriangle, CheckCircle2, LifeBuoy, MessageCircle, MessageSquare, Ban, SkipForward, XCircle, RefreshCw } from 'lucide-react';
-import { runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
+import { runFailed, runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
 import { needsSkipFeedback } from '../lib/skipFeedback.js';
 import SkipFeedbackForm from './SkipFeedbackForm.jsx';
 
@@ -22,15 +22,18 @@ const STAT_CONFIG = [
   { key: 'smsSent',   label: 'Msgs Sent', icon: MessageSquare, color: '#06b6d4' },
   { key: 'skipped',   label: 'Skipped',  icon: SkipForward,   color: '#f59e0b' },
   { key: 'dnc',       label: 'DNC',      icon: Ban,           color: '#64748b' },
-  { key: 'failed',    label: 'Failed',   icon: XCircle,       color: '#ef4444' },
+  { key: 'failed',    label: 'Failed clients', icon: XCircle, color: '#ef4444' },
 ];
 
 export default function CompletionModal({ stats, status, onClose, onSendReport }) {
   const message = getRandomMessage();
-  const hasFailures = status === 'error' || Number(stats?.failed ?? 0) > 0;
-  const needsReview = hasFailures || runNeedsReview(stats);
+  const run = status === 'error' ? { ...stats, status: 'failed' } : stats;
+  const failedRun = runFailed(run);
+  const stopped = status === 'stopped' || ['stopped', 'browser_closed'].includes(run?.status);
+  const hasFailures = status === 'error' || Number(stats?.failed ?? 0) > 0 || failedRun || run?.status === 'completed_with_errors';
+  const needsReview = hasFailures || stopped || runNeedsReview(run);
   const skippedDetails = skipBreakdown(stats);
-  const guidance = runGuidance(stats);
+  const guidance = runGuidance(run);
   const showSkipFeedback = !!stats?.cloudRunId && needsSkipFeedback(stats);
 
   return (
@@ -87,14 +90,19 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             transition={{ delay: 0.3 }}
           >
             <h2 className="text-xl font-bold mb-2" style={{ color: '#f1f5f9' }}>
-              {hasFailures ? 'This run needs review' : showSkipFeedback ? 'Run finished with skipped contacts' : needsReview ? 'This run needs review' : message}
+              {failedRun ? 'Run failed' : stopped ? 'Run stopped' : hasFailures ? 'Client failures'
+                : showSkipFeedback ? 'Run finished with skipped contacts' : needsReview ? 'This run needs review' : message}
             </h2>
-            <p className="text-sm mb-6" style={{ color: '#64748b' }}>
-              {needsReview
-                ? (hasFailures ? 'StatfloBot saved the run details privately so support can investigate.' : 'No messages were sent. Review the skip reasons below before running again.')
-                : showSkipFeedback ? 'Some contacts may be in a Statflo waiting period. The optional question below helps support understand what you saw.'
-                : 'Control center standing by.'}
+            <p className="text-sm leading-relaxed mb-5" style={{ color: '#cbd5e1' }}>
+              {guidance || (showSkipFeedback
+                ? 'Review the reasons below. The optional question helps support understand what you saw.'
+                : 'Control center standing by.')}
             </p>
+            {failedRun && (
+              <p className="text-xs mb-4 text-amber-300">
+                The counts below cover individual clients. A run can fail even when no client failed.
+              </p>
+            )}
           </motion.div>
 
           {/* Stats grid */}
@@ -143,7 +151,6 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
                   <span style={{ color: '#fbbf24' }}>{item.count}</span>
                 </div>
               ))}
-              {guidance && <p className="text-xs mt-2 pt-2" style={{ color: '#94a3b8', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.45 }}>{guidance}</p>}
             </div>
           )}
 
@@ -183,7 +190,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
                   className="w-full py-2 text-xs font-medium"
                   style={{ color: '#64748b' }}
                 >
-                  Not now — start a new run
+                  {failedRun ? 'Not now — back to dashboard' : 'Not now — start a new run'}
                 </button>
               </div>
             ) : !showSkipFeedback ? (

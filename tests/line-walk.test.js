@@ -109,14 +109,10 @@ test('DNC is never logged when a detected line went untried', () => {
   assert.ok(start !== -1);
   const body = SRC.slice(start);
   const guard = body.indexOf('SMS_LINE_INCOMPLETE_NO_DNC');
-  const dncWrite = body.indexOf('await logDncActivity(page)');
-
   assert.ok(guard !== -1, 'the incomplete-attempt guard is missing');
-  assert.ok(dncWrite !== -1, 'expected a DNC write in this engine');
-  assert.ok(
-    guard < dncWrite,
-    'the untried-line guard must run BEFORE logDncActivity — otherwise a client with an eligible line can be marked Do Not Contact',
-  );
+  assert.doesNotMatch(SRC, /await logDncActivity\(|safeClick\(page, SELECTORS\.activityConfirmButton/,
+    'no SMS UI observation establishes consent for a new all-channel DNC');
+  assert.match(body, /if \(!initialTotalLines\) return unverifiedLinesSkip\(\)/);
 
   // The guard counts lines actually OPENED, not lines merely selected — a click
   // that threw on a stale handle used to count, which let two failed clicks

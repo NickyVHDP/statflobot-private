@@ -15,6 +15,7 @@ const web = pathToFileURL(path.join(root, 'monetization/web') + path.sep).href;
 register('data:text/javascript,' + encodeURIComponent(`
   const WEB = ${JSON.stringify(web)};
   const stubs = {
+    '@/lib/admin': 'export const isAdminEmail = () => true;',
     'next/server': 'export class NextRequest {} export class NextResponse { static json(body, init) { return { status: init?.status ?? 200, json: async () => body }; } }',
     '@/lib/supabase/server': 'export const getAuthUser = () => globalThis.__reportTest.user; export const createServiceClient = () => globalThis.__reportTest.client;',
   };
@@ -58,6 +59,7 @@ test('raw log entries and serialization fallbacks record the injected runtime ve
       if (name === 'fs') return { mkdirSync() {}, appendFileSync(_file, text) { writes.push(JSON.parse(text)); } };
       if (name === './config') return { logsDir: '/tmp/unit-test-only' };
       if (name === './run-version') return { normalizeAppVersion };
+      if (name === './diagnostic-privacy') return require('../src/diagnostic-privacy');
       return require(name);
     },
     process: { env: { STATFLOBOT_APP_VERSION: '1.5.85' } },
@@ -99,6 +101,7 @@ test('the local report endpoint prefers the server runtime and never relabels an
     vm.runInNewContext(route, {
       app: { post(_path, fn) { handler = fn; } },
       normalizeAppVersion, readRunVersion,
+      redactDiagnosticText: require('../src/diagnostic-privacy').redactDiagnosticText,
       state: { lastRunStatus: 'failed' },
       resolveLatestFailedLog: () => ({ content: logContent, file: 'run-test.log', available: true, reason: null }),
       tailLog: text => ({ text, truncated: false }),
@@ -173,6 +176,27 @@ async function submit(t, body = {}, runs = []) {
 }
 
 const runId = '11111111-2222-4333-8444-555555555555';
+
+test('legacy callback credentials never reach support mail or reports, new uploads or history reads', async t => {
+  const sensitive = 'cachedUrl=[.../callback?code=FAKE_CODE&state=FAKE_STATE#id_token=FAKE_TOKEN]';
+  const raw = sensitive + '\n[WARN] [SMS_LINE_CLICK_ERROR] line=3';
+  const state = await submit(t, {
+    historyRunId: runId, botErrorSummary: sensitive, description: 'Account page stuck\n' + sensitive,
+  }, [{
+    id: runId, user_id: 'reporter', created_at: new Date().toISOString(), raw_log_sanitized: raw,
+  }]);
+  assert.doesNotMatch(JSON.stringify([state.emails, state.support_reports]), /FAKE_/);
+  assert.match(state.emails[0].html, /SMS_LINE_CLICK_ERROR/);
+  const { GET, POST } = await import(web + 'app/api/runs/route.ts');
+  const history = await (await GET({})).json();
+  assert.match(history.runs[0].raw_log_sanitized, /SMS_LINE_CLICK_ERROR/);
+  assert.doesNotMatch(JSON.stringify(history), /FAKE_/);
+  assert.equal(state.bot_runs[0].raw_log_sanitized, raw, 'reading history must not rewrite stored records');
+  const response = await POST({ headers: new Headers(), json: async () => ({ status: 'stopped', raw_log_sanitized: raw }) });
+  assert.equal(response.status, 200);
+  assert.match(state.bot_runs[1].raw_log_sanitized, /SMS_LINE_CLICK_ERROR/);
+  assert.doesNotMatch(JSON.stringify(state.bot_runs[1]), /FAKE_/);
+});
 
 test('an older history run retains its version after the app has updated', async t => {
   const state = await submit(t, { historyRunId: runId }, [{

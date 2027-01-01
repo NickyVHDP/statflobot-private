@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Check, Copy, Download, History, LifeBuoy, Loader2, RefreshCw, Send, SkipForward } from 'lucide-react';
 import { getAccessToken } from '../lib/cloudApi.js';
-import { runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
+import { runFailed, runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
 import RunFollowupThread from '../components/RunFollowupThread.jsx';
 
 const STATUS = {
   completed: { label: 'Complete', color: '#86efac', bg: 'rgba(34,197,94,0.10)' },
-  completed_with_errors: { label: 'Completed with errors', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
+  completed_with_errors: { label: 'Client errors', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
   completed_no_sends: { label: 'Needs review', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
-  failed: { label: 'Failed', color: '#f87171', bg: 'rgba(248,113,113,0.10)' },
-  error: { label: 'Error', color: '#f87171', bg: 'rgba(248,113,113,0.10)' },
+  failed: { label: 'Run failed', color: '#f87171', bg: 'rgba(248,113,113,0.10)' },
   stopped: { label: 'Stopped', color: '#94a3b8', bg: 'rgba(148,163,184,0.10)' },
   browser_closed: { label: 'Browser closed', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
   recorded: { label: 'Recorded', color: '#94a3b8', bg: 'rgba(148,163,184,0.10)' },
 };
+
+function historyStatus(run) {
+  if (runFailed(run)) return STATUS.failed;
+  if (run.status === 'completed' && runNeedsReview(run)) {
+    return Number(run.failed_count) > 0 ? STATUS.completed_with_errors : STATUS.completed_no_sends;
+  }
+  return STATUS[run.status] || STATUS.recorded;
+}
 
 function formatDate(value) {
   if (!value) return 'Unknown date';
@@ -29,7 +36,7 @@ function buildSummary(run) {
     `List: ${run.list_name || 'Unknown'}`,
     `Mode: ${run.mode || 'Unknown'}`,
     `Status: ${run.status}`,
-    `Sent: ${run.sent_count}  Skipped: ${run.skipped_count}  Failed: ${run.failed_count}`,
+    `Clients reached: ${run.sent_count}  Skipped (incl. DNC): ${run.skipped_count}  Failed clients: ${run.failed_count}`,
     run.app_version ? `App version: ${run.app_version}` : '',
     run.platform ? `Platform: ${run.platform}` : '',
     '',
@@ -64,7 +71,6 @@ function SummaryCard({ Icon, label, value, color }) {
 
 function SkipDetails({ run }) {
   const items = skipBreakdown(run);
-  const guidance = runGuidance(run);
   if (Number(run?.skipped_count || 0) === 0 && items.length === 0) return null;
   return (
     <div className="rounded-lg p-3 mb-3" style={{ background: 'rgba(245,158,11,0.07)', border: '1px solid rgba(245,158,11,0.18)' }}>
@@ -81,7 +87,6 @@ function SkipDetails({ run }) {
       ) : (
         <p className="text-xs" style={{ color: '#94a3b8' }}>Breakdown unavailable for this older run.</p>
       )}
-      {guidance && <p className="text-xs mt-3 pt-2" style={{ color: '#cbd5e1', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.5 }}>{guidance}</p>}
     </div>
   );
 }
@@ -126,8 +131,10 @@ export default function RunHistoryScreen({ isAdmin = false }) {
     acc.sent += Number(run.sent_count) || 0;
     acc.skipped += Number(run.skipped_count) || 0;
     acc.failed += Number(run.failed_count) || 0;
+    if (runFailed(run)) acc.failedRuns++;
     return acc;
-  }, { sent: 0, skipped: 0, failed: 0 }), [runs]);
+  }, { sent: 0, skipped: 0, failed: 0, failedRuns: 0 }), [runs]);
+  const guidance = selected && runGuidance(selected);
 
   async function copyRun(run) {
     await navigator.clipboard.writeText(buildSummary(run)).catch(() => {});
@@ -183,11 +190,12 @@ export default function RunHistoryScreen({ isAdmin = false }) {
         </button>
       </div>
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-6">
         <SummaryCard Icon={History} label="Runs" value={totalCount} color="#818cf8" />
-        <SummaryCard Icon={Send} label={truncated ? 'Messages sent (shown)' : 'Messages sent'} value={totals.sent} color="#86efac" />
-        <SummaryCard Icon={SkipForward} label={truncated ? 'Skipped (shown)' : 'Skipped'} value={totals.skipped} color="#fbbf24" />
-        <SummaryCard Icon={AlertCircle} label={truncated ? 'Failed (shown)' : 'Failed'} value={totals.failed} color={totals.failed ? '#f87171' : '#64748b'} />
+        <SummaryCard Icon={AlertCircle} label={truncated ? 'Failed runs (shown)' : 'Failed runs'} value={totals.failedRuns} color={totals.failedRuns ? '#f87171' : '#64748b'} />
+        <SummaryCard Icon={Send} label={truncated ? 'Clients reached (shown)' : 'Clients reached'} value={totals.sent} color="#86efac" />
+        <SummaryCard Icon={SkipForward} label={truncated ? 'Skipped incl. DNC (shown)' : 'Skipped incl. DNC'} value={totals.skipped} color="#fbbf24" />
+        <SummaryCard Icon={AlertCircle} label={truncated ? 'Failed clients (shown)' : 'Failed clients'} value={totals.failed} color={totals.failed ? '#f87171' : '#64748b'} />
       </div>
 
       {error && (
@@ -216,9 +224,7 @@ export default function RunHistoryScreen({ isAdmin = false }) {
                 <p className="text-xs" style={{ color: '#3d4152' }}>New run summaries appear here automatically.</p>
               </div>
             ) : runs.map(run => {
-              const status = runNeedsReview(run) && Number(run.failed_count || 0) === 0
-                ? STATUS.completed_no_sends
-                : (STATUS[run.status] || STATUS.recorded);
+              const status = historyStatus(run);
               const active = selected?.id === run.id;
               return (
                 <button
@@ -234,10 +240,10 @@ export default function RunHistoryScreen({ isAdmin = false }) {
                     </div>
                     <span className="text-[11px] px-2 py-0.5 rounded-full whitespace-nowrap" style={{ color: status.color, background: status.bg }}>{status.label}</span>
                   </div>
-                  <div className="flex gap-4 text-xs" style={{ color: '#64748b' }}>
-                    <span style={{ color: '#86efac' }}>{run.sent_count} sent</span>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs" style={{ color: '#94a3b8' }}>
+                    <span style={{ color: '#86efac' }}>{run.sent_count} reached</span>
                     <span>{run.skipped_count} skipped</span>
-                    <span style={{ color: run.failed_count ? '#f87171' : '#64748b' }}>{run.failed_count} failed</span>
+                    <span style={{ color: run.failed_count ? '#f87171' : '#94a3b8' }}>{run.failed_count} failed clients</span>
                   </div>
                 </button>
               );
@@ -273,10 +279,14 @@ export default function RunHistoryScreen({ isAdmin = false }) {
               </div>
             ) : (
               <>
+                <div className="mb-4">
+                  <p className="text-sm font-semibold" style={{ color: historyStatus(selected).color }}>{historyStatus(selected).label}</p>
+                  {guidance && <p className="mt-1 text-xs leading-relaxed text-slate-300">{guidance}</p>}
+                </div>
                 <div className="grid grid-cols-3 gap-2 mb-4">
-                  <SummaryCard Icon={Send} label="Sent" value={selected.sent_count} color="#86efac" />
-                  <SummaryCard Icon={SkipForward} label="Skipped" value={selected.skipped_count} color="#fbbf24" />
-                  <SummaryCard Icon={AlertCircle} label="Failed" value={selected.failed_count} color={selected.failed_count ? '#f87171' : '#64748b'} />
+                  <SummaryCard Icon={Send} label="Reached" value={selected.sent_count} color="#86efac" />
+                  <SummaryCard Icon={SkipForward} label="Skipped incl. DNC" value={selected.skipped_count} color="#fbbf24" />
+                  <SummaryCard Icon={AlertCircle} label="Failed clients" value={selected.failed_count} color={selected.failed_count ? '#f87171' : '#64748b'} />
                 </div>
                 <div className="text-xs mb-3 flex flex-wrap gap-x-4 gap-y-1" style={{ color: '#64748b' }}>
                   {selected.app_version && <span>App {selected.app_version}</span>}

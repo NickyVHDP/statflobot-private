@@ -70,11 +70,9 @@ test('runtime still tries the next phone line and refuses unsafe DNC writes', ()
   assert.match(statfloSource, /SMS_LINE_COOLDOWN_SKIP_NO_DNC/);
   assert.match(statfloSource, /SMS_LINE_UNCERTAIN_SKIP_NO_DNC/);
   assert.match(statfloSource, /CLIENT_SKIPPED_SEND_STATE_UNCERTAIN_NO_DNC/);
-  assert.match(statfloSource, /SMS_LINE_DNC_ALLOWED/);
   assert.match(statfloSource, /enteredKeys\.size < initialTotalLines \|\| lineIdentityAmbiguous/);
-  const uncertainGuard = statfloSource.indexOf('if (uncertainBlockedCount > 0)');
-  const dncPermission = statfloSource.indexOf("logger.info(`[SMS_LINE_DNC_ALLOWED]", uncertainGuard);
-  assert.ok(uncertainGuard > -1 && dncPermission > uncertainGuard, 'uncertain Send state must be refused before DNC permission');
+  assert.match(statfloSource, /DNC_WITHHELD_UNVERIFIED/);
+  assert.doesNotMatch(statfloSource, /SMS_LINE_DNC_ALLOWED|await logDncActivity\(/);
 });
 
 test('owner review distinguishes all-skipped runs and shows the reason breakdown', () => {

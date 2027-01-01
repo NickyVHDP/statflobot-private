@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
 import { isAdminEmail } from '@/lib/admin';
+import { redactDiagnosticText, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
 
 // Max length for the sanitized log field (matches the reporter's MAX_LOG_CHARS)
 const MAX_LOG_BYTES = 10_000;
@@ -54,7 +55,11 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Failed to load run history' }, { status: 500 });
   }
 
-  const runs = data ?? [];
+  const runs = (data ?? []).map((run: { raw_log_sanitized?: string | null }) =>
+    run.raw_log_sanitized
+      ? { ...run, raw_log_sanitized: sanitizeSupportDiagnosticText(run.raw_log_sanitized) }
+      : run
+  );
   return NextResponse.json({
     ok: true,
     retentionDays: HISTORY_DAYS,
@@ -105,8 +110,8 @@ export async function POST(req: NextRequest) {
 
   const { data: saved, error } = await svc.from('bot_runs').insert({
     user_id:           user.id,
-    list_name:         list_name  ? String(list_name).slice(0, 200)  : null,
-    mode:              mode       ? String(mode).slice(0, 50)        : null,
+    list_name:         list_name  ? redactDiagnosticText(list_name).slice(0, 200)  : null,
+    mode:              mode       ? redactDiagnosticText(mode).slice(0, 50)        : null,
     status:            normalizedStatus,
     sent_count:        Math.max(0, Number(sent_count)    || 0),
     skipped_count:     Math.max(0, Number(skipped_count) || 0),
@@ -115,13 +120,13 @@ export async function POST(req: NextRequest) {
     duplicate_skipped_count: Math.max(0, Number(duplicate_skipped_count) || 0),
     skip_reasons:      normalizeSkipReasons(skip_reasons),
     raw_log_sanitized: raw_log_sanitized
-      ? String(raw_log_sanitized).slice(0, MAX_LOG_BYTES)
+      ? sanitizeSupportDiagnosticText(raw_log_sanitized).slice(0, MAX_LOG_BYTES)
       : null,
     // Current desktop builds send the version Electron is actually running.
     // Keep the body fallback only for historical clients that predate the
     // runtime-version header; never let it override a valid runtime value.
-    app_version: runtimeVersion || (app_version ? String(app_version).slice(0, 50) : null),
-    platform:    platform    ? String(platform).slice(0, 50)    : null,
+    app_version: runtimeVersion || (app_version ? redactDiagnosticText(app_version).slice(0, 50) : null),
+    platform:    platform    ? redactDiagnosticText(platform).slice(0, 50)    : null,
   }).select('id').single();
 
   if (error) {
@@ -129,6 +134,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Failed to save run' }, { status: 500 });
   }
 
-  console.log(`[api/runs] saved userId=${user.id} status=${String(status).slice(0, 50)} sent=${Number(sent_count) || 0}`);
+  console.log(`[api/runs] saved userId=${user.id} status=${normalizedStatus} sent=${Number(sent_count) || 0}`);
   return NextResponse.json({ ok: true, runId: saved?.id ?? null });
 }

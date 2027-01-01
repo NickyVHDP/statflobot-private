@@ -25,6 +25,7 @@ const config      = require('./config');
 const logger      = require('./logger');
 const session     = require('./session');
 const statflo     = require('./statflo');
+const selectors   = require('./selectors');
 const identity    = require('./identity');
 const runReporter = require('./run-reporter');
 const { normalizeClientOutcome } = require('./runOutcome');
@@ -41,7 +42,7 @@ function fatalReportStats() {
     messaged: 0,
     dnc: 0,
     skipped: 0,
-    failed: 1,
+    failed: 0,
   };
 }
 
@@ -49,8 +50,9 @@ process.on('uncaughtException', async (err) => {
   if (fatalExitInProgress) return;
   fatalExitInProgress = true;
   logger.error(`[UNCAUGHT_EXCEPTION] ${err.stack || err.message || err}`);
+  logger.info('[RUN_RESULT] status=failed reason=uncaught-exception');
   await runReporter.report(
-    { ...fatalReportStats(), failed: Math.max(1, fatalReportStats().failed ?? 0) },
+    fatalReportStats(),
     { logFilePath: logger.logFile, status: 'failed' }
   ).catch(() => {});
   process.exit(1);
@@ -524,6 +526,20 @@ async function main() {
         break;
       }
 
+      try {
+        if (await statflo.verifyPendingReturn(page, runConfig.list) === 'empty') {
+          logger.info('[RUN_LOOP_LIST_EXHAUSTED_CONFIRMED] filtered list shows an explicit empty state');
+          break;
+        }
+      } catch (err) {
+        if (page.isClosed()) browserClosed = true;
+        else {
+          stats._runError = err.runReason || 'statuslist-recovery-failed-after-outcome';
+          logger.error('[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] Could not verify the filtered list after a client; prior outcomes preserved');
+        }
+        break;
+      }
+
       let rows = await statflo.getClientRows(page).catch(() => []);
       logger.info(`[RUN_LOOP] list="${runConfig.list}" iter=${stats.processed + 1}/${maxDisplay} clientIdx=${clientIndex} visible=${rows.length} sent=${stats.messaged} dnc=${stats.dnc} skip=${stats.skipped} dupSkip=${stats.duplicateSkipped} fail=${stats.failed} consErr=${consecutiveErrors}`);
       logger.info(`[RUN_LOOP_VISIBLE_COUNT] visible=${rows.length} clientIdx=${clientIndex}`);
@@ -554,7 +570,7 @@ async function main() {
           } else {
             // Preserve all existing customer counts. A navigation failure is
             // an interrupted run, not proof that the remaining list is empty.
-            stats._runError = 'statuslist-recovery-failed-before-exhaustion';
+            stats._runError = recoveryErr.runReason || 'statuslist-recovery-failed-before-exhaustion';
             logger.error(`[RUN_ABORT_NAVIGATION_RECOVERY_FAILED] 1st Attempt list recovery failed; prior outcomes preserved — ${recoveryErr.message}`);
           }
           break;
@@ -564,7 +580,13 @@ async function main() {
       }
 
       if (clientIndex >= rows.length) {
-        logger.info(`[RUN_LOOP_LIST_EXHAUSTED_CONFIRMED] clientIdx=${clientIndex} >= visible=${rows.length} — list exhausted`);
+        const next = await page.$(selectors.paginationNext).catch(() => null);
+        if (next && await next.isVisible().catch(() => false)) {
+          stats._runError = 'smartlist-exhaustion-unverified';
+          logger.warn('[SMARTLIST_EXHAUSTION_UNVERIFIED] Reached the visible rows but another page may exist');
+          break;
+        }
+        logger.info(`[RUN_VISIBLE_ROWS_PROCESSED] clientIdx=${clientIndex} visible=${rows.length} — reached the end of the visible rows`);
         break;
       }
 
@@ -642,9 +664,7 @@ async function main() {
   }
 
   // ── Summary ──────────────────────────────────────────────────────────────
-  logger.summary(stats);
-
-  // ── Upload sanitized run summary (fire-and-forget, never blocks) ─────────
+  // A failed return to the list is a run failure, not a failed customer.
   const allFailed = !stats._browserClosed &&
     stats.processed > 0 &&
     stats.messaged === 0 &&
@@ -662,6 +682,8 @@ async function main() {
     : stats.failed > 0 ? 'completed_with_errors'
     : stats.messaged === 0 && (stats.skipped + stats.dnc) > 0 ? 'completed_no_sends'
     : 'completed';
+  logger.info(`[RUN_RESULT] status=${runStatus} reason=${stats._runError ?? 'none'}`);
+  logger.summary(stats, runStatus);
   await runReporter.report(stats, { logFilePath: logger.logFile, status: runStatus });
 
   await session.closeBrowser();
@@ -674,6 +696,7 @@ async function main() {
 main().catch(async err => {
   if (err instanceof session.LoginCancelledError || err.name === 'LoginCancelledError') {
     logger.info('[LOGIN_CANCELLED_BY_USER] browser closed by user — exiting cleanly');
+    logger.info('[RUN_RESULT] status=stopped reason=none');
     await Promise.allSettled([
       session.closeBrowser(),
       runReporter.report(
@@ -684,10 +707,11 @@ main().catch(async err => {
     process.exit(0);
   }
   logger.error(`[BOOT_FATAL] ${err.stack || err.message || err}`);
+  logger.info(`[RUN_RESULT] status=failed reason=${err.runReason ?? 'run-interrupted'}`);
   await Promise.allSettled([
     session.closeBrowser(),
     runReporter.report(
-      { ...fatalReportStats(), failed: Math.max(1, fatalReportStats().failed ?? 0) },
+      fatalReportStats(),
       { logFilePath: logger.logFile, status: 'failed' }
     ),
   ]);

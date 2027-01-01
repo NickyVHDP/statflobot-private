@@ -23,7 +23,10 @@ function fixture(options = {}) {
     .map(level => [level, message => logs.push(String(message))]));
   class FixtureDate extends Date { static now() { return now; } }
   const config = {
-    lists: { '1st Attempt': { navMode: 'statusFilter', statusValue: '1', dncEnabled: true } },
+    lists: {
+      '1st Attempt': { navMode: 'statusFilter', statusValue: '1', dncEnabled: true },
+      '2nd Attempt': { navMode: 'nextActionFilter' },
+    },
     accountsUrl: 'https://example.invalid/accounts', defaultTimeout: 600, maxRetries: 1,
   };
   const module = { exports: {} };
@@ -64,18 +67,24 @@ function fixture(options = {}) {
       if (state.profile && selector === SELECTORS.accountDetailsButton) return { isVisible: async () => true };
       return null;
     },
-    $$: async selector => selector === SELECTORS.smsButton ? (state.smsButtons || []) : [],
+    $$: async selector => selector === SELECTORS.smsButton ? (state.smsButtons || []) :
+      selector === SELECTORS.smartListCard ? (state.cards || []) : [],
     locator: () => ({ count: async () => 1, nth: () => client }),
     evaluate: async (fn, ...args) => {
       assert.ok(args.length <= 1, 'standard Playwright evaluate accepts only one serialized argument');
       // Execute the actual DOM predicate against several distinct page states.
       const document = {
+        readyState: 'complete',
         querySelector: selector => {
           if (selector === SELECTORS.statusDropdown) return state.filter ? node('', { value: state.value }) : null;
           if (selector === SELECTORS.statusFilterApplyButton) return state.apply ? node() : null;
           return null;
         },
         querySelectorAll: selector => {
+          if (selector === SELECTORS.statusDropdown && state.filter) return [node('', {
+            matches: () => false, closest: () => null, options: [{ value: '1', matches: () => false }],
+          })];
+          if (selector.includes('input[type="password"]') && state.signin) return [node()];
           if (selector === SELECTORS.clientNameLink) return state.rows ? [node()] : [];
           if (selector === '.dataTables_processing, .dt-processing') return state.processing ? [node()] : [];
           if (selector === 'table td.dataTables_empty, table td.dt-empty') return state.empty ? [node('No matching records found')] : [];
@@ -83,7 +92,7 @@ function fixture(options = {}) {
         },
       };
       return vm.runInNewContext(`(${fn.toString()})(...args)`, {
-        document, args, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+        location: new URL(state.location?.(now) || config.accountsUrl), document, args, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
       });
     },
   };
@@ -164,13 +173,67 @@ for (const [name, disabled, hasActiveSms] of [
 ]) {
   test(`existing classification for ${name} is preserved`, async () => {
     const f = fixture({ smsButtons: [{ evaluate: async fn => fn({
-      disabled, getAttribute: () => null, classList: { contains: () => false },
+      disabled, isConnected: true, getBoundingClientRect: () => ({ width: 20, height: 20 }),
+      matches: () => false, closest: () => null, ownerDocument: { defaultView: {
+        getComputedStyle: () => ({ visibility: 'visible', opacity: '1' }),
+      } },
     }) }] });
     const result = await f.statflo.inspectLines(f.page);
     assert.equal(result.hasActiveSms, hasActiveSms);
     assert.equal(result.profileReady, true);
   });
 }
+
+test('a live callback is allowed to settle; a stale callback alone is not logout', async () => {
+  const f = fixture({ filter: false, location: now =>
+    now < 750 ? 'https://example.invalid/accounts#state=test&code=fixture' : 'https://example.invalid/accounts' });
+  await f.statflo.waitForSessionTransition(f.page, 1500);
+  assert.ok(f.logs.some(msg => msg.includes('session_transition')));
+  assert.ok(!f.logs.some(msg => msg.includes('code=') || msg.includes('sign_in_required')));
+  f.state.filter = true;
+  f.state.location = () => 'https://example.invalid/accounts#session_state=fixture';
+  await f.statflo.waitForSessionTransition(f.page, 1500);
+  assert.deepEqual(f.actions, []);
+});
+
+test('sign-in and an unsettled callback stop without clicks, credentials, or automatic login', async () => {
+  for (const signin of [true, false]) {
+    const f = fixture({ signin, filter: false, location: () => 'https://example.invalid/accounts#code=fixture' });
+    await assert.rejects(f.statflo.navigateToSmartList(f.page, '1st Attempt'), {
+      runReason: signin ? 'statflo-sign-in-required' : 'statflo-transition-unresolved',
+    });
+    assert.deepEqual(f.actions, []);
+    assert.ok(!f.logs.some(msg => msg.includes('code=')));
+  }
+});
+
+test('skip followed by login leaves the skip intact and stops before opening another row', async () => {
+  const f = fixture({ signin: true });
+  const result = await f.statflo.processClient(f.page, 0, {
+    list: '1st Attempt', mode: 'live', delayProfile: 'safe', processedClients: new Set(),
+  });
+  assert.equal(result.result, 'skipped');
+  await assert.rejects(f.statflo.verifyPendingReturn(f.page, '1st Attempt'), {
+    runReason: 'statflo-sign-in-required',
+  });
+  assert.deepEqual(f.actions, ['open-client']);
+});
+
+test('seven already-seen cards are rechecked but not reopened or called an exhausted list', async () => {
+  const names = Array.from({ length: 7 }, (_, n) => 'fixture' + n);
+  let reads = 0;
+  const f = fixture({ cards: names.map(name => ({
+    textContent: async () => { reads++; return name; },
+    click: async () => { throw new Error('must not reopen'); },
+  })) });
+  const previous = { processed: 121, skipped: 115, messaged: 6, dnc: 0, duplicateSkipped: 0, failed: 0 };
+  const stats = await f.statflo.runNextActionList(f.page, {
+    list: '2nd Attempt', mode: 'live', maxClients: Infinity, processedClients: new Set(names),
+  }, { ...previous });
+  assert.equal(reads, 21);
+  assert.deepEqual(stats, { ...previous, _runError: 'smartlist-visible-already-processed' });
+  assert.ok(!f.logs.some(msg => msg.includes('RUN_COMPLETE')));
+});
 
 // Execute the real first-attempt recovery branch. Importing main.js itself
 // would start the app, so isolate only the existing loop's row-recovery block.

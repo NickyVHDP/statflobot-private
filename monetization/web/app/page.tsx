@@ -1,10 +1,12 @@
 import { getPricingWindow } from '@/lib/pricing';
+import { getReferralRewardTiers, REFERRAL_REWARD_CAP_PERCENT } from '@/lib/referrals';
+import { formatCents } from '@/lib/referralAutoPayoutPolicy';
 import PricingCard from '@/components/PricingCard';
 import EarlyBirdSpots from '@/components/EarlyBirdSpots';
 import SiteNav from '@/components/SiteNav';
 import FeatureCarousel from '@/components/FeatureCarousel';
 import Image from 'next/image';
-import { Zap, ChevronDown, MousePointerClick, MonitorDot, FileText, Gift, TrendingUp, ShieldCheck } from 'lucide-react';
+import { Zap, ChevronDown, MousePointerClick, MonitorDot, FileText, Gift, ArrowRight } from 'lucide-react';
 
 export const dynamic = 'force-dynamic';
 
@@ -15,6 +17,7 @@ export default async function LandingPage({
 }) {
   const resolvedSearchParams = await searchParams;
   const pricing = await getPricingWindow();
+  const rewardTiers = getReferralRewardTiers(pricing.lifetime_plan_code);
   const canceledCheckout = resolvedSearchParams.checkout === 'canceled';
 
   return (
@@ -64,6 +67,9 @@ export default async function LandingPage({
               See How It Works
             </a>
           </div>
+          <a href="#referrals" className="inline-flex items-center gap-2 mt-6 text-sm font-medium text-violet-300 hover:text-white">
+            <Gift size={16} aria-hidden /> See Lifetime referral rates <ArrowRight size={15} aria-hidden />
+          </a>
         </section>
 
         {/* ── Product Preview ───────────────────────────────────────────────── */}
@@ -183,42 +189,55 @@ export default async function LandingPage({
         </section>
 
         {/* ── Lifetime Referral Rewards ───────────────────────────────────── */}
-        <section id="referrals" className="max-w-6xl mx-auto px-6 pb-28">
+        <section id="referrals" aria-labelledby="referrals-heading" className="max-w-6xl mx-auto px-6 pb-28 scroll-mt-24">
           <div
-            className="rounded-3xl border overflow-hidden relative"
+            className="rounded-3xl border p-6 sm:p-10 grid lg:grid-cols-2 gap-8 lg:gap-12 items-center"
             style={{ background: 'linear-gradient(145deg, rgba(76,29,149,0.20), rgba(15,12,28,0.72))', borderColor: 'rgba(124,58,237,0.28)' }}
           >
-            <div className="px-6 sm:px-10 py-10 sm:py-12">
-              <div className="max-w-2xl mb-8">
-                <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-widest mb-3" style={{ color: '#a78bfa' }}><Gift size={14} /> Lifetime Referral Rewards</div>
-                <h2 className="text-3xl font-bold text-white mb-3">Share StatfloBot. Unlock higher rewards.</h2>
-                <p className="text-sm sm:text-base leading-relaxed" style={{ color: '#94a3b8' }}>
-                  Referral Rewards are completely optional. Lifetime members who know another rep who could benefit can share a private code, earn eligible rewards, and follow them from checkout through the 30-day hold and automatic bank deposit. Referrals are never required to keep Lifetime access or features.
+            <div>
+              <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest mb-3 text-violet-300">
+                <Gift size={16} aria-hidden /> Lifetime Referral Rewards
+              </p>
+              <h2 id="referrals-heading" className="text-3xl font-bold text-white mb-3">Know a rep who could use StatfloBot?</h2>
+              <p className="text-sm leading-relaxed text-slate-300">
+                Lifetime members can earn a reward when a new customer buys Lifetime. Sharing is completely optional.
+                Referrals are never required to keep Lifetime access or features.
+              </p>
+              <ol className="mt-5 space-y-3 list-decimal pl-5 text-sm leading-relaxed text-slate-300 marker:text-violet-300">
+                <li><strong className="text-white">Share your link or code.</strong> Find it in Account → Referral Rewards in the app or on your web dashboard.</li>
+                <li><strong className="text-white">They apply the code before checkout.</strong> Their first paid plan must be Lifetime. Previous Monthly or Lifetime buyers and self-referrals don’t qualify. The code doesn’t discount their price.</li>
+                <li><strong className="text-white">Track rewards privately.</strong> See your exact active rate and next milestone, then follow each reward through the 30-day hold and automatic bank deposit checks. Buyer details stay private.</li>
+              </ol>
+            </div>
+            <div>
+              <div className="rounded-2xl border border-violet-400/20 bg-black/20 p-5 sm:p-6">
+                <h3 className="text-lg font-semibold text-white">Current reward rates</h3>
+                <p className="mt-1 text-sm text-violet-300">{pricing.lifetime_plan_name} · {formatCents(pricing.lifetime_price_cents)}</p>
+                <dl className="my-4 divide-y divide-white/10">
+                  {rewardTiers.map(tier => (
+                    <div key={tier.min} className="flex flex-wrap items-center justify-between gap-2 py-3">
+                      <dt className="text-sm text-slate-300">Qualified referrals {Number.isFinite(tier.max) ? `${tier.min}–${tier.max}` : `${tier.min}+`}</dt>
+                      <dd className="text-xl font-bold tabular-nums text-white">{formatCents(tier.cents)} <span className="text-xs font-normal text-slate-400">each</span></dd>
+                    </div>
+                  ))}
+                </dl>
+                <p className="text-xs leading-relaxed text-slate-400">
+                  Each reward is capped at {REFERRAL_REWARD_CAP_PERCENT}% of the net product price. Earlier rewards keep their original amounts, including those earned at early-adopter rates. Refunds and chargebacks reverse rewards and reduce your qualified count.
+                </p>
+                <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  Deposits require a connected bank, the minimum available balance, program funds and approval checks. The end of the hold is not a deposit date.
                 </p>
               </div>
-              <div className="grid md:grid-cols-3 gap-3">
-                {[
-                  { icon: <Gift size={17} />, title: 'Your own private code', body: 'Copy it from Account → Referral Rewards and share it directly with another rep.' },
-                  { icon: <TrendingUp size={17} />, title: 'Progressive reward tiers', body: 'Qualified referrals unlock higher per-referral rewards. Your Rewards Hub always shows the exact active rate and next milestone.' },
-                  { icon: <ShieldCheck size={17} />, title: 'Clear and protected', body: 'Track applied, clearing, eligible, in-transit, paid, or reversed status. Eligible rewards are automatically deposited after the hold when all safety checks pass.' },
-                ].map(({ icon, title, body }) => (
-                  <div key={title} className="rounded-2xl p-5 border" style={{ background: 'rgba(10,10,15,0.55)', borderColor: 'rgba(124,58,237,0.18)' }}>
-                    <div className="w-9 h-9 rounded-xl flex items-center justify-center mb-4" style={{ color: '#c4b5fd', background: 'rgba(124,58,237,0.17)' }}>{icon}</div>
-                    <h3 className="text-sm font-semibold text-white mb-1.5">{title}</h3>
-                    <p className="text-sm leading-relaxed" style={{ color: '#64748b' }}>{body}</p>
-                  </div>
-                ))}
-              </div>
-              <div className="mt-7 flex flex-col sm:flex-row sm:items-center gap-3">
-                <a href="#pricing" className="inline-flex justify-center px-5 py-2.5 rounded-xl text-sm font-semibold text-white" style={{ background: 'linear-gradient(135deg, #6366f1, #818cf8)' }}>See Lifetime options</a>
-                <p className="text-xs" style={{ color: '#64748b' }}>New Lifetime purchases only. Rewards are subject to qualification, a clearing period, and the Referral Program terms.</p>
+              <div className="mt-5 flex flex-wrap items-center gap-4 text-sm">
+                <a href="#pricing" className="px-5 py-2.5 rounded-xl font-semibold bg-violet-600 hover:bg-violet-500 text-white">See Lifetime options</a>
+                <a href="/terms" className="text-violet-300 underline underline-offset-4 hover:text-white">Referral Program terms</a>
               </div>
             </div>
           </div>
         </section>
 
         {/* ── Pricing ───────────────────────────────────────────────────────── */}
-        <section id="pricing" className="max-w-6xl mx-auto px-6 pb-24">
+        <section id="pricing" className="max-w-6xl mx-auto px-6 pb-24 scroll-mt-24">
           {canceledCheckout && (
             <p className="text-center text-sm mb-8" style={{ color: '#94a3b8' }}>
               Checkout was canceled — no charge was made.
@@ -266,7 +285,7 @@ export default async function LandingPage({
                 ]}
                 note="Everyone Mode messages every eligible line on a client — exclusive to Lifetime."
               />
-              <EarlyBirdSpots initialData={pricing.earlyBird} />
+              {pricing.isEarlyAdopter && <EarlyBirdSpots initialData={pricing.earlyBird} />}
             </div>
           </div>
 
@@ -315,7 +334,7 @@ export default async function LandingPage({
               },
               {
                 q: 'How does the Lifetime referral program work?',
-                a: 'Lifetime members receive a private referral code in their account. A new customer enters it before purchasing Lifetime, and the member can track the reward through its clearing and owner-review stages. Reward eligibility and tier details are explained in the Referral Program terms.',
+                a: <>In Account → Referral Rewards, Lifetime members can create a code, copy a share link, and track referrals and payouts. A new customer must apply the code before starting Lifetime checkout. See the <a className="text-violet-300 underline" href="#referrals">current reward rates</a>.</>,
               },
               {
                 q: 'Will StatfloBot work forever?',

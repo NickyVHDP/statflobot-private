@@ -72,6 +72,20 @@ test('every skip reason is a SKIPPED_* code, so skips never read as failures', (
 
 // ── text classification ─────────────────────────────────────────────────────
 
+test('unavailable messaging or a generic retry notice cannot prove opt-out or cooldown', async () => {
+  for (const text of ['Messaging has been disabled', 'Not available for messaging', 'Try again later']) {
+    const res = await detectSmsBlockedOrCooldownState(fakePage(text), 'test');
+    assert.equal(res.kind, 'none');
+  }
+});
+
+test('partial results cannot explain the entire account', () => {
+  for (const [dncCount, cooldownCount] of [[1, 0], [0, 1], [1, 1]]) {
+    assert.equal(resolveSkipReason({ totalLines: 3, cooldownCount, dncCount, noComposeCount: 0 }),
+      SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED);
+  }
+});
+
 test('a genuine do-not-contact banner classifies as DNC', async () => {
   const res = await detectSmsBlockedOrCooldownState(fakePage('This contact is marked Do Not Contact'), 'test');
   assert.equal(res.blocked, true);
