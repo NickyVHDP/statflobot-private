@@ -1,11 +1,12 @@
-name: Release Desktop App
+name: Recover v1.5.91 on Intel macOS
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - 'ci/recover-1.5.91-mac-intel'
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -19,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: 760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -37,45 +40,27 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Ensure a DRAFT GitHub Release exists
+      - name: Require the original tag, existing draft and stopped original job
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          # Created as a draft on purpose. The old workflow created a public
-          # "latest" release before anything was built, then published artifacts
-          # and only afterwards ran the metadata guards — so a build that failed
-          # the guards had already exposed installed apps to bad metadata, with
-          # nothing to retract it. Drafts are invisible to electron-updater; the
-          # publish-release job flips this to public once every guard has passed.
-          if gh release view "$TAG" --repo NickyVHDP/statflobot-private > /dev/null 2>&1; then
-            IS_DRAFT=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json isDraft --jq '.isDraft')
-            if [ "$IS_DRAFT" != "true" ]; then
-              echo "FATAL: release $TAG already exists and is PUBLIC."
-              echo "electron-builder is configured with releaseType: draft and will refuse to upload to it,"
-              echo "and republishing over a live release would expose installed apps to partial metadata."
-              echo "Delete or re-draft the release, or tag a new version."
-              exit 1
-            fi
-            echo "Draft release $TAG already exists ✓"
-          else
-            echo "Release $TAG not found — creating it as a draft"
-            gh release create "$TAG" \
-              --repo NickyVHDP/statflobot-private \
-              --title "StatfloBot $TAG" \
-              --notes "StatfloBot $TAG" \
-              --draft
-            echo "Draft release $TAG created ✓"
-          fi
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e"
+          test "$(gh api repos/NickyVHDP/statflobot-private/commits/v1.5.91 --jq .sha)" = "760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e"
+          test "$(gh run view 53202458400 --json status --jq .status)" = completed
+          test "$(gh release view v1.5.91 --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')" = 506925255
+          test "$(gh release view --json tagName --jq .tagName)" = v1.5.90
 
   # ── macOS: arm64 (Apple Silicon) + x64 (Intel) ─────────────────────────────
   release-mac:
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: 760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -142,7 +127,7 @@ jobs:
       - name: Verify version matches tag
         run: |
           PACKAGE_VERSION=$(node -p "require('./desktop/package.json').version")
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.91"
           EXPECTED_TAG="v${PACKAGE_VERSION}"
           if [ "$TAG" != "$EXPECTED_TAG" ]; then
             echo "ERROR: git tag '$TAG' does not match desktop/package.json v${PACKAGE_VERSION} (expected tag '${EXPECTED_TAG}')"
@@ -237,7 +222,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.91"
           arm64_dmg=$(ls desktop/dist/StatfloBot-mac-arm64.dmg 2>/dev/null | head -1)
           x64_dmg=$(ls desktop/dist/StatfloBot-mac-x64.dmg 2>/dev/null | head -1)
 
@@ -256,7 +241,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.91"
           ASSETS=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets --jq '[.assets[].name]|join("\n")')
           echo "Release assets:"
           echo "$ASSETS"
@@ -267,122 +252,26 @@ jobs:
   # ── Windows: x64 ────────────────────────────────────────────────────────────
   release-win:
     needs: prepare
-    runs-on: windows-latest
-
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
         with:
-          node-version: 22
+          ref: 760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e
 
-      - name: Write client env file
-        env:
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-        shell: bash
-        run: |
-          {
-            echo "VITE_SUPABASE_URL=$VITE_SUPABASE_URL"
-            echo "VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY"
-            echo "VITE_CLOUD_API_URL=https://statflobot.store"
-          } > ui/client/.env
-
-      - name: Write server env file
-        shell: bash
-        run: echo "CLOUD_API_URL=https://statflobot.store" > ui/server/.env
-
-      - name: Install root bot deps
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
-        run: npm ci --omit=dev
-
-      - name: Verify root node_modules
-        shell: bash
-        run: |
-          echo "=== minimist ==="
-          ls node_modules/minimist/package.json
-          echo "=== playwright ==="
-          ls node_modules/playwright/package.json
-          echo "=== dotenv ==="
-          ls node_modules/dotenv/package.json
-
-      - name: Install UI client deps
-        working-directory: ui/client
-        run: npm install
-
-      - name: Build UI client
-        working-directory: ui/client
-        run: npm run build
-
-      - name: Install server deps
-        working-directory: ui/server
-        run: npm ci --omit=dev
-
-      - name: Install desktop deps
-        working-directory: desktop
-        run: npm install
-
-      - name: Verify version matches tag
-        shell: bash
-        run: |
-          PACKAGE_VERSION=$(node -p "require('./desktop/package.json').version")
-          TAG="${GITHUB_REF_NAME}"
-          EXPECTED_TAG="v${PACKAGE_VERSION}"
-          if [ "$TAG" != "$EXPECTED_TAG" ]; then
-            echo "ERROR: git tag '$TAG' does not match desktop/package.json v${PACKAGE_VERSION} (expected tag '${EXPECTED_TAG}')"
-            echo "Bump desktop/package.json version to match the tag before pushing."
-            exit 1
-          fi
-          echo "Version check passed: $TAG == v${PACKAGE_VERSION} ✓"
-
-      - name: Build and publish Windows x64
-        working-directory: desktop
+      - name: Reverify the original successful Windows build without overwriting it
         env:
           GH_TOKEN: ${{ github.token }}
-        run: npx electron-builder --win --x64 --publish always
-
-      - name: Verify packaged bot resources (Windows)
-        shell: bash
         run: |
-          RESOURCES="desktop/dist/win-unpacked/resources"
-          echo "=== src/main.js in packaged app ==="
-          ls "$RESOURCES/src/main.js" || { echo "FATAL: src/main.js missing from packaged app"; exit 1; }
-          echo "=== minimist in packaged node_modules ==="
-          ls "$RESOURCES/node_modules/minimist/package.json" || { echo "FATAL: minimist missing — root npm ci must run before packaging"; exit 1; }
-          echo "=== playwright in packaged node_modules ==="
-          ls "$RESOURCES/node_modules/playwright/package.json" || { echo "FATAL: playwright missing from packaged node_modules"; exit 1; }
-          echo "=== dotenv in packaged node_modules ==="
-          ls "$RESOURCES/node_modules/dotenv/package.json" || { echo "FATAL: dotenv missing from packaged node_modules"; exit 1; }
-          if find "desktop/dist/win-unpacked" \( -name '.env' -o -name '.env.*' \) | grep -q .; then
-            echo "FATAL: an env file was packaged into the Windows build"
-            exit 1
-          fi
-          echo "All Windows bot resources verified ✓ (no env files)"
+          set -euo pipefail
+          test "$(gh api repos/NickyVHDP/statflobot-private/actions/jobs/164752601555 --jq 'select(.name=="release-win" and .conclusion=="success")|.head_sha')" = "760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e"
+          gh release download v1.5.91 --pattern latest.yml --pattern StatfloBot-windows.exe --pattern StatfloBot-windows.exe.blockmap --dir windows
+          echo "3e4c71c4fb86399711fbac3261cc2f87ad58d23cd8e339a0a9fdd89de6f4b544  windows/latest.yml" | sha256sum -c -
+          echo "c1da9706fe6e431eed8887509753fffd733383373092e550e2a579be473a313b  windows/StatfloBot-windows.exe" | sha256sum -c -
+          echo "a2d95ac1ff93676a6e743470e5347d4dce0079089ac60cc59e7552330175d810  windows/StatfloBot-windows.exe.blockmap" | sha256sum -c -
+          tr -d '\r' < windows/latest.yml | grep -Fx 'version: 1.5.91'
+          node scripts/verify-update-metadata.js windows/latest.yml --platform win
 
-      - name: Verify latest.yml (hashes and sizes)
-        shell: bash
-        run: node scripts/verify-update-metadata.js desktop/dist/latest.yml --platform win
-
-      - name: Verify Windows release asset
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          ASSETS=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets --jq '[.assets[].name]|join("\n")')
-          echo "Release assets:"
-          echo "$ASSETS"
-          echo "$ASSETS" | grep -q 'StatfloBot-windows\.exe' || { echo "MISSING: StatfloBot-windows.exe"; exit 1; }
-          echo "Windows asset verified ✓"
-
-  # ── Publish: flip the verified draft to the public "latest" release ─────────
-  # Runs only when BOTH platform jobs succeeded, so no installed app can ever
-  # see a release whose metadata failed a guard or whose second architecture
-  # never finished uploading. Until this job runs, the release is a draft and is
-  # invisible to electron-updater.
   publish-release:
     needs: [release-mac, release-win]
     runs-on: ubuntu-latest
@@ -392,7 +281,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.91"
 
           # The release must still be the draft this run created. If something
           # already made it public, the exposure this whole design prevents has
@@ -435,7 +324,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.91"
+          set -euo pipefail
+          test "$(gh release view --repo NickyVHDP/statflobot-private --json tagName --jq .tagName)" = v1.5.90
+          test "$(gh api repos/NickyVHDP/statflobot-private/commits/v1.5.91 --jq .sha)" = "760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e"
           gh release edit "$TAG" \
             --repo NickyVHDP/statflobot-private \
             --draft=false \
