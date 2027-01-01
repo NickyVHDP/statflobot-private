@@ -48,6 +48,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e"
           test "$(gh api repos/NickyVHDP/statflobot-private/commits/v1.5.91 --jq .sha)" = "760b57f052f1bd9c8dd93b3a97ff97d6912c9d3e"
           test "$(gh run view 53202458400 --json status --jq .status)" = completed
+          test "$(gh run view 53209003187 --json status --jq .status)" = completed
           test "$(gh release view v1.5.91 --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')" = 506925255
           test "$(gh release view --json tagName --jq .tagName)" = v1.5.90
 
@@ -67,63 +68,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Import Code Signing Certificate
-        uses: apple-actions/import-codesign-certs@v2
-        with:
-          p12-file-base64: ${{ secrets.CSC_LINK }}
-          p12-password: ${{ secrets.CSC_KEY_PASSWORD }}
-
-      - name: Write client env file
-        env:
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-        run: |
-          {
-            echo "VITE_SUPABASE_URL=$VITE_SUPABASE_URL"
-            echo "VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY"
-            echo "VITE_CLOUD_API_URL=https://statflobot.store"
-          } > ui/client/.env
-
-      - name: Write server env file
-        run: echo "CLOUD_API_URL=https://statflobot.store" > ui/server/.env
-
-      - name: Install root bot deps
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
-        run: npm ci --omit=dev
-
-      - name: Verify root node_modules
-        run: |
-          echo "=== minimist ==="
-          ls node_modules/minimist/package.json
-          echo "=== playwright ==="
-          ls node_modules/playwright/package.json
-          echo "=== dotenv ==="
-          ls node_modules/dotenv/package.json
-
-      - name: Install UI client deps
-        working-directory: ui/client
-        run: npm install
-
-      - name: Build UI client
-        working-directory: ui/client
-        run: npm run build
-
-      - name: Install server deps
-        working-directory: ui/server
-        run: npm ci --omit=dev
-
-      - name: Verify server node_modules
-        run: |
-          echo "=== ui/server/node_modules/express ==="
-          ls ui/server/node_modules/express/package.json
-          echo "=== ui/server/node_modules/socket.io ==="
-          ls ui/server/node_modules/socket.io/package.json
-
-      - name: Install desktop deps
-        working-directory: desktop
-        run: npm install
-
       - name: Verify version matches tag
         run: |
           PACKAGE_VERSION=$(node -p "require('./desktop/package.json').version")
@@ -136,25 +80,25 @@ jobs:
           fi
           echo "Version check passed: $TAG == v${PACKAGE_VERSION} ✓"
 
-      # Both architectures MUST be built in ONE electron-builder invocation.
-      # As two separate commands the second overwrote latest-mac.yml, so the
-      # published metadata described only the last architecture built (x64) and
-      # Apple Silicon users auto-updated to the Intel build. A single
-      # invocation emits one latest-mac.yml listing both zips, so each machine
-      # downloads its native build.
-      - name: Build and publish Mac arm64 + x64 (single invocation)
-        working-directory: desktop
+      # The two signed ZIPs are from one builder invocation. Only the ARM DMG
+      # was repackaged from its ZIP. Verify the contents of both before release.
+      - name: Require exact v1.5.91 archives, installers, blockmaps and combined manifest
         env:
           GH_TOKEN: ${{ github.token }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx electron-builder --mac --arm64 --x64 --publish always
+        run: |
+          set -euo pipefail
+          gh release download v1.5.91 --pattern '*mac*' --dir desktop/dist
+          cd desktop/dist
+          echo "df8f32f5a9a590376d024317a7bab879c0811d24b56ffcac48dbcfb2111d07b5  StatfloBot-1.5.91-arm64-mac.zip" | shasum -a 256 -c -
+          echo "807abd8e3c70c4de806d7dd7d87ea4ec5c064373a2729a8ea45df82f59343d59  StatfloBot-1.5.91-arm64-mac.zip.blockmap" | shasum -a 256 -c -
+          echo "c7a94939c52956d055d3cbd8a2039b542b5bba6af6c9a5a2af18cd00b650ceeb  StatfloBot-1.5.91-mac.zip" | shasum -a 256 -c -
+          echo "c3f6a6e14d663af54a04a734ac0e1ac5de255ce380c7660e18a2ad888c803e99  StatfloBot-1.5.91-mac.zip.blockmap" | shasum -a 256 -c -
+          echo "0d4d3066feb89b32e91ab4028a729e38e5061abbea1642db92552a4c9e5e6890  StatfloBot-mac-x64.dmg" | shasum -a 256 -c -
+          echo "e5971b86962981830a058020de41b6cd9a12d36760aaa892aca446ff5da9e22b  StatfloBot-mac-x64.dmg.blockmap" | shasum -a 256 -c -
+          echo "2846e3e63fe95f8b74c7042b42b04108e5cd58c64ae9321e619e089aea2a7284  StatfloBot-mac-arm64.dmg" | shasum -a 256 -c -
+          echo "e9f3cf0c006a213c8625382bb4896fc778e845a54e02a7064e0174f89235caa4  StatfloBot-mac-arm64.dmg.blockmap" | shasum -a 256 -c -
+          echo "d0fa519ca3ae54ea405c3f06e3723fbe048bc32aca822eb2c79d583128de5435  latest-mac.yml" | shasum -a 256 -c -
 
-      # Verify the exact apps customers receive from the update ZIPs, not only
-      # the mutable build directories. A locally-built 1.5.51 artifact exposed
-      # that valid-looking Team IDs and updater hashes do not prove the Mach-O
-      # signatures are intact. The release stays a draft if any check fails.
       - name: Verify signed and notarized Mac update archives
         env:
           EXPECTED_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -194,9 +138,25 @@ jobs:
 
           echo "Both shipped Mac update archives have valid signatures, notarization tickets, and Gatekeeper approval ✓"
 
+      - name: Verify each installer contains exactly the corresponding signed app
+        run: |
+          set -euo pipefail
+          for ARCH in x64 arm64; do
+            MOUNT_DIR="$RUNNER_TEMP/installer-$ARCH"
+            hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT_DIR" "desktop/dist/StatfloBot-mac-$ARCH.dmg"
+            APP="$MOUNT_DIR/StatfloBot.app"
+            test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = 1.5.91
+            EXPECTED="$ARCH"
+            if [ "$ARCH" = x64 ]; then EXPECTED=x86_64; fi
+            test "$(lipo -archs "$APP/Contents/MacOS/StatfloBot")" = "$EXPECTED"
+            codesign --verify --deep --strict "$APP"
+            diff -qr "$RUNNER_TEMP/statflobot-signature-verify/$ARCH/StatfloBot.app" "$APP"
+            hdiutil detach "$MOUNT_DIR"
+          done
+
       - name: Verify packaged bot node_modules (both architectures)
         run: |
-          for APPDIR in desktop/dist/mac-arm64 desktop/dist/mac; do
+          for APPDIR in "$RUNNER_TEMP/statflobot-signature-verify/arm64" "$RUNNER_TEMP/statflobot-signature-verify/x64"; do
             APP="$APPDIR/StatfloBot.app/Contents/Resources"
             echo "=== $APPDIR ==="
             ls "$APP/node_modules/minimist/package.json"
