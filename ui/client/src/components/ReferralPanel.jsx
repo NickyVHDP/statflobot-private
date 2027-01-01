@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Gift, Copy, Check, Landmark, AlertTriangle, Sparkles, Target } from 'lucide-react';
+import { Gift, Copy, Check, Landmark, AlertTriangle, Sparkles, Target, ChevronDown, Link, RefreshCw, Trophy } from 'lucide-react';
 import ContextualGuideModal from './ContextualGuideModal.jsx';
-import { REFERRAL_GUIDE, shouldShowContextualGuide } from '../lib/contextualGuides.js';
+import { REFERRAL_GUIDE } from '../lib/contextualGuides.js';
 import {
   fetchReferralSummary,
   fetchAdminReferrals,
@@ -18,6 +18,7 @@ import {
  */
 
 const money = (cents) => `${cents < 0 ? '-' : ''}$${(Math.abs(cents ?? 0) / 100).toFixed(2)}`;
+const rate = (cents) => money(cents).replace(/\.00$/, '');
 const tierRange = (tier) => tier.max === null ? `${tier.min}+` : `${tier.min}–${tier.max}`;
 
 /** Keep in sync with ReferralStatus in monetization/web/lib/referrals.ts. */
@@ -43,12 +44,13 @@ const dateLabel = (value) => new Date(value).toLocaleDateString(undefined, {
   month: 'short', day: 'numeric', year: 'numeric',
 });
 
-function Card({ title, icon, children }) {
+function Card({ title, icon, action, children }) {
   return (
     <div className="rounded-2xl p-6 border" style={{ background: '#13131f', borderColor: 'rgba(255,255,255,0.07)' }}>
-      <div className="flex items-center gap-2 mb-5">
+      <div className={`flex items-center gap-2 ${action ? 'mb-3' : 'mb-5'}`}>
         <span style={{ color: '#818cf8' }}>{icon}</span>
         <h2 className="text-sm font-semibold text-white">{title}</h2>
+        {action}
       </div>
       {children}
     </div>
@@ -161,6 +163,88 @@ function OwnerRewardsPreview({ data, onRefresh, loading }) {
   );
 }
 
+function MemberProgress({ rewards, onShowGuide }) {
+  const activeTiers = rewards?.tiers ?? [];
+  const standardTiers = rewards?.standardTiers ?? [];
+  // The final tier starts on purchase N, so N - 1 qualified purchases unlock it.
+  // Progress is cumulative, even if earlier rewards have already been paid out.
+  const goal = (activeTiers.at(-1)?.min ?? 1) - 1;
+  const count = rewards?.netQualifiedCount;
+  const atTop = goal > 0 && count >= goal && rewards.nextRateCents == null;
+  const hasProgress = goal > 0 && Number.isInteger(count) && Number.isInteger(rewards?.currentRateCents) &&
+    (atTop || (Number.isInteger(rewards.nextRateCents) && Number.isInteger(rewards.nextUnlockAt) &&
+      Number.isInteger(rewards.referralsToUnlock)));
+
+  return (
+    <>
+      {hasProgress ? (
+        <div className="rounded-xl border border-violet-400/20 bg-gradient-to-br from-violet-500/10 to-violet-500/5 p-4 mb-2" aria-live="polite" aria-atomic="true">
+          <dl className="grid grid-cols-2 divide-x divide-violet-400/20 text-xs font-medium text-slate-300 tabular-nums">
+            <div className="pr-3">
+              <dt>Qualified referrals</dt>
+              <dd className="mt-1 text-3xl font-bold tracking-tight text-white">{count}</dd>
+            </div>
+            <div className="pl-4">
+              <dt>Per referral now</dt>
+              <dd className="mt-1 text-3xl font-bold tracking-tight text-emerald-300">{rate(rewards.currentRateCents)}</dd>
+            </div>
+          </dl>
+          <div className="flex gap-1.5 mt-5 mb-4" aria-hidden="true">
+            {Array.from({ length: goal }, (_, i) => (
+              <span key={i} className={`flex-1 h-1.5 rounded-full ${atTop ? 'bg-emerald-300' : i < count ? 'bg-violet-400' : 'bg-white/10'}`} />
+            ))}
+          </div>
+          <div className="flex items-start gap-2">
+            <Trophy size={16} className="shrink-0 mt-0.5 text-violet-300" aria-hidden="true" />
+            <div>
+              <p className="text-[13px] leading-5 font-semibold text-white">
+                {atTop ? 'Top rate unlocked' : `${rewards.referralsToUnlock} more to unlock ${rate(rewards.nextRateCents)} per referral`}
+              </p>
+              <p className="text-xs mt-1 leading-relaxed text-slate-300">
+                {atTop ? 'You keep earning this rate for each new qualified referral.' : `The new rate starts with referral #${rewards.nextUnlockAt}.`}
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-slate-300 mb-2">Referral progress unavailable. Refresh to try again.</p>
+      )}
+      <details className="group text-xs leading-relaxed mb-3">
+        <summary className="inline-flex items-center gap-1 py-1 font-medium cursor-pointer text-violet-300 hover:text-violet-200">
+          Rates &amp; rules <ChevronDown size={14} className="group-open:rotate-180" aria-hidden="true" />
+        </summary>
+        {rewards && (
+          <div className="space-y-2 mt-1 text-slate-300">
+            <ul className="space-y-1" aria-label="Reward rates by qualified referral number">
+              {activeTiers.map((tier) => (
+                <li key={tier.min} className="flex justify-between gap-2">
+                  Referrals {tierRange(tier)} <strong className="text-violet-300">{rate(tier.cents)} each</strong>
+                </li>
+              ))}
+            </ul>
+            <p>Paid Lifetime purchases count, including early-bird purchases. Payouts don’t reset your progress. Reversed purchases no longer count.</p>
+            <p>
+              Lifetime is currently {rate(rewards.lifetimePriceCents)}. Rewards already earned are never repriced.
+              {' '}Each reward is capped at {rewards.capPercent}% of the net product price.
+            </p>
+            {rewards.earlyPricing?.active && (
+              <p>
+                When early pricing ends or the remaining spots are claimed, new qualifying purchases use these rates:
+                {standardTiers.map((tier) => (
+                  <span key={tier.min} className="ml-2 inline-block">{tierRange(tier)}: {rate(tier.cents)} each</span>
+                ))}
+              </p>
+            )}
+          </div>
+        )}
+        <button type="button" onClick={onShowGuide} className="mt-2 font-medium text-violet-300 hover:underline">
+          How Referral Rewards works
+        </button>
+      </details>
+    </>
+  );
+}
+
 export default function ReferralPanel({ isLifetime, isAdmin }) {
   const [data,     setData]     = useState(null);
   const [loading,  setLoading]  = useState(false);
@@ -202,10 +286,6 @@ export default function ReferralPanel({ isLifetime, isAdmin }) {
     };
   }, [isLifetime, isAdmin, load]);
 
-  useEffect(() => {
-    if (isLifetime && !isAdmin && data?.eligible === true && shouldShowContextualGuide(REFERRAL_GUIDE.id)) setShowGuide(true);
-  }, [data, isLifetime, isAdmin]);
-
   if (!isLifetime && !isAdmin) return null;
   if (!data) {
     return (
@@ -237,17 +317,6 @@ export default function ReferralPanel({ isLifetime, isAdmin }) {
   const inTransit = payouts.some((payout) => payout.status === 'processing');
   const awaitingPayment = referrals.filter((r) => r.status === 'code_applied').length;
   const earlyReleased = referrals.find((r) => !!r.releasedEarlyAt && r.status === 'available');
-  const unlockTarget = rewards?.nextUnlockAt ? rewards.nextUnlockAt - 1 : null;
-  const nextPosition = (rewards?.netQualifiedCount ?? 0) + 1;
-  const currentTier = rewards?.tiers?.find((tier) =>
-    nextPosition >= tier.min && (tier.max === null || nextPosition <= tier.max)
-  );
-  const priorTarget = Math.max(0, (currentTier?.min ?? 1) - 1);
-  const progress = unlockTarget
-    ? Math.min(100, Math.max(0, ((rewards.netQualifiedCount - priorTarget) / (unlockTarget - priorTarget)) * 100))
-    : 100;
-  const activeTiers = rewards?.tiers ?? [];
-  const standardTiers = rewards?.standardTiers ?? [];
 
   async function handleCreate() {
     setCreating(true); setErr(null);
@@ -286,87 +355,54 @@ export default function ReferralPanel({ isLifetime, isAdmin }) {
 
   return (
     <>
-    <Card title="Referral Rewards" icon={<Gift size={16} />}>
-      <div className="flex items-start justify-between gap-3 mb-3">
-        <p className="text-xs leading-relaxed text-slate-300">
-          <strong className="text-violet-300">Completely optional.</strong> Share with a new customer before Lifetime checkout.
-          You never need to refer anyone to keep your Lifetime access or features.
-        </p>
-        <button type="button" onClick={load} disabled={loading} className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-violet-300 hover:bg-white/5 disabled:opacity-50">
-          {loading ? 'Refreshing…' : 'Refresh'}
-        </button>
-      </div>
-      {rewards && (
-        <div className="rounded-xl border border-violet-400/20 bg-violet-500/10 p-4 mb-4">
-          <div className="flex flex-wrap justify-between items-start gap-3">
-            <div>
-              <p className="text-xs text-slate-300 flex gap-1.5 items-center"><Target size={14} aria-hidden /> Next qualified referral · {rewards.earlyPricing?.active ? 'Early rate' : 'Standard rate'}</p>
-              <p className="text-2xl font-bold text-white mt-1">{money(rewards?.currentRateCents)}</p>
-            </div>
-            <div className="sm:text-right">
-              <p className="text-sm font-semibold text-violet-300">{rewards.netQualifiedCount} qualified</p>
-              <p className="text-xs mt-1 text-slate-300">
-                {rewards.nextRateCents
-                  ? `${rewards.referralsToUnlock} more to unlock ${money(rewards.nextRateCents)} each`
-                  : 'Top rate unlocked'}
-              </p>
-            </div>
-          </div>
-          <div className="h-1.5 mt-3 rounded-full overflow-hidden bg-white/10" aria-hidden>
-            <div className="h-full rounded-full bg-violet-400" style={{ width: `${progress}%` }} />
-          </div>
-          <div className="flex flex-wrap gap-2 my-3" aria-label="Reward rates by qualified referral number">
-            {activeTiers.map((tier) => (
-              <span key={tier.min} className={`px-2 py-1 rounded-md text-xs ${tier === currentTier ? 'bg-violet-500/30 text-white' : 'text-slate-300'}`}>
-                {tierRange(tier)}: <strong>{money(tier.cents)}</strong> each
-              </span>
-            ))}
-          </div>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Lifetime is currently {money(rewards.lifetimePriceCents)}. Rewards already earned are never repriced.
-            {' '}Each reward is capped at {rewards.capPercent}% of the net product price.
-          </p>
-          {rewards.earlyPricing?.active && (
-            <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-              When early pricing ends or the remaining spots are claimed, new qualifying purchases use these rates:
-              {standardTiers.map((tier) => (
-                <span key={tier.min} className="ml-2 inline-block">{tierRange(tier)}: {money(tier.cents)} each</span>
-              ))}
-            </p>
-          )}
-        </div>
-      )}
-      <button type="button" onClick={() => setShowGuide(true)} className="mb-4 text-xs font-medium text-violet-300">
-        How Referral Rewards works
+    <Card title="Referral Rewards" icon={<Gift size={16} />} action={
+      <button type="button" onClick={load} disabled={loading}
+        aria-label={loading ? 'Refreshing rewards' : 'Refresh rewards'} title="Refresh rewards"
+        className="ml-auto rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white disabled:opacity-50">
+        <RefreshCw size={14} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
       </button>
-      {!code ? (
-        <button type="button" onClick={handleCreate} disabled={creating}
-          className="block mb-4 px-4 py-2 rounded-xl text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-50">
-          {creating ? 'Creating…' : 'Get my referral code'}
-        </button>
-      ) : (
-        <div className="flex flex-wrap items-center gap-2 mb-4">
-          <div className="mr-auto">
-            <p className="text-xs text-slate-400 mb-1">Your referral code</p>
-            <code className="text-sm tracking-widest text-violet-300 select-all">{code}</code>
+    }>
+      <MemberProgress rewards={rewards} onShowGuide={() => setShowGuide(true)} />
+      <div className="border-t border-white/10 pt-4 mb-4">
+        {!code ? (
+          <button type="button" onClick={handleCreate} disabled={creating}
+            className="block px-4 py-2 rounded-xl text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-50">
+            {creating ? 'Creating…' : 'Get my referral code'}
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="mr-auto">
+              <p className="text-xs text-slate-400 mb-1">Your referral code</p>
+              <code className="text-sm font-semibold tracking-widest text-white select-all">{code}</code>
+            </div>
+            {codeStatus === 'active' ? (
+              ['code', 'link'].map(kind => (
+                <button type="button" key={kind} onClick={() => handleCopy(kind)}
+                  aria-label={`Copy referral ${kind}`} title={`Copy referral ${kind}`}
+                  className={`inline-flex items-center justify-center gap-1.5 h-9 rounded-lg text-xs font-semibold ${kind === 'code'
+                    ? 'w-9 border border-white/10 text-violet-300 hover:bg-white/5'
+                    : 'px-3 bg-indigo-600 text-white hover:bg-indigo-500'}`}>
+                  {copied === kind ? <Check size={14} aria-hidden="true" />
+                    : kind === 'code' ? <Copy size={14} aria-hidden="true" /> : <Link size={14} aria-hidden="true" />}
+                  {kind === 'link' && (copied === kind ? 'Copied' : 'Copy link')}
+                </button>
+              ))
+            ) : (
+              <p className="text-xs text-red-300">This code is disabled. Contact support if you think this is a mistake.</p>
+            )}
+            <span className="sr-only" role="status">{copied && `Referral ${copied} copied`}</span>
           </div>
-          {codeStatus === 'active' ? (
-            (['code', 'link']).map(kind => (
-              <button type="button" key={kind} onClick={() => handleCopy(kind)} aria-live="polite"
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/10 text-xs font-medium text-violet-300 hover:bg-white/5">
-                {copied === kind ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
-                {copied === kind ? 'Copied' : 'Copy'} {kind}
-              </button>
-            ))
-          ) : (
-            <p className="text-xs text-red-300">This code is disabled. Contact support if you think this is a mistake.</p>
-          )}
-        </div>
-      )}
+        )}
+        <p className="text-xs mt-2 text-slate-400 leading-relaxed">
+          {code && codeStatus === 'active'
+            ? 'Sharing is optional. Send your link before checkout.'
+            : 'Completely optional. Referrals never affect your Lifetime access.'}
+        </p>
+      </div>
 
       {(code || hasHistory) && (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-4">
+          <div className="grid grid-cols-2 gap-2 mb-4">
             {[
               { label: `Clearing (${holdDays}d)`, value: money(balance.pendingCents), color: '#cbd5e1' },
               { label: 'Available', value: money(balance.eligibleCents), color: balance.isNegative ? '#f87171' : '#86efac' },
@@ -461,7 +497,7 @@ export default function ReferralPanel({ isLifetime, isAdmin }) {
             <p className="mt-2 text-xs text-amber-300">Payout status may have changed. Refresh to update your balances.</p>
           )}
 
-          <div className="mt-5 grid md:grid-cols-2 gap-5 text-xs leading-relaxed">
+          <div className="mt-5 grid gap-5 text-xs leading-relaxed">
             <section className="min-w-0">
               <h3 className="font-semibold text-sm text-white">Recent referrals</h3>
               <p className="mt-1 mb-2 text-slate-400">

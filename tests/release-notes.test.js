@@ -12,6 +12,15 @@ const app = fs.readFileSync(path.join(root, 'ui/client/src/App.jsx'), 'utf8');
 const account = fs.readFileSync(path.join(root, 'ui/client/src/screens/AccountScreen.jsx'), 'utf8');
 const desktopPackage = require('../desktop/package.json');
 
+test('the 1.5.91 referral layout opens without What’s New for any account', async () => {
+  const release = await import('../ui/client/src/lib/releaseNotes.js');
+  for (const ctx of [{}, { isLifetime: false }, { isLifetime: true }, { isAdmin: true }]) {
+    assert.equal(release.getReleaseNotes('1.5.91', ctx), null);
+    assert.equal(release.shouldShowReleaseNotes('1.5.91', ctx), false);
+  }
+  assert.ok(release.getReleaseNotes('1.5.90'));
+});
+
 test('the owner-dashboard release explains its new controls only to admins', async () => {
   const { pathToFileURL } = require('node:url');
   const release = await import(pathToFileURL(path.join(root, 'ui/client/src/lib/releaseNotes.js')).href);
