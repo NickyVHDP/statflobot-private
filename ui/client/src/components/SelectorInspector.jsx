@@ -2,9 +2,42 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, ScanSearch, X } from 'lucide-react';
 import { getAccessToken } from '../lib/cloudApi.js';
 import { compareSelection } from '../lib/selector-comparison.js';
-import { JsonPreview, download } from './SupportDetails.jsx';
 
 const secondary = 'rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+
+function download(json, name) {
+  const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+// Keep the full export available to read without creating multi-megabyte DOM
+// text nodes.
+function JsonPreview({ json }) {
+  const [page, setPage] = useState(0);
+  const size = useMemo(() => Math.ceil(new Blob([json]).size / 1024), [json]);
+  const pageSize = 8192;
+  const pages = Math.ceil(json.length / pageSize);
+  const current = Math.min(page, pages - 1);
+  return (
+    <details className="rounded-lg border border-slate-800 p-3">
+      <summary className="cursor-pointer text-indigo-300">Preview exact JSON · {size} KB</summary>
+      {pages > 1 && (
+        <div className="mt-2 flex items-center gap-3">
+          <button type="button" className={secondary} disabled={!current} onClick={() => setPage(current - 1)}>Previous</button>
+          {current + 1} / {pages}
+          <button type="button" className={secondary} disabled={current + 1 >= pages} onClick={() => setPage(current + 1)}>Next</button>
+        </div>
+      )}
+      <pre key={current} tabIndex={0} className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-all text-[11px] text-slate-300">
+        {json.slice(current * pageSize, (current + 1) * pageSize)}
+      </pre>
+    </details>
+  );
+}
 
 function describe(node) {
   if (!node) return 'None';
@@ -207,7 +240,7 @@ function OwnerReview({ bundle, onClose }) {
   );
 }
 
-function AnalysisDialog({ bundle, onClose }) {
+function AnalysisDialog({ bundle, onClose, fromRun }) {
   const dialog = useRef(null);
   useEffect(() => {
     const element = dialog.current;
@@ -223,16 +256,18 @@ function AnalysisDialog({ bundle, onClose }) {
         </h2>
         <button type="button" aria-label="Close inspector" className={secondary} onClick={onClose}><X size={16} /></button>
       </div>
-      <p className="mb-3 text-slate-400">Local file · Match the run ID before drawing conclusions. This analysis isn’t attached to the selected ticket.</p>
+      <p className="mb-3 text-slate-400">{fromRun
+        ? 'Saved control checks for this run. Reviewing them cannot change the original run or contact anyone.'
+        : 'Local file · Match the run ID before drawing conclusions. This analysis isn’t attached to the selected ticket.'}</p>
       <OwnerReview bundle={bundle} onClose={onClose} />
     </dialog>
   );
 }
 
-// The desktop service checks the signed-in account again and validates the
-// file locally. No CRM selectors, support report contents or filenames are
-// sent to the cloud; no customer-supplied comparisons are trusted.
-export default function SelectorInspector() {
+// The parent keys the details pane by run and the Admin view by account.
+// Evidence stays local to this view, outside the bulk run export and AI summary.
+export default function SelectorInspector({ runId }) {
+  const fromRun = runId !== undefined;
   const input = useRef(null);
   const pending = useRef(null);
   const [loading, setLoading] = useState(false);
@@ -243,11 +278,9 @@ export default function SelectorInspector() {
     pending.current = null;
   }, []);
 
-  async function open(event) {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file || pending.current) return;
-    if (!file.size || file.size > 48 * 1024 * 1024) {
+  async function open(file) {
+    if (pending.current || (!fromRun && !file)) return;
+    if (!fromRun && (!file.size || file.size > 48 * 1024 * 1024)) {
       setError('Choose a nonempty support JSON file up to 48 MB.');
       return;
     }
@@ -258,20 +291,32 @@ export default function SelectorInspector() {
     try {
       const token = await getAccessToken();
       if (!token || controller.signal.aborted) throw Error();
-      const response = await fetch('/api/admin/selector-inspector/import', {
-        method:'POST', cache:'no-store', redirect:'error',
-        headers:{ Authorization:'Bearer ' + token, 'Content-Type':'application/octet-stream' },
-        body:file, signal:AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
-      });
+      const options = {
+        cache:'no-store', redirect:'error', headers:{ Authorization:'Bearer ' + token },
+        signal:AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
+      };
+      const response = fromRun
+        ? await fetch('/api/proxy/admin/selector-evidence?runId=' + encodeURIComponent(runId), options)
+        : await fetch('/api/admin/selector-inspector/import', {
+          ...options, method:'POST', body:file,
+          headers:{ ...options.headers, 'Content-Type':'application/octet-stream' },
+        });
       if (controller.signal.aborted) return;
-      if ([400,413,415,422].includes(response.status)) return setError('This file is not a valid StatfloBot support bundle.');
+      if (fromRun && response.status === 404) return setError('No saved control checks were found for this run.');
+      if (!fromRun && [400,413,415,422].includes(response.status)) return setError('This file is not a valid StatfloBot support bundle.');
       if ([401,403].includes(response.status)) return setError('The owner account could not be verified.');
       if (!response.ok) throw Error();
       const data = await response.json();
+      if (controller.signal.aborted) return;
       if (!data.ok || data.bundle?.schema !== 'statflobot.selector.v1' || !Array.isArray(data.bundle.events)) throw Error();
-      if (!controller.signal.aborted) setBundle(data.bundle);
+      if (fromRun && (data.bundle.runId !== runId || data.bundle.localOnly !== false)) {
+        return setError('The control checks could not be matched to this run.');
+      }
+      setBundle(data.bundle);
     } catch {
-      if (!controller.signal.aborted) setError('Could not open this file. Check your sign-in and try again.');
+      if (!controller.signal.aborted) setError(fromRun
+        ? 'Could not load control checks. Try again shortly.'
+        : 'Could not open this file. Check your sign-in and try again.');
     } finally {
       if (pending.current === controller) {
         pending.current = null;
@@ -279,6 +324,16 @@ export default function SelectorInspector() {
       }
     }
   }
+  if (fromRun) return (
+    <div>
+      <button type="button" className={secondary} onClick={() => open()} disabled={loading || !runId}>
+        <ScanSearch size={14} className="mr-1.5 inline text-indigo-300" />
+        {loading ? 'Loading checks…' : 'Inspect controls'}
+      </button>
+      {error && <p role="status" className="mt-2 text-xs text-slate-400">{error}</p>}
+      {bundle && <AnalysisDialog fromRun bundle={bundle} onClose={() => setBundle(null)} />}
+    </div>
+  );
   return (
     <div className="mb-4 rounded-lg border border-[#29293b] bg-[#0e0e14] px-3 py-2.5 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -286,9 +341,10 @@ export default function SelectorInspector() {
           <h4 className="flex items-center gap-1.5 font-semibold text-slate-200">
             <ScanSearch size={14} className="text-indigo-300" /> Selector Inspector
           </h4>
-          <p className="mt-1 text-slate-400">Analyze a privately shared support file on this device.</p>
+          <p className="mt-1 text-slate-400">For new runs, use Inspect controls under User Runs. You can still open an older support file here.</p>
         </div>
-        <input ref={input} type="file" accept=".json,application/json" hidden aria-label="Support JSON file" onChange={open} />
+        <input ref={input} type="file" accept=".json,application/json" hidden aria-label="Support JSON file"
+          onChange={event => { open(event.target.files?.[0]); event.target.value = ''; }} />
         <button type="button" disabled={loading} className={secondary} onClick={() => input.current?.click()}>
           {loading ? 'Checking file…' : 'Open support file'}
         </button>

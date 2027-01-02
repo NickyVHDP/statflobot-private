@@ -123,7 +123,7 @@ test('free built-in briefing receives only aggregate panel summaries through an 
   assert.match(panel, /<AdminSupportReports onLoaded=\{onSupportLoaded\} refreshToken=\{refreshToken\} canInspect=\{canInspect\} \/>/);
   assert.doesNotMatch(panel, /metrics=\{\{[^}]*(?:selector|capture|bundle|comparison)/i,
     'local file analysis must not enter the owner briefing');
-  assert.match(panel, /<ReliabilityReview onLoaded=\{onReliabilityLoaded\} refreshToken=\{refreshToken\} \/>/);
+  assert.match(panel, /<ReliabilityReview onLoaded=\{onReliabilityLoaded\} refreshToken=\{refreshToken\} canInspect=\{canInspect\} \/>/);
   assert.match(panel, /<AdminReferralsOverview onLoaded=\{onReferralsLoaded\} refreshToken=\{refreshToken\} \/>/);
   assert.match(panel, /setRefreshToken\(current => current \+ 1\)/,
     'the top Refresh button must refresh every owner data panel');

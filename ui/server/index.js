@@ -15,7 +15,7 @@ const { sanitizeLog } = require('../../src/run-reporter');
 const { createInterface } = require('node:readline');
 const { redactDiagnosticText, redactDiagnosticLine, redactDiagnosticField, boundedDiagnostics } = require('../../src/diagnostic-privacy');
 const { normalizeAppVersion, readRunVersion } = require('../../src/run-version');
-const { prepareCapture, reviewHandler, importHandler } = require('./selector-inbox');
+const { prepareCapture, importHandler } = require('./selector-inbox');
 
 // ── Cloud verification setup ──────────────────────────────────────────────────
 
@@ -478,7 +478,7 @@ let state = {
     skipReasons: {},
   },
   activeProcess: null,
-  selectorCapture: null, // private one-run inbox, never part of stats or the failure report
+  selectorCapture: null, // current worker only, never part of stats or socket payloads
   pendingLaunchToken: null,
   activeReportToken: null,
   lastDeviceReg: null,   // result of most recent registerDeviceAsync call
@@ -532,10 +532,22 @@ function normalizeRunReportPayload(input = {}) {
   };
 }
 
-async function forwardRunReport(payload, token = state.lastRunToken) {
-  if (!CLOUD_API_URL || !token) return { ok: false, status: 503, error: 'report-auth-unavailable' };
+async function forwardRunReport(payload, token = state.lastRunToken, capture = null) {
+  if (!CLOUD_API_URL || !token) {
+    capture?.discard();
+    return { ok: false, status: 503, error: 'report-auth-unavailable' };
+  }
   try {
     const normalizedPayload = normalizeRunReportPayload(payload);
+    if (capture) {
+      // Only attach observations from the launch-bound pipe, not a
+      // selector_evidence field supplied in an HTTP request.
+      try {
+        const details = await capture.forReport(decodeJwtSub(token));
+        if (details) normalizedPayload.selector_evidence = details;
+      } catch { /* preserve the original summary */ }
+      finally { capture.discard(); }
+    }
     const cloudRes = await fetch(`${CLOUD_API_URL}/api/runs`, {
       method: 'POST',
       headers: {
@@ -705,7 +717,7 @@ function killActiveProcess() {
 // Poll the embedded CDP proxy until it responds 200, or timeout expires.
 // Returns true on success, false after totalMs has elapsed without a response.
 // Embedded mode is the PRIMARY expected path — retry aggressively before falling back.
-async function waitForEmbeddedProxy(endpoint, totalMs = 7000, intervalMs = 400) {
+async function waitForEmbeddedProxy(endpoint, cancelled = () => false, totalMs = 7000, intervalMs = 400) {
   const httpUrl = endpoint.replace(/^ws:\/\//, 'http://').replace(/^wss:\/\//, 'https://');
   const deadline = Date.now() + totalMs;
   let attempt = 0;
@@ -731,7 +743,7 @@ async function waitForEmbeddedProxy(endpoint, totalMs = 7000, intervalMs = 400) 
       req.write(body);
       req.end();
     });
-    if (!clearOk) return false;
+    if (!clearOk || cancelled()) return false;
 
     // GET /api/embedded/url — second bot operation
     return new Promise((resolve) => {
@@ -750,6 +762,7 @@ async function waitForEmbeddedProxy(endpoint, totalMs = 7000, intervalMs = 400) 
   }
 
   while (Date.now() < deadline) {
+    if (cancelled()) return false;
     attempt++;
     if (await probe()) {
       console.log(`[EMBEDDED_ENDPOINT_READY] attempt=${attempt} endpoint=${endpoint}`);
@@ -763,10 +776,6 @@ async function waitForEmbeddedProxy(endpoint, totalMs = 7000, intervalMs = 400) 
   console.log(`[EMBEDDED_ENDPOINT_TIMEOUT] proxy unreachable after ${attempt} attempts (${totalMs}ms)`);
   return false;
 }
-
-const inspectRun = reviewHandler({ state, verifyAccess, decodeJwtSub });
-app.get('/api/selector-inspector', inspectRun);
-app.delete('/api/selector-inspector', inspectRun);
 
 // Map dashboard list picker values to the CLI tokens main.js expects.
 // main.js LIST_ALIASES accepts '1st'/'2nd'/'3rd' directly.
@@ -1011,6 +1020,10 @@ app.post('/api/start', async (req, res) => {
   const reportToken = crypto.randomBytes(32).toString('hex');
   state.pendingLaunchToken = launchToken;
   state.activeReportToken = reportToken;
+  // Stop can happen while Electron is restoring the browser. Do not let a
+  // delayed launch replace another run's worker, counters or diagnostics.
+  const superseded = () => state.activeReportToken !== reportToken || state.stopRequested;
+  const cancelled = () => res.status(409).json({ error: 'Run cancelled before launch' });
 
   // ── Reset state ──────────────────────────────────────────────────────────
   state.smsSentSeen = new Set();
@@ -1117,6 +1130,7 @@ app.post('/api/start', async (req, res) => {
         process.parentPort.addListener('message', onReady);
         process.parentPort.postMessage({ type: 'embedded:ensure-ready' });
       });
+      if (superseded()) return cancelled();
       _dashLog(embeddedReadyResult.ok ? 'info' : 'warn', `[EMBEDDED_READY_IPC_RESULT] ok=${embeddedReadyResult.ok} reason=${embeddedReadyResult.reason ?? 'none'} endpoint=${embeddedReadyResult.endpoint ?? '(none)'}`);
       if (!embeddedReadyResult.ok) {
         const _failReason = embeddedReadyResult.reason ?? 'unknown';
@@ -1155,7 +1169,8 @@ app.post('/api/start', async (req, res) => {
     // Probe bridge — hard-fail in desktop mode; no external-Chromium fallback ever.
     const _desktopEndpoint = botEnv.EMBEDDED_BROWSER_WS_ENDPOINT;
     _dashLog('info', `[EMBEDDED_PROXY_PROBE_START] probing bridge at ${_desktopEndpoint}`);
-    const _bridgeAlive = await waitForEmbeddedProxy(_desktopEndpoint);
+    const _bridgeAlive = await waitForEmbeddedProxy(_desktopEndpoint, superseded);
+    if (superseded()) return cancelled();
     if (!_bridgeAlive) {
       _dashLog('error', `[EMBEDDED_PROXY_PROBE_FAILED] bridge unreachable at ${_desktopEndpoint} — aborting run`);
       _dashLog('error', '[BOT_START_ABORTED_REASON] embedded browser unavailable — stop and restart the run');
@@ -1169,7 +1184,8 @@ app.post('/api/start', async (req, res) => {
   } else if (botEnv.EMBEDDED_BROWSER_MODE === 'true' && botEnv.EMBEDDED_BROWSER_WS_ENDPOINT) {
     // Non-desktop: embedded mode manually configured (dev/testing). Probe and allow
     // graceful fallback to external browser if the proxy is unreachable.
-    const _devAlive = await waitForEmbeddedProxy(botEnv.EMBEDDED_BROWSER_WS_ENDPOINT);
+    const _devAlive = await waitForEmbeddedProxy(botEnv.EMBEDDED_BROWSER_WS_ENDPOINT, superseded);
+    if (superseded()) return cancelled();
     if (!_devAlive) {
       console.log('[EMBEDDED_ENDPOINT_MISSING] proxy unreachable — falling back to external browser (dev mode)');
       io.emit('log', { timestamp: new Date().toISOString(), level: 'warn', text: '[EMBEDDED_BROWSER_FALLBACK_USED] proxy unreachable — running in external browser' });
@@ -1286,11 +1302,14 @@ app.post('/api/start', async (req, res) => {
   console.log('[BOT_SPAWN_START] calling spawn — pid will follow');
   _spawnStderr = [];
   _spawnStdout = [];
-  const capture = prepareCapture({
-    requested: _serverIsDesktop && req.body.selectorCapture === true,
-    owner: userId, env: botEnv, version: SERVER_VERSION, stats: state.stats,
-    attempt: list, everyone: args.some(arg => arg.startsWith('--everyone-mode=')),
-  });
+  let capture = null;
+  try {
+    capture = prepareCapture({
+      verified: _serverIsDesktop && access.allowed === true,
+      owner: userId, env: botEnv, version: SERVER_VERSION,
+      attempt: list, everyone: args.some(arg => arg.startsWith('--everyone-mode=')),
+    });
+  } catch { /* missing diagnostics must not prevent an otherwise authorized launch */ }
   const child = spawn(NODE_BIN, args, {
     cwd:   BOT_WORKING_DIR,
     env:   botEnv,
@@ -1313,6 +1332,7 @@ app.post('/api/start', async (req, res) => {
   });
 
   onDiagnosticLine(child.stdout, line => {
+      if (superseded()) return;
       try {
         const timestamp = new Date().toISOString();
         const level = parseLogLevel(line);
@@ -1326,7 +1346,6 @@ app.post('/api/start', async (req, res) => {
         if (!state.lastRunLogFile) {
           const logFileMatch = line.match(/Log file\s*:\s*(run-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.log)$/i);
           if (logFileMatch) {
-            capture?.announce(logFileMatch[1]);
             state.lastRunLogFile = path.resolve(state.lastRunLogsDir, logFileMatch[1]);
             console.log('[LOG_PATH_GUARD_ALLOWED] captured run log');
           }
@@ -1372,6 +1391,7 @@ app.post('/api/start', async (req, res) => {
   });
 
   onDiagnosticLine(child.stderr, line => {
+      if (superseded()) return;
       try {
         const timestamp = new Date().toISOString();
         notifyIdentityBlock(line);
@@ -1386,6 +1406,7 @@ app.post('/api/start', async (req, res) => {
   });
 
   child.on('error', (err) => {
+    if (superseded()) return;
     console.error(`[BOT_SPAWN_ERROR] spawn failed — ${err.code ?? err.message}`);
     io.emit('log', { timestamp: new Date().toISOString(), level: 'error', text: `[BOT_SPAWN_ERROR] ${redactDiagnosticText(err.message)}` });
   });
@@ -1394,6 +1415,7 @@ app.post('/api/start', async (req, res) => {
     const exitLabel = signal ? `signal ${signal}` : `code ${code}`;
     console.log(`[BOT_PROCESS_EXIT] code=${code ?? 'null'} signal=${signal ?? 'none'}`);
     console.log(`[spawn] process exited — ${exitLabel}`);
+    if (state.activeReportToken !== reportToken) return; // stopped worker superseded by another run
     state.activeReportToken = null;
     try { fs.appendFileSync(bootLastPath, `[BOOT_LAST_EXIT] code=${code ?? 'null'} signal=${signal ?? 'none'}\n`, 'utf8'); } catch {}
 
@@ -1451,6 +1473,7 @@ app.post('/api/start', async (req, res) => {
   });
 
   child.on('error', (err) => {
+    if (superseded()) return;
     console.error(`[spawn] process error: ${err.message}`);
 
     // ENOENT means the node binary was not found in PATH — give an actionable message
@@ -1483,7 +1506,9 @@ app.post('/api/stop', async (req, res) => {
   // still visible. Don't kill that upload or replace it with a second row.
   if (state.stats.status) return res.json({ ok: true });
   const stoppedCapture = state.selectorCapture;
-  stoppedCapture?.stopping();
+  state.selectorCapture = null;
+  state.activeReportToken = null;
+  state.pendingLaunchToken = null;
   killActiveProcess();
   state.runState = 'idle';
   state.loginState = null;
@@ -1525,8 +1550,7 @@ app.post('/api/stop', async (req, res) => {
   io.emit('run:stopped', { logFile: state.lastRunLogFile, stats: state.stats });
   res.json({ ok: true });
 
-  const stoppedReport = await forwardRunReport(stoppedPayload, reportToken);
-  stoppedCapture?.stopped(stoppedReport.ok ? stoppedReport.data?.runId : null);
+  const stoppedReport = await forwardRunReport(stoppedPayload, reportToken, stoppedCapture);
   if (!stoppedReport.ok) {
     console.warn(`[STOPPED_RUN_REPORT_FAILED] status=${stoppedReport.status} error=${stoppedReport.error ?? 'cloud-rejected'}`);
   }
@@ -1692,7 +1716,8 @@ async function proxyCloud(method, cloudPath, req, res) {
     return res.status(503).json({ error: 'Cloud API not configured', reason: 'no-cloud-url' });
   }
   const hasAuth = !!req.headers.authorization;
-  console.log(`[proxy] ${method} ${cloudPath} — auth=${hasAuth ? 'yes' : 'NO'} target=${CLOUD_API_URL}`);
+  const routeName = cloudPath.split('?')[0];
+  console.log(`[proxy] ${method} ${routeName} — auth=${hasAuth ? 'yes' : 'NO'} target=${CLOUD_API_URL}`);
   try {
     const opts = {
       method,
@@ -1709,11 +1734,11 @@ async function proxyCloud(method, cloudPath, req, res) {
       opts.body = JSON.stringify(body);
     }
     const upstream = await fetch(`${CLOUD_API_URL}${cloudPath}`, opts);
-    console.log(`[proxy] ${cloudPath} → ${upstream.status}`);
+    console.log(`[proxy] ${routeName} → ${upstream.status}`);
     const data = await upstream.json();
     res.status(upstream.status).json(data);
   } catch (err) {
-    console.warn(`[proxy] ${cloudPath} failed:`, err.message);
+    console.warn(`[proxy] ${routeName} failed:`, redactDiagnosticText(err.message));
     res.status(503).json({ error: 'Cloud API unavailable', reason: 'backend-down' });
   }
 }
@@ -1761,6 +1786,14 @@ app.get ('/api/proxy/download',                   (req, res) => proxyCloud('GET'
 app.get ('/api/proxy/runs',                       (req, res) => proxyCloud('GET',  '/api/runs', req, res));
 app.post('/api/proxy/runs/feedback',              (req, res) => proxyCloud('POST', '/api/runs/feedback', req, res));
 app.get ('/api/proxy/admin/reliability',          (req, res) => proxyCloud('GET',  '/api/admin/reliability', req, res));
+app.get('/api/proxy/admin/selector-evidence', (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  const id = req.query.runId;
+  if (typeof id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
+    return res.status(400).json({ ok: false });
+  }
+  return proxyCloud('GET', '/api/admin/selector-evidence?runId=' + id, req, res);
+});
 app.get ('/api/proxy/admin/run-followups',         (req, res) => proxyCloud('GET',  `/api/admin/run-followups?runId=${encodeURIComponent(req.query.runId ?? '')}`, req, res));
 app.post('/api/proxy/admin/run-followups',         (req, res) => proxyCloud('POST', '/api/admin/run-followups', req, res));
 app.get ('/api/proxy/run-followups',               (req, res) => proxyCloud('GET',  '/api/run-followups', req, res));
@@ -2825,7 +2858,7 @@ app.post('/api/internal/run-report', async (req, res) => {
     return res.status(403).json({ ok: false, reason: 'invalid-report-token' });
   }
   const reportStats = state.stats;
-  const result = await forwardRunReport(req.body);
+  const result = await forwardRunReport(req.body, state.lastRunToken, state.selectorCapture);
   if (!result.ok) {
     return res.status(result.status || 503).json({ ok: false, error: result.error ?? result.data?.error ?? 'report-failed' });
   }

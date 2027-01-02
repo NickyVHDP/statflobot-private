@@ -163,7 +163,7 @@ export default function AdminPanel({ account, backendDown, deviceRegResult, onRe
       <AdminReferralsOverview onLoaded={onReferralsLoaded} refreshToken={refreshToken} />
 
       {/* Who is using the product and whether those runs are healthy. */}
-      <ReliabilityReview onLoaded={onReliabilityLoaded} refreshToken={refreshToken} />
+      <ReliabilityReview onLoaded={onReliabilityLoaded} refreshToken={refreshToken} canInspect={canInspect} />
 
       {/* Customer requests remain available because replying is an owner action. */}
       <AdminSupportReports onLoaded={onSupportLoaded} refreshToken={refreshToken} canInspect={canInspect} />

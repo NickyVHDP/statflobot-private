@@ -71,20 +71,18 @@ export default function PrivacyPage() {
             <p>
               These page checks use predefined labels and positions in the run. They do not include
               Statflo customer names, phone numbers, message text, screenshots, page source, URLs or
-              sign-in tokens. Cloud run history is scheduled for removal after 30 days.
+              sign-in tokens.
+            </p>
+            <p>
+              The desktop app automatically saves a limited set of control checks with your cloud
+              run history. They describe which controls the bot looked for, the layout and visibility
+              of matches, which control it tried to use and whether the page responded. Only the
+              StatfloBot owner can open these details in the dashboard to troubleshoot runs.
+              Cloud run history and its control checks are scheduled for removal after 30 days.
             </p>
           </Section>
 
           <Section title="Optional Support Reports & Feedback">
-            <p>
-              You can save extra support details for one run at a time. This optional file describes
-              the controls the bot looked for, their layout and visibility, and what happened when
-              the bot tried to use them. It includes a run reference but no customer messages,
-              screenshots or page source. Unlike automatic run history, it stays on your device
-              unless you review, download and share it yourself. The app clears the temporary copy
-              when you discard it, start another run or quit. Downloaded copies remain until you
-              delete them.
-            </p>
             <p>
               You choose whether to submit a support report or feedback about skipped contacts.
               Submissions may include your contact details, your own explanation and sanitized

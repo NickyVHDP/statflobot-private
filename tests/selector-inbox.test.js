@@ -7,7 +7,7 @@ const { EventEmitter, once } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { PassThrough } = require('node:stream');
 const path = require('node:path');
-const { prepareCapture, reviewHandler, importHandler } = require('../ui/server/selector-inbox');
+const { prepareCapture, importHandler } = require('../ui/server/selector-inbox');
 
 const owner = 'synthetic-only';
 const cloudRunId = 'aaaabbbb-cccc-4777-8666-aaaaaaaaaaaa';
@@ -18,38 +18,22 @@ const deployment = {
 // Test the framing/retention boundary independently of browser markup.
 const codec = {
   cleanEvent: input => Number.isInteger(input.step)
-    ? { step: input.step, transition: input.transition, spacer: input.spacer } : null,
-  buildBundle: fields => fields,
+    ? { step: input.step, transition: input.transition, before: input.spacer } : null,
 };
 function create(overrides = {}) {
-  return prepareCapture({ requested: true, owner, stats: {}, env: { ...deployment }, version: '1.5.95', ...overrides }, codec);
+  return prepareCapture({ verified: true, owner, env: { ...deployment }, version: '1.5.95', ...overrides }, codec);
 }
-function fixture(stats = {}) {
-  const capture = create({ stats });
+function fixture() {
+  const capture = create();
   const child = new EventEmitter(), pipe = new PassThrough();
   child.stdio = [null, null, null, pipe];
   capture.bind(child);
   return { capture, pipe, close: () => child.emit('close', 0) };
 }
-function review(state, verifyAccess = async () => ({ allowed: true })) {
-  const handler = reviewHandler({ state, verifyAccess, decodeJwtSub: token => token });
-  return async (user = owner, method = 'GET', runId) => {
-    const response = {
-      code: 200,
-      set(key, value) { this[key] = value; },
-      status(code) { this.code = code; return this; },
-      json(value) { this.body = value; },
-    };
-    await handler({ method, headers: { authorization: user && 'Bearer ' + user, 'x-selector-run': runId } }, response);
-    assert.match(response['Cache-Control'], /no-store/);
-    return response;
-  };
-}
-
-test('one-run desktop opt-in never comes from inherited flags or truthy strings', () => {
-  for (const requested of [false, null, undefined, 'true', 1]) {
+test('automatic capture requires a verified launch and never comes from inherited flags or truthy strings', () => {
+  for (const verified of [false, null, undefined, 'true', 1]) {
     const env = { ...deployment, STATFLOBOT_SELECTOR_CAPTURE: '1', Statflobot_Selector_Capture: '1' };
-    assert.equal(create({ requested, env }), null);
+    assert.equal(create({ verified, env }), null);
     assert.deepEqual(env, deployment);
   }
   for (const flag of Object.keys(deployment)) {
@@ -63,7 +47,7 @@ test('one-run desktop opt-in never comes from inherited flags or truthy strings'
 });
 
 test('dedicated worker pipe never reaches stdout/stderr and keeps the last unterminated event', async () => {
-  const capture = create({ stats: { cloudRunId } });
+  const capture = create();
   const child = spawn(process.execPath, ['-e',
     'const fs=require("node:fs"); for (const chunk of [' +
     JSON.stringify('{"step":1,"private":"fixture"}\n{"ste') + ',' + JSON.stringify('p":2}') +
@@ -76,9 +60,9 @@ test('dedicated worker pipe never reaches stdout/stderr and keeps the last unter
   const [code] = await once(child, 'close');
   assert.equal(code, 0);
   assert.equal(logs, '');
-  const bundle = capture.bundle();
-  assert.equal(bundle.runId, cloudRunId);
-  assert.equal(bundle.localOnly, false);
+  const bundle = await capture.forReport(owner);
+  assert.equal(bundle.runId, undefined);
+  assert.equal(bundle.localOnly, undefined);
   assert.deepEqual(bundle.events.map(e => e.step), [1, 2]);
   assert.doesNotMatch(JSON.stringify(bundle), /private|fixture/);
 });
@@ -89,7 +73,7 @@ const finishWorker = main.slice(main.indexOf('async function finishRun('), main.
 
 test('a failed worker flushes its last missing-composer event before explicit exit', async () => {
   const env = { ...deployment };
-  const capture = prepareCapture({ requested: true, owner, env, stats: { cloudRunId }, version: '1.5.95' });
+  const capture = prepareCapture({ verified: true, owner, env, version: '1.5.95' });
   const child = spawn(process.execPath, ['-e', `
     const inspector = require('./selector-inspector').forDesktop();
     const point = 'waitForComposerAfterSmsLineClick';
@@ -118,7 +102,7 @@ test('a failed worker flushes its last missing-composer event before explicit ex
   const [code] = await once(child, 'close');
   assert.equal(logs, '');
   assert.equal(code, 1);
-  const { body } = await review({ selectorCapture: capture, lastRunUserId: owner, runState: 'complete' })();
+  const body = { bundle: require('../monetization/web/lib/selectorEvidence.cjs').cleanRunEvidence(await capture.forReport(owner), cloudRunId) };
   assert.equal(body.bundle.schema, 'statflobot.selector.v1');
   assert.equal(body.bundle.runId, cloudRunId);
   assert.equal(body.bundle.events[0].reason, 'composer_missing');
@@ -146,7 +130,7 @@ test('backpressure retains the newest pending frame through controlled worker ex
   capture.bind(child);
   const [code] = await once(child, 'close');
   assert.equal(code, 2);
-  const bundle = capture.bundle();
+  const bundle = await capture.forReport(owner);
   assert.deepEqual(bundle.events.map(e => e.step), [1, 3]);
   assert.equal(bundle.dropped, 1);
 });
@@ -168,10 +152,8 @@ test('a stuck diagnostic reader cannot indefinitely delay shutdown or change its
   assert.equal(code, 0);
 });
 
-test('bad frames, excess bytes and routine polls cannot displace first, recent or failure evidence', () => {
+test('bad frames, excess bytes and routine polls cannot displace first, recent or failure evidence', async () => {
   const { capture, pipe, close } = fixture();
-  capture.announce('run-2027-01-01T01-00-00-000Z.log');
-  capture.announce('untrusted-path.log');
   pipe.write('not JSON\n{}\n');
   pipe.write('x'.repeat(256 * 1024));
   pipe.write('overflow\n');
@@ -179,11 +161,9 @@ test('bad frames, excess bytes and routine polls cannot displace first, recent o
     pipe.write(JSON.stringify({ step, transition: step === 2 ? 'blocked' : 'observed' }) + '\n');
   }
   close();
-  const bundle = capture.bundle();
+  const bundle = await capture.forReport(owner);
   assert.equal(bundle.dropped, 43);
   assert.equal(bundle.events.length, 160);
-  assert.equal(bundle.runId, 'run-2027-01-01T01-00-00-000Z');
-  assert.equal(bundle.localOnly, true);
   assert.deepEqual(bundle.events.slice(0, 3).map(e => e.step), [1, 2, 43]);
   assert.equal(bundle.events.at(-1).step, 200);
   assert.doesNotMatch(JSON.stringify(bundle), /overflow|untrusted-path/);
@@ -192,54 +172,32 @@ test('bad frames, excess bytes and routine polls cannot displace first, recent o
     large.pipe.write(JSON.stringify({ step, transition: 'unknown', spacer: 'x'.repeat(200 * 1024) }) + '\n');
   }
   large.close();
-  assert.ok(large.capture.bundle().dropped > 0);
-  assert.ok(Buffer.byteLength(JSON.stringify(large.capture.bundle().events)) < 5 * 1024 * 1024);
+  const capped = await large.capture.forReport(owner);
+  assert.ok(capped.dropped > 0);
+  assert.ok(Buffer.byteLength(JSON.stringify(capped)) < 128 * 1024);
+  assert.equal(capped.events.at(-1).step, 36);
+  assert.equal(capped.events.at(-1).before, null);
 });
 
-test('post-run review and discard require active verified ownership and the displayed run', async () => {
-  const { capture, pipe, close } = fixture({ cloudRunId });
-  const state = { selectorCapture: capture, lastRunUserId: owner, runState: 'running' };
-  const request = review(state);
+test('worker evidence stays bound to this run and owner while the report precedes process exit', async () => {
+  const { capture, pipe } = fixture();
   pipe.write('{"step":1}\n');
-  assert.equal((await request()).code, 409);
-  close();
-  assert.equal((await request()).code, 409);
-  state.runState = 'complete';
-  assert.equal((await request('')).code, 401);
-  assert.equal((await request('other-user')).code, 404);
-  assert.equal((await review(state, async () => ({ allowed: false }))()).code, 403);
-  assert.equal((await review(state, async () => ({ allowed: null }))()).code, 503);
-  assert.equal((await request()).body.bundle.runId, cloudRunId);
-  assert.equal((await request(owner, 'DELETE', 'other-run')).code, 409);
-  assert.equal((await request(owner, 'DELETE', cloudRunId)).code, 200);
-  assert.equal((await request()).code, 404);
-  assert.equal(capture.bundle(), false);
+  assert.equal(await capture.forReport('other-account'), null);
+  const pending = capture.forReport(owner);
+  pipe.end('{"step":2,"transition":"blocked"}');
+  assert.deepEqual((await pending).events.map(e => e.step), [1, 2]);
+  capture.discard();
+  assert.equal(await capture.forReport(owner), null);
 });
 
-test('worker backpressure and a rejected frame cannot silently hide missing steps', () => {
+test('stopping a worker with an open pipe retains complete events only', async () => {
   const { capture, pipe, close } = fixture();
-  pipe.write('{"step":1}\n{}\n{"step":5}\n');
+  pipe.write('{"step":1}\n{}\n{"step":5}\n{"step":');
+  const bundle = await capture.forReport(owner);
+  assert.equal(bundle.dropped, 3);
+  assert.deepEqual(bundle.events.map(e => e.step), [1, 5]);
+  capture.discard();
   close();
-  assert.equal(capture.bundle().dropped, 3);
-  assert.deepEqual(capture.bundle().events.map(e => e.step), [1, 5]);
-});
-
-test('stopped uploads resolve to the correct cloud row; a new launch invalidates outstanding reviews', async () => {
-  const { capture, close } = fixture();
-  const state = { selectorCapture: capture, lastRunUserId: owner, runState: 'idle' };
-  capture.stopping();
-  close();
-  const read = review(state)();
-  await new Promise(resolve => setImmediate(resolve));
-  capture.stopped(cloudRunId);
-  assert.equal((await read).body.bundle.runId, cloudRunId);
-  const stale = await review(state, async () => {
-    capture.discard();
-    state.selectorCapture = create();
-    return { allowed: true };
-  })();
-  assert.equal(stale.code, 404);
-  assert.deepEqual(stale.body, { ok: false });
 });
 
 const ownerAccess = { allowed: true, reason: 'admin', isOwner: true };

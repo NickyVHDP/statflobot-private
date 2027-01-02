@@ -7,7 +7,6 @@ import LogPanel from './components/LogPanel.jsx';
 import RunMap from './components/RunMap.jsx';
 import EmbeddedBrowserPanel from './components/EmbeddedBrowserPanel.jsx';
 import CompletionModal from './components/CompletionModal.jsx';
-import SupportDetails, { SupportCapture } from './components/SupportDetails.jsx';
 import { completionStatus, runFailed, runGuidance, runIncomplete, runNeedsReview } from './lib/runGuidance.js';
 import LoginBanner from './components/LoginBanner.jsx';
 import MessageEditor from './components/MessageEditor.jsx';
@@ -102,16 +101,6 @@ function AppInner() {
     mode: 'live',
     delay: 'safe',
   });
-  const selectorConsent = useRef(false);
-  const [captureEnabled, setCaptureEnabled] = useState(false);
-  const [hasCaptureRequest, setHasCaptureRequest] = useState(false);
-  const [reviewOwner, setReviewOwner] = useState(null);
-  useEffect(() => {
-    selectorConsent.current = false;
-    setCaptureEnabled(false);
-    setHasCaptureRequest(false);
-    setReviewOwner(null);
-  }, [user?.id]);
   const [everyoneMode, setEveryoneMode] = useState({ first: false, next: false });
   const [everyoneModeConfirm, setEveryoneModeConfirm] = useState({ show: false, mode: null });
   const [everyoneModeGuide, setEveryoneModeGuide] = useState(null);
@@ -449,7 +438,6 @@ function AppInner() {
     });
 
     socket.on('run:started', () => {
-      setReviewOwner(null);
       setRunState('running');
       setLastRunStatus(null);
       setCompletionStats(null);
@@ -590,13 +578,6 @@ function AppInner() {
     try {
       // Attach a fresh JWT so the server can verify access on every run.
       const token = await getAccessToken();
-      // One explicit request per launch. Never put consent in saved settings.
-      const selectorCapture = !!window.electron?.isElectron && selectorConsent.current;
-      if (window.electron?.isElectron) {
-        selectorConsent.current = false;
-        setCaptureEnabled(false);
-        setHasCaptureRequest(selectorCapture);
-      }
 
       const res = await fetch('/api/start', {
         method: 'POST',
@@ -604,7 +585,7 @@ function AppInner() {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ ...config, everyoneMode, selectorCapture }),
+        body: JSON.stringify({ ...config, everyoneMode }),
       });
 
       if (res.status === 403) {
@@ -766,9 +747,7 @@ function AppInner() {
   // isAdmin is already derived in useSubscription from the account payload
   // isElectron: true when running inside the Electron desktop app
   const isElectron = !!window.electron?.isElectron;
-  const canReviewSelectors = isElectron && ['idle', 'complete'].includes(runState) && !loginState;
-  const inspectionOpen = canReviewSelectors && reviewOwner === user.id;
-  const reviewCapture = () => setReviewOwner(user.id);
+  const canReviewSelectors = ['idle', 'complete'].includes(runState) && !loginState;
 
   // "complete" is the process lifecycle state, not proof the list finished.
   // Reconnected dashboards may have only the server stats, not the exit event.
@@ -973,18 +952,6 @@ function AppInner() {
                 onEveryoneModeToggle={handleEveryoneModeToggle}
                 onEveryoneModeHelp={openEveryoneModeHelp}
               />
-              {isElectron && (
-                <SupportCapture
-                  disabled={!canReviewSelectors}
-                  enabled={captureEnabled}
-                  requested={hasCaptureRequest}
-                  onChange={checked => {
-                    selectorConsent.current = checked;
-                    setCaptureEnabled(checked);
-                  }}
-                  onReview={reviewCapture}
-                />
-              )}
               <MessageEditor runState={runState} />
             </div>
 
@@ -1011,8 +978,7 @@ function AppInner() {
                 </div>
               )}
               <div className="flex-1 min-h-0 flex flex-col">
-                {/* Unmounting the panel detaches the native BrowserView before local selection. */}
-                {inspectionOpen ? null : window.electron?.embeddedBrowser
+                {window.electron?.embeddedBrowser
                   ? <EmbeddedBrowserPanel runState={runState} lastRunStatus={lastRunStatus} />
                   : isAdmin && showRawLogs
                     ? <LogPanel logs={logs} runState={runState} lastRunStatus={lastRunStatus} lastRunLogFile={lastRunLogFile} onClear={handleClearLogs} />
@@ -1128,25 +1094,12 @@ function AppInner() {
         <CompletionModal
           stats={completionStats || stats}
           status={lastRunStatus}
-          onReviewSelectors={canReviewSelectors && hasCaptureRequest ? reviewCapture : null}
           onClose={runIncomplete(completionStats || stats) ? () => setShowCompletion(false) : handleNewRun}
           onSendReport={() => {
             const run = completionStats || stats;
             const supportStatus = runIncomplete(run) ? run.status : lastRunStatus === 'error' ? 'error' : 'completed_with_errors';
             setShowCompletion(false);
             window.location.href = `/support?attachLatestLog=1&failedRunPrompt=1&runStatus=${encodeURIComponent(supportStatus)}`;
-          }}
-        />
-      )}
-
-      {inspectionOpen && (
-        <SupportDetails
-          key={user.id + ':' + (stats?.cloudRunId ?? '')}
-          expectedRunId={stats?.cloudRunId}
-          onClose={() => setReviewOwner(null)}
-          onDiscard={() => {
-            setHasCaptureRequest(false);
-            setReviewOwner(null);
           }}
         />
       )}

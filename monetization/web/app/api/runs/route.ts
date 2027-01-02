@@ -1,12 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
 import { isAdminEmail } from '@/lib/admin';
-import { redactDiagnosticText, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
+import { isUuid, redactDiagnosticText, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
+import { cleanRunEvidence } from '../../../lib/selectorEvidence.cjs';
 
 // Max length for the sanitized log field (matches the reporter's MAX_LOG_CHARS)
 const MAX_LOG_BYTES = 10_000;
 const HISTORY_DAYS = 30;
 const HISTORY_LIMIT = 100;
+// The desktop report handoff times out after eight seconds, including network
+// time. Give the primary history write priority and reserve time for its reply.
+const EVIDENCE_BUDGET_MS = 6_000;
+const EVIDENCE_WRITE_MS = 1_200;
 
 function normalizeStatus(value: unknown): string {
   const requested = String(value ?? 'completed');
@@ -51,7 +56,7 @@ export async function GET(req: NextRequest) {
     .limit(HISTORY_LIMIT);
 
   if (error) {
-    console.error(`[api/runs] history error userId=${user.id}:`, error.message);
+    console.error('[api/runs] history unavailable');
     return NextResponse.json({ ok: false, error: 'Failed to load run history' }, { status: 500 });
   }
 
@@ -76,6 +81,7 @@ export async function GET(req: NextRequest) {
  * Authenticated via Bearer JWT (the user's Supabase access token).
  */
 export async function POST(req: NextRequest) {
+  const evidenceDeadline = Date.now() + EVIDENCE_BUDGET_MS;
   const user = await getAuthUser(req);
   if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
 
@@ -130,10 +136,27 @@ export async function POST(req: NextRequest) {
   }).select('id').single();
 
   if (error) {
-    console.error(`[api/runs] insert error userId=${user.id}:`, error.message);
+    console.error('[api/runs] run insert failed');
     return NextResponse.json({ error: 'Failed to save run' }, { status: 500 });
   }
 
-  console.log(`[api/runs] saved userId=${user.id} status=${normalizedStatus} sent=${Number(sent_count) || 0}`);
+  // The caller may only attach evidence to this freshly inserted, authenticated
+  // run. Never accept a target run ID, raw trace, or user ID from the bundle.
+  // Keep the extra insert short and best-effort: losing evidence must not turn
+  // a successful history write into a retry or duplicate a run.
+  if (body.selector_evidence != null && isUuid(saved?.id) && Date.now() < evidenceDeadline) {
+    try {
+      const bundle = cleanRunEvidence(body.selector_evidence, saved.id);
+      const remaining = Math.min(EVIDENCE_WRITE_MS, evidenceDeadline - Date.now());
+      if (bundle && remaining > 0) {
+        const { error: evidenceError } = await svc.from('run_selector_evidence')
+          .insert({ run_id: saved.id, bundle })
+          .abortSignal(AbortSignal.timeout(remaining));
+        if (evidenceError) console.warn('[api/runs] selector evidence unavailable');
+      }
+    } catch {
+      console.warn('[api/runs] selector evidence unavailable');
+    }
+  }
   return NextResponse.json({ ok: true, runId: saved?.id ?? null });
 }

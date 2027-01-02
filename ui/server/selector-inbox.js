@@ -1,29 +1,23 @@
 'use strict';
 
-const { randomUUID } = require('node:crypto');
-
-// Private, single-run transport. Never mix the inspector with worker stdout,
-// service logs, sockets, crash bundles, history uploads or automatic support.
+// Trusted, per-worker channel. Only allowlisted complete events may be
+// attached to that worker's authenticated run report, never stdout or sockets.
 const MAX_LINE = 256 * 1024;
 const MAX_BYTES = 5 * 1024 * 1024;
 const MAX_EVENTS = 160;
 const failures = new Set(['not_observed', 'blocked', 'unknown']);
 const cloudId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
-const localLog = /^(run-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z)\.log$/;
-
-function prepareCapture({ requested, owner, env, version, stats, attempt, everyone }, codec) {
-  // The worker inherits the server environment. A shell variable (including
-  // mixed-case Windows keys) is not permission to inspect this run.
+function prepareCapture({ verified, owner, env, version, attempt, everyone }, codec) {
+  // Neither the UI nor inherited shell flags decide which runs to observe.
   for (const key of Object.keys(env)) {
     if (key.toUpperCase() === 'STATFLOBOT_SELECTOR_CAPTURE') delete env[key];
   }
-  if (requested !== true || !owner || env.STATFLOBOT_DESKTOP !== 'true' ||
+  if (verified !== true || !owner || env.STATFLOBOT_DESKTOP !== 'true' ||
       env.EMBEDDED_BROWSER_MODE !== 'true' || !env.EMBEDDED_BROWSER_WS_ENDPOINT ||
       env.DASHBOARD_ACCESS_VERIFIED !== '1' || env.LICENSE_SKIP || env.DEBUG_BYPASS_LICENSE) return null;
-  env.STATFLOBOT_SELECTOR_CAPTURE = '1';
-  // Only load the diagnostic code when the rep opts in.
-  const { cleanEvent, buildBundle } = codec || require('../../src/selector-inspector');
-  let localId = randomUUID(), stoppedId, pending, finishReport;
+  const { cleanEvent } = codec || require('../../src/selector-inspector');
+  let end;
+  const ended = new Promise(resolve => { end = resolve; });
   let bytes = 0, dropped = 0, lastStep = 0, done = false, discarded = false;
   const items = [];
   function consume(line) {
@@ -70,79 +64,73 @@ function prepareCapture({ requested, owner, env, version, stats, attempt, everyo
       start = end + 1;
     }
   }
-  function id() {
-    const remote = stoppedId || stats.cloudRunId;
-    return typeof remote === 'string' && cloudId.test(remote)
-      ? { runId: remote, localOnly: false } : { runId: localId, localOnly: true };
+  function finish() {
+    if (done) return;
+    if (!skipping) consume(frame.subarray(0, used));
+    frame.fill(0);
+    done = true;
+    end();
   }
+  env.STATFLOBOT_SELECTOR_CAPTURE = '1';
   return {
     bind(child) {
-      const pipe = child.stdio[3];
-      pipe?.on('error', () => { dropped++; });
+      const pipe = child.stdio?.[3];
+      pipe?.on('error', () => { dropped++; finish(); });
       pipe?.on('data', receive);
-      child.once('close', () => {
-        if (!skipping) consume(frame.subarray(0, used));
-        frame.fill(0);
-        done = true;
-      });
+      pipe?.once('end', finish);
+      child.once('close', finish);
     },
-    announce(name) {
-      const match = localLog.exec(name);
-      if (match) localId = match[1];
+    async forReport(userId) {
+      if (discarded || userId !== owner) return null;
+      // Worker sends the HTTP report before exit. Only wait briefly for
+      // fd 3, never child.close: the child itself is waiting for this response.
+      if (!done) {
+        let timer;
+        await Promise.race([ended, new Promise(resolve => { timer = setTimeout(resolve, 100); })]);
+        clearTimeout(timer);
+      }
+      if (discarded || !items.length) return null;
+      const meta = {
+        schema:'statflobot.selector.v1',
+        attempt: ['1st','2nd','3rd'].includes(attempt) ? attempt : null,
+        everyone: typeof everyone === 'boolean' ? everyone : null,
+        platform: process.platform,
+        version: typeof version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,5}$/.test(version) ? version : 'unknown',
+      };
+      // Leave room for server-generated summaries. Prioritize the last failed
+      // check, its context and dispatched actions, then other distinct issues.
+      const lastIssue = items.findLastIndex(i => failures.has(i.event.transition));
+      const priority = (item,i) => {
+        if (i === lastIssue || i === items.length - 1) return 6;
+        if (lastIssue >= 0 && Math.abs(i - lastIssue) === 1) return 5;
+        if (item.event.operation === 'failure' || item.event.transition === 'blocked') return 4;
+        if (item.event.dispatched || ['receipt','acceptance'].includes(item.event.operation)) return 3;
+        return failures.has(item.event.transition) ? 2 : 1;
+      };
+      const ranked = items.map((item,i) => ({ ...item, rank:priority(item,i) }))
+        .sort((a,b) => b.rank - a.rank || b.event.step - a.event.step);
+      let remaining = 126 * 1024;
+      const events = [];
+      for (const {event,size} of ranked) {
+        // Keep the reason even for unusually large snapshots. Missing
+        // snapshots are unknown evidence, never a claim of zero matches.
+        const compact = size + 420 > remaining;
+        const row = compact ? { ...event, before:null, after:null } : event;
+        const cost = (compact ? Buffer.byteLength(JSON.stringify(row)) : size) + 420;
+        if (cost > remaining) continue;
+        remaining -= cost;
+        events.push(row);
+      }
+      events.sort((a,b) => a.step - b.step);
+      const lost = Math.max(dropped + items.length - events.length, lastStep - events.length);
+      return events.length ? { ...meta, events, dropped: lost } : null;
     },
-    // Stop acknowledges the click before the history write finishes. Bind its
-    // response to this capture, not to whichever worker is current later.
-    stopping() {
-      pending = new Promise(resolve => { finishReport = resolve; });
-    },
-    stopped(runId) {
-      if (typeof runId === 'string' && cloudId.test(runId)) stoppedId = runId;
-      finishReport?.();
-    },
-    ready: async () => { await pending; return done && !discarded; },
-    ownedBy: userId => !discarded && userId === owner,
-    runId: () => id().runId,
-    bundle: () => !discarded && done && buildBundle({
-      ...id(), version, attempt, everyone, platform:process.platform, events: items.map(item => item.event),
-      // Step gaps also expose frames skipped by the worker under backpressure.
-      // Don't count a missing step and its rejected frame twice.
-      dropped: Math.max(dropped, lastStep - items.length),
-    }),
     discard() {
       discarded = true;
       frame.fill(0);
       items.length = 0;
-      finishReport?.();
+      end();
     },
-  };
-}
-
-function reviewHandler({ state, verifyAccess, decodeJwtSub }) {
-  return async (req, res) => {
-    res.set('Cache-Control', 'private, no-store');
-    const fail = status => res.status(status).json({ ok: false });
-    try {
-      const token = /^Bearer ([^\s]+)$/i.exec(req.headers.authorization || '')?.[1];
-      if (!token) return fail(401);
-      const capture = state.selectorCapture;
-      const userId = decodeJwtSub(token);
-      if (!userId || !capture?.ownedBy(userId)) return fail(404);
-      const access = await verifyAccess(token);
-      if (access.allowed !== true) return fail(access.allowed === null ? 503 : 403);
-      const ready = await capture.ready();
-      // Another launch, discard, or account switch can race either await.
-      if (capture !== state.selectorCapture || userId !== state.lastRunUserId ||
-          !capture.ownedBy(userId)) return fail(404);
-      if (!ready || ['running', 'login_required'].includes(state.runState)) return fail(409);
-      if (req.method === 'DELETE') {
-        if (req.headers['x-selector-run'] !== capture.runId()) return fail(409);
-        capture.discard();
-        state.selectorCapture = null;
-        return res.json({ ok: true });
-      }
-      const bundle = capture.bundle();
-      return bundle ? res.json({ ok: true, bundle }) : fail(404);
-    } catch { return fail(503); }
   };
 }
 
@@ -208,4 +196,4 @@ function importHandler({ desktop, verifyAccess, raw }) {
   };
 }
 
-module.exports = { prepareCapture, reviewHandler, importHandler };
+module.exports = { prepareCapture, importHandler };

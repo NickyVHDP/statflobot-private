@@ -62,7 +62,18 @@ export default function ControlCard({ config, setConfig, runState, onStart, onSt
     >
       <div>
         <h2 className="text-sm font-semibold" style={{ color: '#f1f5f9' }}>Run Configuration</h2>
-        <p className="text-xs mt-0.5" style={{ color: '#64748b' }}>Set parameters and launch the bot</p>
+        {window.electron?.isElectron ? (
+          <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+            Run history automatically includes button and layout checks for support. No message text or screenshots.{' '}
+            <a className="underline hover:text-slate-200" href="https://statflobot.store/privacy"
+              target="_blank" rel="noopener noreferrer" onClick={event => {
+                if (window.electron?.openExternal) {
+                  event.preventDefault();
+                  window.electron.openExternal(event.currentTarget.href);
+                }
+              }}>Privacy</a>
+          </p>
+        ) : <p className="text-xs mt-0.5" style={{ color: '#64748b' }}>Set parameters and launch the bot</p>}
       </div>
 
       {/* List selector */}

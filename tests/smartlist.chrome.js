@@ -182,7 +182,7 @@ test('Smart Lists: offline real DOM and embedded bridge', { timeout: 120000 }, a
       plugins:[{ name:'offline', setup(b) {
         b.onResolve({ filter:/cloudApi\.js|RunFollowupThread\.jsx/ }, () => ({path:'fixture',namespace:'offline'}));
         b.onLoad({filter:/.*/,namespace:'offline'}, () => ({
-          contents:"export const fetchReliabilityReview=async()=>window.payload; export const cleanExpiredDashboardHistory=()=>{throw Error('read only')}; export default ()=>null;",
+          contents:"export const getAccessToken=async()=>null; export const fetchReliabilityReview=async()=>window.payload; export const cleanExpiredDashboardHistory=()=>{throw Error('read only')}; export default ()=>null;",
         }));
       } }],
     });

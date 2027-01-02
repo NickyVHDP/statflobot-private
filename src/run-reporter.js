@@ -224,6 +224,11 @@ async function report(stats, opts = {}) {
 
   const canUseLocal = Boolean(dashboardPort && reportToken);
   const canUseCloud = Boolean(cloudUrl && token);
+  // Complete the private event stream before the desktop assembles the
+  // history payload. This is bounded and never waits for a cloud request.
+  if (canUseLocal && process.env.STATFLOBOT_SELECTOR_CAPTURE === '1') {
+    try { await require('./selector-pipe').drain(); } catch { /* report the run anyway */ }
+  }
   if (!canUseLocal && !canUseCloud) {
     console.log(
       `[RUN_REPORT_ENV_MISSING] RUFLO_CLOUD_URL=${cloudUrl ? 'set' : 'MISSING'} ` +

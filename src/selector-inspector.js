@@ -194,6 +194,8 @@ function plan(fn, args) {
 // observing a control must not replay or replace the underlying operation.
 function observeInteraction(execute, inspect, spec) {
   let before = null, selected = null, scope = null;
+  let receiptMatches;
+  const receipt = spec.operation === 'acceptance' || spec.operation === 'receipt';
   let listening = false, dispatched = false, change = false;
   const seen = ev => {
     try {
@@ -208,6 +210,8 @@ function observeInteraction(execute, inspect, spec) {
       scope = region || null;
       if (selector) spec.selector = selector;
       if (why) spec.rationale = why;
+      // Finish checking the real receipt before sampling the surrounding UI.
+      if (receipt) { receiptMatches = matches; return; }
       before = inspect(spec, selected, scope, matches);
       if (before && selected && !listening) {
         window.addEventListener('click',seen,true);
@@ -233,9 +237,8 @@ function observeInteraction(execute, inspect, spec) {
     const defer = !failed && spec.operation === 'dispatch' && dispatched;
     const read = ['inspect','check','acceptance','receipt','settle','duplicate'].includes(spec.operation);
     if (!defer && (!before || !read || failed || dispatched || change)) {
-      try { after = inspect(spec, selected, scope?.isConnected ? scope : null); } catch { /* best effort */ }
+      try { after = inspect(spec, selected, scope?.isConnected ? scope : null, receiptMatches); } catch { /* best effort */ }
     }
-    if (['acceptance','receipt'].includes(spec.operation) && before) { after = before; before = null; }
     const evidence = { before,after,dispatched:dispatched || (selected && !listening ? null : false),
       change, selector:spec.selector, rationale:spec.rationale };
     return {value, evidence, failed};
@@ -272,8 +275,8 @@ function classify(spec, value, evidence) {
   return ['unknown',evidence.after?.matchCount === 0 ? 'control_missing' : 'unknown'];
 }
 
-// A dedicated bounded pipe, never console.log, message text, run history or
-// an automatic report. The worker can exit with no reader; fail quietly.
+// Structural observations use a dedicated bounded pipe, never console.log
+// or raw log text. The worker can exit with no reader; fail quietly.
 const {pipeWriter} = require('./selector-pipe');
 
 function createInspector({origin, write}) {

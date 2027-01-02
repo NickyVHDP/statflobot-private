@@ -1,7 +1,7 @@
 'use strict';
 
 // node --test tests/selector-inspector-ui.chrome.js
-// Exercise the real app, collector, consent, review and download. The local
+// Exercise the real app, automatic evidence read and legacy file import. The local
 // dashboard API and socket are fakes; no live worker, CRM or network calls.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -13,6 +13,7 @@ const { snapshot } = require('../src/selector-snapshot');
 const { buildBundle } = require('../src/selector-inspector');
 
 const runId = '00000000-0000-4000-8000-000000000095';
+const otherRunId = '00000000-0000-4000-8000-000000000096';
 const client = path.resolve(__dirname, '../ui/client');
 
 async function appBundle() {
@@ -30,7 +31,7 @@ async function appBundle() {
       name: 'offline',
       setup(builder) {
         builder.onResolve({ filter: /socket.io-client|hooks\/use(Auth|Subscription)\.js$|lib\/cloudApi|\.jsx$/ }, args => {
-          if (/\/(App|AppNav|SupportDetails|AdminPanel|AdminSupportReports|SelectorInspector|ControlCard|CompletionModal|EmbeddedBrowserPanel)\.jsx$/.test(args.path)) return;
+          if (/\/(App|AppNav|AdminPanel|AdminSupportReports|ReliabilityReview|SelectorInspector|ControlCard|CompletionModal|EmbeddedBrowserPanel)\.jsx$/.test(args.path)) return;
           return { path: 'fixture', namespace: 'mock' };
         });
         builder.onLoad({ filter: /.*/, namespace: 'mock' }, () => ({
@@ -48,6 +49,11 @@ async function appBundle() {
               hasAccess:true, refresh:async () => ({ hasAccess:true }),
             });
             export const fetchAdminSupportReports = async () => ({ reports:[] });
+            export const fetchReliabilityReview = async () => ({runs:[
+              {id:'${runId}',actorName:'Run One',sent_count:0,skipped_count:0,failed_count:1,needsReview:true},
+              {id:'${otherRunId}',actorName:'Run Two',sent_count:1,skipped_count:0,failed_count:0,needsReview:false},
+            ]});
+            export const cleanExpiredDashboardHistory = async () => { throw Error('read only'); };
             export const fetchAdminSupportDiagnostics = async () => { throw Error('no customer reads'); };
             export const resolveAdminSupportReport = async () => { throw Error('no notifications'); };
             export const fetchOwnerAiSummary = async () => ({summary:''});
@@ -64,7 +70,7 @@ async function appBundle() {
   return result.outputFiles[0].text;
 }
 
-test('customer reviews a one-run file; only the owner can import and compare without CRM actions', async t => {
+test('no customer diagnostic prompt; owner-only inspection binds to the selected run and keeps legacy files local', async t => {
   const script = await appBundle();
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   t.after(() => browser.close());
@@ -122,98 +128,109 @@ test('customer reviews a one-run file; only the owner can import and compare wit
         return new Response(JSON.stringify({ok:false}), {status:window.statusCode});
       }
       if (path === '/api/start') window.handlers['run:started']();
-      if (path === '/api/selector-inspector') {
+      if (path.startsWith('/api/proxy/admin/selector-evidence?')) {
+        if (window.hold) {
+          window.heldSignal = options.signal;
+          await new Promise(resolve => { window.releaseFetch = resolve; });
+        }
         return new Response(JSON.stringify({ ok:true, bundle }), {status:window.statusCode});
       }
       return new Response(JSON.stringify({ ok:true, isDesktop:true, routeListIncludesDiagnosticsCapture:true }));
     };
   }, bundle);
   await page.addScriptTag({content:script});
-  const capture = page.getByRole('checkbox', {name:/Save extra details/});
-  const review = page.getByRole('button', {name:'Review support details'});
-  const start = page.getByRole('button', {name:'Start Run', exact:true});
-  const dialog = page.getByRole('dialog', {name:'Support details'});
-  const download = dialog.getByRole('button', {name:'Download support file'});
   const getCalls = path => page.evaluate(path => window.calls.filter(c => c.path === path), path);
-  assert.equal(await capture.isChecked(), false);
-  await capture.check();
+  const route='/api/admin/selector-inspector/import';
+  const evidenceUrl=id=>'/api/proxy/admin/selector-evidence?runId='+id;
+  const start = page.getByRole('button', {name:'Start Run', exact:true});
+  const inspect = page.getByRole('button', {name:'Inspect controls', exact:true});
+  const inspector = page.getByRole('dialog', {name:'Selector Inspector'});
+  const assertNoPrompt = async () => {
+    assert.doesNotMatch(await page.locator('#app').innerText(),
+      /Save extra details|Support details|Review saved details|Selector Inspector|Download support file|Inspect controls/i);
+    assert.equal((await getCalls('/api/selector-inspector')).length, 0);
+    assert.equal((await getCalls(route)).length, 0);
+    assert.equal((await getCalls(evidenceUrl(runId))).length, 0);
+  };
+  await start.waitFor();
+  await page.getByText(/Run history automatically includes/).waitFor();
+  assert.equal(await page.getByRole('link',{name:'Privacy'}).getAttribute('href'),'https://statflobot.store/privacy');
+  await assertNoPrompt();
   await start.click();
   await page.waitForFunction(() => window.calls.some(c=>c.path === '/api/start'));
-  assert.equal(JSON.parse((await getCalls('/api/start'))[0].body).selectorCapture, true);
-  assert.ok(await capture.isDisabled());
-  assert.equal(await review.count(), 0);
-  assert.equal((await getCalls('/api/selector-inspector')).length, 0);
+  assert.equal('selectorCapture' in JSON.parse((await getCalls('/api/start'))[0].body),false);
   await page.evaluate(cloudRunId => window.handlers['run:complete']({
     stats:{ status:'failed', failed:1, cloudRunId }, exitCode:1,
   }), runId);
-  await page.getByText('Would you like to send this run to support?').waitFor();
-  assert.equal(await review.count(), 2, 'link in summary and dashboard');
-  await review.last().click();
-  await dialog.getByText(/Some steps could not be saved/).waitFor();
-  assert.ok(await page.evaluate(() => window.hiddenView && window.viewListener === null), 'native view detached');
-  assert.ok(await download.isDisabled());
-  assert.equal(await dialog.getByRole('group', {name:'Offline control map'}).count(), 0);
-  assert.equal(await dialog.getByRole('combobox').count(),0);
-  assert.equal(await dialog.getByRole('checkbox').count(),1);
-  assert.equal(await page.getByRole('button',{name:'Admin'}).count(),0);
-  assert.doesNotMatch(await dialog.innerText(),/Intended element|Guided comparison|Bot choice|Selector Inspector|synthetic test/);
-  await dialog.getByText(/Preview exact JSON/).click();
-  assert.match(await dialog.locator('pre').innerText(), /statflobot.selector.v1/);
-  await dialog.getByRole('checkbox',{name:/reviewed these details/}).check();
-  const save = page.waitForEvent('download');
-  await download.click();
-  const fileContents = fs.readFileSync(await (await save).path());
-  const saved=JSON.parse(fileContents.toString('utf8'));
-  assert.equal(saved.runId,runId);
-  assert.equal(saved.comparisons,undefined);
-  assert.doesNotMatch(fileContents.toString(),/private-id|private draft|private label|offline-test|offline\.invalid/);
-  const route='/api/admin/selector-inspector/import';
-  assert.equal((await getCalls(route)).length,0);
-  assert.equal(await page.evaluate(() => window.activations), 0);
-  assert.deepEqual((await getCalls('/api/selector-inspector')).map(x=>x.method), ['GET']);
-  assert.equal((await getCalls('/api/start')).length, 1);
-  await dialog.getByRole('button', {name:'Discard details'}).click();
-  await dialog.waitFor({state:'hidden'});
-  const discarded = (await getCalls('/api/selector-inspector')).at(-1);
-  assert.equal(discarded.method,'DELETE');
-  assert.equal(discarded.headers['X-Selector-Run'],runId);
-  assert.equal(discarded.headers.Authorization,'Bearer offline-test');
+  await page.getByRole('button',{name:'Review & Send Report'}).waitFor();
+  await assertNoPrompt();
   await page.getByRole('button', {name:/Not now/}).click();
-  assert.equal(await capture.isChecked(), false);
   await start.click();
   await page.waitForFunction(() => window.calls.filter(c=>c.path === '/api/start').length === 2);
-  assert.equal(JSON.parse((await getCalls('/api/start'))[1].body).selectorCapture,false);
-  await page.evaluate(() => {
-    window.handlers['run:stopped']({ stats:{status:'stopped'} });
-    window.statusCode = 409;
-  });
-  await page.getByRole('button', {name:'Review saved details'}).click();
-  await dialog.getByText(/run is still finishing/).waitFor();
-  await page.evaluate(() => { window.statusCode = 404; });
-  await dialog.getByRole('button', {name:'Check again'}).click();
-  await dialog.getByText(/No saved details/).waitFor();
-  assert.equal(await download.count(), 0);
-  await page.keyboard.press('Escape');
-  await dialog.waitFor({state:'hidden'});
-  await capture.check();
-  await page.evaluate(() => { window.statusCode = 200; });
-  await page.getByRole('button', {name:'Review saved details'}).click();
-  await dialog.getByRole('checkbox',{name:/reviewed these details/}).waitFor();
+  assert.equal('selectorCapture' in JSON.parse((await getCalls('/api/start'))[1].body),false);
+  await page.evaluate(() => window.handlers['run:stopped']({ stats:{status:'stopped'} }));
+  await assertNoPrompt();
+  assert.equal(await page.getByRole('button',{name:'Admin'}).count(),0);
+
   await page.evaluate(() => window.changeUser({id:'other'}));
-  await dialog.waitFor({state:'hidden'});
-  assert.equal(await capture.isChecked(), false, 'account changes reset pending consent');
   await page.getByRole('button',{name:'Admin'}).click();
-  await page.getByText('Customer Support Reports').waitFor();
   const openFile=page.getByRole('button',{name:'Open support file'});
-  assert.equal(await openFile.count(),0,'a non-owner does not get file analysis');
+  const first=page.getByRole('button',{name:/Run One/});
+  const second=page.getByRole('button',{name:/Run Two/});
+  await first.click();
+  assert.equal(await openFile.count(),0,'a non-owner cannot import files');
+  assert.equal(await inspect.count(),0,'a non-owner cannot inspect runs');
   await page.evaluate(() => window.changeUser({id:'owner'}));
   await openFile.waitFor();
+  await first.click();
+  await inspect.waitFor();
+  assert.equal((await getCalls(evidenceUrl(runId))).length,0,'never eagerly load the evidence');
+  await page.evaluate(()=>{window.statusCode=404;});
+  await inspect.click();
+  await page.getByText(/No saved control checks/).waitFor();
+  await page.evaluate(()=>{window.statusCode=403;});
+  await inspect.click();
+  await page.getByText(/owner account could not be verified/).waitFor();
+  assert.equal(await inspector.count(),0);
+
+  // A late response for the first selection must not appear under the second.
+  await page.evaluate(()=>{window.statusCode=200;window.hold=true;});
+  await inspect.click();
+  await page.waitForFunction(()=>window.heldSignal);
+  await second.click();
+  await page.waitForFunction(()=>window.heldSignal.aborted);
+  await page.evaluate(()=>{window.hold=false;window.releaseFetch();});
+  await inspect.click();
+  await page.getByText(/could not be matched to this run/).waitFor();
+  assert.equal((await getCalls(evidenceUrl(otherRunId))).length,1,'even a clean run can be inspected');
+  assert.equal(await inspector.count(),0);
+  await first.click();
+  await inspect.click();
+  await inspector.waitFor();
+  const lookup=(await getCalls(evidenceUrl(runId))).at(-1);
+  assert.equal(lookup.method,'GET');
+  assert.equal(lookup.headers.Authorization,'Bearer offline-test');
+  assert.equal(lookup.body,undefined);
+  assert.match(await inspector.innerText(),/Saved control checks for this run/);
+  assert.ok((await inspector.innerText()).includes(runId));
+  await inspector.getByText(/Preview exact JSON/).click();
+  assert.match(await inspector.locator('pre').innerText(), /statflobot.selector.v1/);
+  assert.equal((await getCalls(route)).length,0);
+  await page.evaluate(()=>window.changeUser({id:'other'}));
+  await inspector.waitFor({state:'hidden'});
+  assert.equal(await inspect.count(),0);
+  await page.evaluate(()=>window.changeUser({id:'owner'}));
+  await openFile.waitFor();
+
+  // A file exported before automatic run evidence still opens locally.
+  const fileContents=Buffer.from(JSON.stringify(bundle));
+  assert.doesNotMatch(fileContents.toString(),/private-id|private draft|private label|offline-test|offline\.invalid/);
+  const lookupsBeforeImport=(await getCalls(evidenceUrl(runId))).length;
   const input=page.getByLabel('Support JSON file');
   const attachment={name:'support.json',mimeType:'application/json',buffer:fileContents};
   await page.evaluate(()=>{window.statusCode=403;});
   await input.setInputFiles(attachment);
   await page.getByText(/owner account could not be verified/).waitFor();
-  const inspector=page.getByRole('dialog',{name:'Selector Inspector'});
   assert.equal(await inspector.count(),0);
   await page.evaluate(()=>{window.statusCode=200;});
   await input.setInputFiles(attachment);
@@ -241,6 +258,7 @@ test('customer reviews a one-run file; only the owner can import and compare wit
   assert.equal(await page.evaluate(()=>window.activations),0);
   assert.equal((await getCalls('/api/start')).length,2);
   assert.equal((await getCalls(route)).length,2);
+  assert.equal((await getCalls(evidenceUrl(runId))).length,lookupsBeforeImport);
   await page.evaluate(() => window.changeUser({id:'fixture'}));
   await inspector.waitFor({state:'hidden'});
   assert.equal(await openFile.count(),0);

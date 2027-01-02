@@ -59,9 +59,10 @@ test('two accepted sends survive an unverified end, nonzero exit, history and co
 
   const start = server.indexOf("child.on('close', (code, signal)");
   const close = server.slice(start, server.indexOf("\n  child.on('error'", start));
-  const state = { stats: desktop, lastRunLogFile: 'synthetic.log' };
+  const state = { stats: desktop, lastRunLogFile: 'synthetic.log', activeReportToken: 'current' };
   let finalStats;
   vm.runInNewContext(close, {
+    reportToken: 'current',
     state, console: { log() {} }, fs: { appendFileSync() {} }, bootLastPath: 'test-only',
     child: { on: (_, handler) => handler(exitCode, null) },
     io: { emit: (event, payload) => { if (event === 'run:complete') finalStats = payload.stats; } },

@@ -46,7 +46,7 @@ function bridge(dom, write, loseReply) {
   return {page,bot:load('statflo')};
 }
 
-test('opt-in inspection through the production serialized adapter', async t=>{
+test('automatic inspection through the production serialized adapter', async t=>{
   const browser=await chromium.launch({channel:'chrome',headless:true});
   t.after(()=>browser.close());
   const context=await browser.newContext({offline:true});
@@ -217,7 +217,7 @@ test('opt-in inspection through the production serialized adapter', async t=>{
     assert.equal(events.at(-1).reason,'renderer_error');
     assert.doesNotMatch(JSON.stringify(events),/PRIVATE/);
   });
-  await t.test('no opt-in, or a broken recorder, never changes a dispatch',async()=>{
+  await t.test('missing capture, or a broken recorder, never changes a dispatch',async()=>{
     for (const write of [null,()=>{throw Error('private');}]) {
       await dom.setContent(form(editor+send));
       await dom.evaluate(()=>{window.total=0;});
@@ -229,7 +229,7 @@ test('opt-in inspection through the production serialized adapter', async t=>{
     }
   });
   for (const scenario of ['clear','duplicate','draft_changed','dnc','cooldown']) {
-    await t.test('top premade with opt-in capture and '+scenario, async()=>{
+    await t.test('top premade with automatic capture and '+scenario, async()=>{
       const {page,events,total}=await setup(
         '<section data-testid="conversation-panel"><div class="rounded-2xl bg-blue-100" data-testid="PRIVATE_RECORD">PRIVATE_TEMPLATE</div>'+
         '<form><textarea id="message-input"></textarea>'+send.replace('<button','<button disabled')+'</form></section>');

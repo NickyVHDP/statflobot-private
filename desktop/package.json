@@ -1,6 +1,6 @@
 {
   "name": "statflobot",
-  "version": "1.5.96",
+  "version": "1.5.97",
   "description": "StatfloBot — Desktop wrapper for the StatfloBot web app",
   "main": "electron/main.js",
   "private": true,

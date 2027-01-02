@@ -73,7 +73,7 @@ jobs:
     needs: prepare
     # Retain the previous release's available runner pool for this rollout.
     # The same invocation must still produce both native architectures.
-    runs-on: ${{ github.ref_name == 'v1.5.96' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ${{ github.ref_name == 'v1.5.97' && 'macos-15-intel' || 'macos-latest' }}
 
     steps:
       - name: Checkout repo

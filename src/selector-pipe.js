@@ -1,6 +1,6 @@
 'use strict';
 
-// One private stream per opted-in worker. Never block interactions or fall
+// One private stream per verified desktop worker. Never block interactions or fall
 // back to stdout/stderr if the reader cannot keep up.
 let stream;
 let blocked = false;
@@ -32,8 +32,7 @@ function pipeWriter() {
   return write;
 }
 
-// process.exit() otherwise drops outstanding async writes. Only called once
-// the browser is closed, never while the bot is interacting with the page.
+// Flush at final reporting, before exit, never during interaction with the page.
 function drain() {
   if (finishing) return finishing;
   if (!stream || stream.destroyed || stream.errored) return;

@@ -5,6 +5,7 @@ import { summarizeReliability } from '../lib/ownerAttention.js';
 import { incompleteSummary, runIncomplete, skipBreakdown } from '../lib/runGuidance.js';
 import { exportOwnerRun, filterOwnerRuns, ownerSkipGuidance } from '../lib/ownerRunReview.js';
 import RunFollowupThread from './RunFollowupThread.jsx';
+import SelectorInspector from './SelectorInspector.jsx';
 
 function formatDate(value) {
   return value ? new Date(value).toLocaleString() : 'Unknown date';
@@ -166,7 +167,7 @@ function exportBundle(payload) {
   URL.revokeObjectURL(url);
 }
 
-export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
+export default function ReliabilityReview({ onLoaded, refreshToken = 0, canInspect = false }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -374,6 +375,7 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
                     <div className="text-[11px] mt-1" style={{ color: '#64748b' }}>{formatDate(selected.created_at)} · Runtime app {selected.app_version || 'unknown'} · {selected.platform || 'unknown platform'}</div>
                     <div className="text-[11px] mt-1" style={{ color: '#94a3b8' }}>{incompleteSummary(selected) || `${selected.sent_count} sent`} · {selected.skipped_count} skipped · {selected.failed_count} failed clients</div>
                   </div>
+                  {canInspect && <SelectorInspector runId={selected.id} />}
                   {selected.skipped_count > 0 && data.feedbackAvailable && <SkipObservation feedback={selected.skipFeedback} />}
                   {selected.skipped_count > 0 && (
                     <div className="rounded-lg p-3" style={{ background: 'rgba(245,158,11,0.07)', border: '1px solid rgba(245,158,11,0.18)' }}>
