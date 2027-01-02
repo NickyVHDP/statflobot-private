@@ -73,7 +73,7 @@ jobs:
     needs: prepare
     # Retain the previous release's available runner pool for this rollout.
     # The same invocation must still produce both native architectures.
-    runs-on: ${{ github.ref_name == 'v1.5.93' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ${{ github.ref_name == 'v1.5.94' && 'macos-15-intel' || 'macos-latest' }}
 
     steps:
       - name: Checkout repo
@@ -166,7 +166,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx electron-builder --mac --arm64 --x64 --publish always '--config.dmg.title=Install StatfloBot${arch}'
+        run: npx electron-builder --mac zip --arm64 --x64 --publish always
 
       # Verify the exact apps customers receive from the update ZIPs, not only
       # the mutable build directories. A locally-built 1.5.51 artifact exposed
@@ -211,14 +211,24 @@ jobs:
 
           echo "Both shipped Mac update archives have valid signatures, notarization tickets, and Gatekeeper approval ✓"
 
-      - name: Verify Mac installers match both validated update archives
+      # The parallel electron-builder DMG tasks stalled during previous releases.
+      # Package the exact notarized ZIP contents one architecture at a time.
+      - name: Build and verify Mac installers from both validated update archives
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./desktop/package.json').version")
+          BUILDER=$(node -p "require('./desktop/node_modules/app-builder-bin').appBuilderPath")
           for ARCH in x64 arm64; do
+            SOURCE="$RUNNER_TEMP/statflobot-signature-verify/$ARCH"
+            DMG="desktop/dist/StatfloBot-mac-$ARCH.dmg"
+            ln -s /Applications "$SOURCE/Applications"
+            hdiutil create -volname "Install StatfloBot $ARCH" -srcfolder "$SOURCE" -fs APFS -format UDZO "$DMG"
+            hdiutil verify "$DMG"
+            "$BUILDER" blockmap --input "$DMG" --output "$DMG.blockmap"
             MOUNT_DIR="$RUNNER_TEMP/installer-$ARCH"
             hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT_DIR" "desktop/dist/StatfloBot-mac-$ARCH.dmg"
             trap 'hdiutil detach "$MOUNT_DIR"' EXIT
+            test "$(readlink "$MOUNT_DIR/Applications")" = /Applications
             APP="$MOUNT_DIR/StatfloBot.app"
             test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION"
             EXPECTED="$ARCH"
@@ -240,6 +250,8 @@ jobs:
             cmp src/page-structure.js "$APP/src/page-structure.js"
             cmp src/diagnostic-privacy.js "$APP/src/diagnostic-privacy.js"
             cmp src/dnc-activity.js "$APP/src/dnc-activity.js"
+            cmp ui/server/index.js "$APP/ui/server/index.js"
+            for BUNDLE in ui/client/dist/assets/*.js; do cmp "$BUNDLE" "$APP/$BUNDLE"; done
             echo "=== $APPDIR ==="
             ls "$APP/node_modules/minimist/package.json"
             ls "$APP/node_modules/playwright/package.json"
@@ -275,6 +287,7 @@ jobs:
           cp "$x64_dmg"   desktop/dist/StatfloBot-mac-intel.dmg
 
           gh release upload "$TAG" \
+            "$arm64_dmg" "$arm64_dmg.blockmap" "$x64_dmg" "$x64_dmg.blockmap" \
             desktop/dist/StatfloBot-mac-apple-silicon.dmg \
             desktop/dist/StatfloBot-mac-intel.dmg \
             --clobber --repo NickyVHDP/statflobot-private
@@ -289,6 +302,14 @@ jobs:
           echo "$ASSETS"
           echo "$ASSETS" | grep -q 'StatfloBot-mac-apple-silicon\.dmg' || { echo "MISSING: StatfloBot-mac-apple-silicon.dmg"; exit 1; }
           echo "$ASSETS" | grep -q 'StatfloBot-mac-intel\.dmg'         || { echo "MISSING: StatfloBot-mac-intel.dmg";         exit 1; }
+          VERSION=${TAG#v}
+          for FILE in latest-mac.yml "StatfloBot-$VERSION-mac.zip"{,.blockmap} \
+            "StatfloBot-$VERSION-arm64-mac.zip"{,.blockmap} StatfloBot-mac-{arm64,x64}.dmg{,.blockmap} \
+            StatfloBot-mac-{apple-silicon,intel}.dmg; do
+            LOCAL=$(shasum -a 256 "desktop/dist/$FILE" | cut -d' ' -f1)
+            REMOTE=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets --jq ".assets[] | select(.name==\"$FILE\") | .digest")
+            test "$REMOTE" = "sha256:$LOCAL"
+          done
           echo "All Mac assets verified ✓"
 
   # ── Windows: x64 ────────────────────────────────────────────────────────────
@@ -381,6 +402,8 @@ jobs:
           cmp src/page-structure.js "$RESOURCES/src/page-structure.js"
           cmp src/diagnostic-privacy.js "$RESOURCES/src/diagnostic-privacy.js"
           cmp src/dnc-activity.js "$RESOURCES/src/dnc-activity.js"
+          cmp ui/server/index.js "$RESOURCES/ui/server/index.js"
+          for BUNDLE in ui/client/dist/assets/*.js; do cmp "$BUNDLE" "$RESOURCES/$BUNDLE"; done
           echo "=== src/main.js in packaged app ==="
           ls "$RESOURCES/src/main.js" || { echo "FATAL: src/main.js missing from packaged app"; exit 1; }
           echo "=== minimist in packaged node_modules ==="

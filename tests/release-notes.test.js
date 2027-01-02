@@ -12,6 +12,15 @@ const app = fs.readFileSync(path.join(root, 'ui/client/src/App.jsx'), 'utf8');
 const account = fs.readFileSync(path.join(root, 'ui/client/src/screens/AccountScreen.jsx'), 'utf8');
 const desktopPackage = require('../desktop/package.json');
 
+test('1.5.94 stays silent and leaves the prior diagnostics notice intact', async () => {
+  const release = await import('../ui/client/src/lib/releaseNotes.js');
+  for (const ctx of [{}, { isLifetime: true }, { isAdmin: true }]) {
+    assert.equal(release.shouldShowReleaseNotes('1.5.94', ctx), false);
+    assert.equal(release.getReleaseNotes('1.5.94', ctx), null);
+    assert.ok(release.getReleaseNotes('1.5.93', ctx));
+  }
+});
+
 test('1.5.93 explains automatic diagnostics separately from optional support reports', async () => {
   const release = await import('../ui/client/src/lib/releaseNotes.js');
   const disclosure = fs.readFileSync(path.join(root, 'monetization/web/app/privacy/page.tsx'), 'utf8');

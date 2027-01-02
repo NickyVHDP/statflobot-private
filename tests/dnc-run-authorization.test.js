@@ -19,58 +19,74 @@ function between(source, start, end) {
 }
 
 // Exercise the real handoff without starting Electron, the server or a bot.
-function runConfig(body) {
+const desktop = { STATFLOBOT_DESKTOP: 'true', EMBEDDED_BROWSER_MODE: 'true' };
+function runConfig(body, env = desktop, allowed = true) {
   const args = vm.runInNewContext('(function () {\n' +
     between(server, 'const LIST_MAP =', "app.post('/api/start'") +
     between(server, 'const { list, mode, delay, everyoneMode', '// ── Pre-spawn:') +
-    '\nreturn args; })()', { path, req: { body } });
+    '\nreturn args; })()', { path, req: { body }, process: { env }, access: { allowed },
+      res: { status: code => ({ json: () => code }) } });
+  return Array.isArray(args) ? workerConfig(args) : args;
+}
+
+function workerConfig(args) {
   return vm.runInNewContext(
     between(main, 'const argv = minimist', '// Normalise --list') +
     between(main, 'const processedClients = new Set()', '// ── Print startup') +
     '\nrunConfig', {
       minimist, process: { argv: ['node', ...args] },
-      listKey: body.list, maxClients: Infinity, answers: {}, config: { defaults: {} },
+      listKey: 'fixture', maxClients: Infinity, answers: {}, config: { defaults: {} },
     });
 }
 
-test('All Channels is a separate one-run grant, never inferred from Everyone Mode or truthy input', async () => {
+test('Start Run automatically enables verified DNC handling across lists, without a checkbox or client flag', async () => {
   const requests = [];
   const config = { list: '1st', mode: 'live', delay: 'safe' };
-  const consent = { checked: false, value: config.list };
-  const dncConsentRef = { current: consent };
+  const everyoneMode = { first: false, next: false };
+  assert.doesNotMatch(read('ui/client/src/components/ControlCard.jsx'), /dncConsentRef|dnc-run-scope|All Channels DNC/);
   const start = vm.runInNewContext(
     between(app, 'const startRun = useCallback', 'const handleIdentitySaved =') + '\nhandleStartRequest', {
-      config, dncConsentRef, everyoneMode: { first: true }, useCallback: fn => fn,
+      config, everyoneMode, useCallback: fn => fn,
       window: {}, lockedStatfloIdentity: true, hasAccess: true, isAdmin: false, backendDown: false,
       setStartBlockMessage() {}, setMessageBlockError() {}, getAccessToken: async () => '',
       refreshAccount: async () => ({ hasAccess: true, isAdmin: false }),
       fetch: async (url, options) => {
+        if (url === '/api/messages') return { ok: true, json: async () =>
+          ({ secondAttemptMessage: 'fixture', thirdAttemptMessage: 'fixture' }) };
         if (url === '/api/start') requests.push(JSON.parse(options.body));
         return { ok: true, json: async () => null };
       },
     });
-  async function launch(duringPreflight) {
-    const pending = start();
-    duringPreflight?.();
-    await pending;
-    await new Promise(resolve => setImmediate(resolve));
+  for (const list of ['1st', '2nd', '3rd']) {
+    config.list = list;
+    for (const enabled of [false, true]) {
+      everyoneMode.first = everyoneMode.next = enabled;
+      await start();
+      await new Promise(resolve => setImmediate(resolve));
+      const body = requests.shift();
+      assert.equal(body.list, list);
+      assert.equal(Object.hasOwn(body, 'logAllChannelsDnc'), false);
+      const run = runConfig(body);
+      assert.equal(run.logAllChannelsDnc, true);
+      assert.equal(run.everyoneMode, enabled ? (list === '1st' ? 'first' : 'next') : null);
+      assert.equal(requests.length, 0);
+    }
   }
-  await launch();
-  consent.checked = true;
-  await launch();
-  await launch();
-  consent.checked = true;
-  consent.value = '3rd';
-  await launch();
-  consent.value = '1st';
-  await launch(() => { consent.checked = true; });
-  await launch(() => { dncConsentRef.current = { ...consent }; });
-  assert.deepEqual(requests.map(body => runConfig(body).logAllChannelsDnc), [false, true, false, false, false, false]);
-  assert.ok(requests.every(body => runConfig(body).everyoneMode === 'first'));
-  for (const grant of [undefined, false, null, 'true', 'false', 1, {}, []]) {
-    assert.equal(runConfig({ ...config, logAllChannelsDnc: grant }).logAllChannelsDnc, false);
+});
+
+test('manual, unverified and debug starts cannot opt into the desktop default', () => {
+  const body = { list: '2nd', mode: 'live', logAllChannelsDnc: true };
+  for (const env of [{}, { STATFLOBOT_DESKTOP: 'true' }, { EMBEDDED_BROWSER_MODE: 'true' },
+    { ...desktop, DEBUG_BYPASS_LICENSE: '1' }, { ...desktop, LICENSE_SKIP: '1' }]) {
+    assert.equal(runConfig(body, env).logAllChannelsDnc, false);
   }
-  assert.equal(runConfig({ ...config, list: '3rd', logAllChannelsDnc: true }).logAllChannelsDnc, true);
+  for (const allowed of [false, null]) assert.equal(runConfig(body, desktop, allowed).logAllChannelsDnc, false);
+  for (const legacy of [false, null, 'true', 'false', 1, {}, []]) {
+    assert.equal(runConfig({ ...body, logAllChannelsDnc: legacy }).logAllChannelsDnc, false);
+  }
+  assert.equal(runConfig({ ...body, mode: 'dry' }), 400);
+  assert.equal(workerConfig(['src/main.js', '--mode=live']).logAllChannelsDnc, false);
+  assert.equal(workerConfig(['src/main.js', '--mode=dry', '--log-all-channels-dnc']).logAllChannelsDnc, false);
 });
 
 test('only a confirmed DNC gets the saved reason, without double-counting the client', () => {

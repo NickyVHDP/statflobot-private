@@ -862,7 +862,7 @@ app.post('/api/start', async (req, res) => {
     registerDeviceAsync(token).then(r => { if (r) state.lastDeviceReg = { ...r, registeredAt: new Date().toISOString() }; }).catch(() => {});
   }
 
-  const { list, mode, delay, everyoneMode, logAllChannelsDnc } = req.body;
+  const { list, mode, delay, everyoneMode } = req.body;
 
   if (!list || !mode) {
     return res.status(400).json({ error: 'list and mode are required' });
@@ -889,8 +889,14 @@ app.post('/api/start', async (req, res) => {
   // Always process all clients
   args.push('--max=all');
 
-  // Account-wide suppression requires its own explicit, per-run authorization.
-  if (logAllChannelsDnc === true) args.push('--log-all-channels-dnc');
+  // Automatic only for verified desktop launches. An older UI's explicit
+  // "off" still wins. The worker must prove every line opted out before logging.
+  const { logAllChannelsDnc = true } = req.body;
+  if (access.allowed === true && process.env.STATFLOBOT_DESKTOP === 'true' &&
+      process.env.EMBEDDED_BROWSER_MODE === 'true' && !process.env.DEBUG_BYPASS_LICENSE &&
+      !process.env.LICENSE_SKIP && logAllChannelsDnc === true) {
+    args.push('--log-all-channels-dnc');
+  }
 
   // Everyone Mode — pass flag when enabled for the selected list type
   if (everyoneMode) {

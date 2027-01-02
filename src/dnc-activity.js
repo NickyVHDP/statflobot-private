@@ -1,6 +1,6 @@
 'use strict';
 
-// The operator's per-run authorization is for a business suppression. Do not
+// All Channels is an account suppression policy for verified SMS opt-outs. Do not
 // record a phone interaction or imply the customer asked to opt out of calls.
 const NOTE = 'All lines marked opted out of SMS. All Channels suppression per operator policy. Calls not checked.';
 
