@@ -342,6 +342,7 @@ test('long support tails retain the diagnostic header, and unreadable files neve
     '[INFO] [RUN_EVIDENCE] {"v":1,"stop":"none","events":[[1,0,"duplicate_block"]],"omitted":0}\n';
   const content = header + '[INFO] example\n'.repeat(1200) + safe;
   const context = {
+    boundedDiagnostics: privacy.boundedDiagnostics,
     sanitizeLog(_file, opts) { return opts?.supportAttachment ? content : null; },
     state: { lastRunLogFile: 'fixture' },
   };

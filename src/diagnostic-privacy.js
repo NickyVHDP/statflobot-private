@@ -31,6 +31,7 @@ const COUNTERS = new Set((
   'composer_late send_late send_lookup_timeout composer_extended send_target_changed ' +
   'composer_missing composer_hidden composer_disabled composer_ready composer_mismatch ' +
   'send_missing send_hidden send_disabled send_ready send_ambiguous ' +
+  'send_multiple_editors send_multiple_buttons send_scope_lost send_draft_changed send_scope_ambiguous ' +
   'hold_hidden hold_unscoped hold_notice line_uncertain profile_unavailable ' +
   'visible_seen end_unverified return_deferred cooldown_signal dnc_signal dnc_unverified ' +
   'line_not_opened identity_block recovery_failed duplicate_block sms_offscreen sms_covered ' +
@@ -42,7 +43,7 @@ const COUNTERS = new Set((
   'list_loading list_unreadable list_auth_transition list_stale list_unstable ' +
   'list_no_empty_proof list_conflict list_card_changed list_already_seen'
 ).split(' '));
-const STOP = /^(?:none|unknown|uncaught-exception|run-interrupted|statflo-(?:sign-in-required|transition-unresolved)|smartlist-(?:visible-already-processed|exhaustion-unverified)|(?:smart|status)list-recovery-failed-(?:after-outcome|before-exhaustion))$/;
+const STOP = /^(?:none|unknown|stop-requested|browser-closed|login-cancelled|all-clients-failed|client-errors|uncaught-exception|run-interrupted|statflo-(?:sign-in-required|transition-unresolved)|smartlist-(?:visible-already-processed|exhaustion-unverified)|(?:smart|status)list-recovery-failed-(?:after-outcome|before-exhaustion))$/;
 const STATUS = /^(?:completed|completed_no_sends|completed_with_errors|failed|stopped|browser_closed|incomplete|sign_in_required)$/;
 const SKIP = /^SKIPPED_(?:ACCOUNT_VIEW_UNAVAILABLE|ALL_LINES_DNC|ALL_LINES_RECENTLY_MESSAGED|ALL_LINES_SMS_DNC|ALL_SMS_DISABLED|COMPOSER_TIMEOUT|DNC_NOT_LOGGED|DNC_SAVED|DNC_SAVE_UNVERIFIED|DNC_UNVERIFIED|DRAFT_CHANGED|HOLD_UNVERIFIED|LINES_NOT_FULLY_ATTEMPTED|MATCHING_MESSAGE|MIXED_LINE_BLOCKS|NO_ELIGIBLE_LINE|NO_TEXT_AREA_OR_PREMADE_AVAILABLE|RECENTLY_MESSAGED_SINGLE_LINE|SEND_STATE_UNCERTAIN|UNKNOWN_RESULT)$/;
 const NUMBER_FIELD = /^(?:client|clientIdx|processed|iter|lines|line|displayLine|index|total|linesDetected|sent|skipped|skip|failed|fail|dnc|duplicateSkipped|dupSkip|consErr|consecutive|visible|cards|attempt|lineAttempts|recentlyMessaged|unavailable|attempted|uncertain|elapsedMs|timeoutMs|count|remaining)$/;
@@ -179,6 +180,7 @@ function safeField(field) {
   if (key === 'status') return STATUS.test(value);
   if (key === 'reason' || key === 'error') {
     return STOP.test(value) || SKIP.test(value) ||
+      /^(?:send_multiple_editors|send_multiple_buttons|send_scope_ambiguous)$/.test(value) ||
       /^(?:timeout|profile-timeout|bot-error|failure-[a-z]{1,8}|cooldown-skipped|no-option-clicked|not-confirmed|send-not-enabled|automation-send-failed|mismatch|local-mismatch|no-email-detected|smartlist-nav-failed)$/.test(value);
   }
   if (key === 'result' || key === 'outcome') return /^(?:messaged|sent|dnc|skipped|cooldown-skipped|failed|duplicate-skipped|uncertain-send|error)$/.test(value);
@@ -274,6 +276,37 @@ function redactDiagnosticText(value, { freeText = false, maskContact = false } =
   }).join('\n');
 }
 
+// Keep complete, already projected records. Retain whole-run metadata and the
+// stop reason even when old noisy uploads exceed the admin/email text budget.
+function boundedDiagnostics(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const lines = text.split('\n');
+  const header = ['RUN_VERSION', 'RUN_DIAGNOSTICS', 'RUN_EVIDENCE']
+    .map(key => lines.find(line => line.startsWith('[INFO] [' + key + '] ')))
+    .filter(Boolean).join('\n');
+  const notice = '[INFO] [LOG_EXCERPT] earlier entries omitted';
+  const start = (header ? header + '\n' : '') + notice + '\n';
+  let remaining = maxChars - start.length;
+  const keep = new Set();
+  function retain(index) {
+    if (index < 0 || keep.has(index)) return true;
+    const size = lines[index].length + (keep.size ? 1 : 0);
+    if (size > remaining) return false;
+    remaining -= size;
+    keep.add(index);
+    return true;
+  }
+  // A long unfinished contact can separate the final counters from Stop.
+  retain(lines.findLastIndex(line => /^\[(?:INFO|ERROR|WARN)\] \[RUN_RESULT\] /.test(line)));
+  retain(lines.findLastIndex(line => /^\[INFO\] \[RUN_(?:CLIENT_DONE|SUMMARY)\] .*\bprocessed=\d+/.test(line)));
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index];
+    if (/^\[INFO\] \[RUN_(?:VERSION|DIAGNOSTICS|EVIDENCE)\] /.test(line)) continue;
+    if (!retain(index)) break;
+  }
+  return (start + [...keep].sort((a, b) => a - b).map(i => lines[i]).join('\n')).slice(0, maxChars);
+}
+
 // Cached desktop failure bundles can contain older JSONL and nested console
 // messages. Do not echo unrecognized metadata or raw exception strings.
 function redactDiagnosticField(key, value) {
@@ -295,7 +328,7 @@ function redactDiagnosticField(key, value) {
 module.exports = {
   PAGE_CHECKS, PAGE_POINTS, PAGE_LIMIT, validPageSample, parsePageStructure, cleanPageStructure, packPageStructure,
   INVENTORY_LIMIT, parseLineInventory, cleanLineInventory,
-  isPrivateDiagnostic, redactDiagnosticLine, redactDiagnosticText, redactDiagnosticField,
+  isPrivateDiagnostic, redactDiagnosticLine, redactDiagnosticText, redactDiagnosticField, boundedDiagnostics,
   isEvidenceCode: code => COUNTERS.has(code),
   isStopReason: value => typeof value === 'string' && STOP.test(value),
 };

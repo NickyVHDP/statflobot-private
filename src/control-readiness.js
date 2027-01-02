@@ -25,11 +25,11 @@ function controlState(el, kind) {
 // Do the final lookup and dispatch together. The desktop bridge normally
 // resolves handles by *index* on each call, which can change on a re-render.
 // A primary button, or the first generic wizard button, is NOT necessarily Send.
+// All actions below run in the renderer: neither markup nor drafts enter diagnostics.
 function inspectSend(dispatch) {
   const destination = dispatch?.destination;
-  if (dispatch?.premade === true) dispatch = true;
   // Each embedded evaluation has a fresh JS closure, but shares the same
-  // document. Keep no account/draft data, and don't keep detached nodes alive.
+  // document. Only compare the draft in-page; never return or log its contents.
   const pending = Symbol.for('statflobot.pending-send');
   const isVisible = el => {
     const rect = el.getBoundingClientRect();
@@ -86,62 +86,188 @@ function inspectSend(dispatch) {
     else if (!restriction && (limit || /\b(?:hold on|too recently|must wait|wait until|waiting for a reply|wait before (?:messaging|sending|texting)|cooldown)\b/i.test(text))) restriction = 'blocked';
   }
   if (dispatch === 'notice') return restriction;
-  if (dispatch && !dispatch.probeOnly) delete document[pending];
-  const binding = dispatch?.wizard && document[Symbol.for('statflobot.wizard')];
-  const required = binding && binding.selector === dispatch.wizard && binding.panel.deref();
-  if (dispatch?.wizard && !required?.isConnected) return 'scope-lost';
-  if (dispatch?.probeOnly) dispatch = false;
+  const action = dispatch?.action;
+  const opening = action === 'top' || action === 'starter';
+  const selecting = !!action && action !== 'duplicate';
+  const wizardId = dispatch?.wizard;
   const readyPanel = Symbol.for('statflobot.ready-panel');
-  if (!dispatch) delete document[readyPanel];
-  const custom = dispatch && dispatch !== true && !dispatch.wizard;
+  const wizardKey = Symbol.for('statflobot.wizard');
+  const probing = !dispatch || !!dispatch.probeOnly;
+  const custom = !probing && dispatch !== true && !dispatch.premade && !wizardId;
   if (custom && (!dispatch.composerSelector || typeof dispatch.expectedText !== 'string' ||
       !dispatch.expectedText.trim())) return 'mismatch';
-
+  if (!probing) delete document[pending];
+  if (probing && !wizardId && !action) delete document[readyPanel];
   if (restriction) return restriction === 'blocked' ? 'disabled' : restriction;
 
-  // The predicate is serialized: match the SMS fields used by probeComposer
-  // even on a read-only poll, where no selector argument is provided.
+  const composer = '[data-testid="message-compose"], [data-testid="compose-area"], ' +
+    '[data-testid="composer"], [data-testid="message-composer"], .message-composer, .chat-composer';
+  const group = 'form, [role="form"], ' + composer;
+  const boundary = 'nav, aside, header, dialog, [role="menu"], [role="toolbar"], ' + panel;
+  const owner = el => el.closest(panel) || el.closest(group) || el.parentElement;
+  const attr = (el, key) => el.closest('[' + key + ']')?.getAttribute(key) || '';
+  const currentUrl = document.location?.href;
+  const origin = destination?.smsToken && document[Symbol.for('statflobot.sms-origin')];
+  if (destination?.smsToken && origin?.token !== destination.smsToken) return 'scope-lost';
+  if (destination?.url && destination.url !== currentUrl) return 'scope-lost';
+  if (destination?.account && currentUrl) {
+    const route = new URL(currentUrl);
+    const id = route.pathname.match(/\/accounts\/([^/]+)/i)?.[1] ||
+      route.searchParams.get('account_id') || route.searchParams.get('accountId') ||
+      (route.pathname === '/accounts' && route.searchParams.get('client'));
+    if (id && id !== destination.account) return 'scope-lost';
+  }
+
+  // Conflicting attributes always veto a target. Missing metadata alone can
+  // never choose one of two conversations. Recheck at the click boundary.
+  function recipient(el) {
+    const numbers = ['data-phone', 'data-phone-number', 'data-number', 'data-to']
+      .map(key => attr(el, key)).filter(Boolean).map(value => value.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, ''));
+    if (new Set(numbers).size > 1) return null;
+    return { account: attr(el, 'data-account-id'), contact: attr(el, 'data-contact-id'),
+      line: attr(el, 'data-line-id'), number: numbers[0] || '' };
+  }
+  function matchesRecipient(el, requireAttributes = false) {
+    const facts = recipient(el);
+    return facts && Object.entries(facts).every(([key, value]) =>
+      (!requireAttributes || !destination?.required?.[key] || value) &&
+      (!value || ((!destination?.[key] || destination[key] === value) &&
+                  (!binding?.facts[key] || binding.facts[key] === value))));
+  }
+  // Recipient facts seen on a temporary step must survive the remount,
+  // even when the outer conversation and the original line lack labels.
+  function preservesRecipient(el, other) {
+    const facts = recipient(el), peer = other && recipient(other);
+    return facts && Object.entries(facts).every(([key, value]) =>
+      (!value || !peer?.[key] || peer[key] === value) &&
+      (!binding?.facts[key] || binding.facts[key] === (value || peer?.[key])));
+  }
+  function pin(el) {
+    if (!el || el === document) return candidate => candidate === el;
+    const ref = new WeakRef(el);
+    const keys = ['data-account-id', 'data-contact-id', 'data-line-id', 'data-phone', 'data-phone-number', 'data-number', 'data-to'];
+    const values = keys.map(key => attr(el, key));
+    return candidate => candidate?.isConnected && ref.deref() === candidate &&
+      keys.every((key, i) => attr(candidate, key) === values[i]);
+  }
+
+  const binding = !opening && wizardId ? document[wizardKey] : null;
+  const required = binding && binding.id === wizardId && binding.panel.deref();
+  if (!opening && wizardId && (!required?.isConnected || !binding.matches(required) ||
+      binding.url !== currentUrl || !matchesRecipient(required))) return 'scope-lost';
+
+  // Resolve the chooser *and* its click in one renderer task. The desktop
+  // adapter's selector/index handles may resolve to a different node on reuse.
+  // The wizard contents can remount; its original conversation may not.
+  const within = el => !required || (required.contains(el) &&
+    el.closest(panel) === required.closest(panel));
+  const fresh = el => !origin?.previous.has(el);
+  function actionable(el) {
+    if (disabled(el)) return 'disabled';
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      return 'hidden';
+    }
+    const hit = document.elementFromPoint(x, y);
+    return hit && el.contains(hit) ? 'ready' : 'hidden';
+  }
   const inputSelector = custom ? dispatch.composerSelector :
     '#message-input, textarea[placeholder*="message" i], textarea[placeholder*="reply" i], ' +
     'textarea.message-compose, input[placeholder*="message" i], ' +
     '[data-testid="inline-field"][contenteditable="true"], div[contenteditable="true"][data-placeholder]';
-  const fields = Array.from(document.querySelectorAll(inputSelector)).filter(el => isVisible(el) &&
-    (el.matches('textarea, input[type="text"], input:not([type])') || el.isContentEditable));
-  if (fields.length > 1) return custom ? 'mismatch' : 'ambiguous';
-  const field = fields[0];
-  if (field && disabled(field)) return custom ? 'mismatch' : 'disabled';
-  if (custom && (!field || (field.isContentEditable ? field.textContent : field.value) !==
-      dispatch.expectedText.replace(/\r\n?/g, '\n'))) return 'mismatch';
+  const valueOf = el => el.isContentEditable ? el.textContent : el.value;
+  const controlSelector = 'button, [role="button"], input[type="submit"], input[type="button"]';
+  const exact = value => /^send(?: message)?$/i.test((value || '').replace(/\s+/g, ' ').trim());
+  const sendLike = el => exact(el.getAttribute('aria-label')) || exact(el.getAttribute('title')) ||
+    exact(el.matches('input') ? el.value : el.innerText ?? el.textContent);
+  // A pre-existing card or Chat Starter in another thread must not
+  // override a newly opened line or a restriction on the current thread.
+  const candidate = el => isVisible(el) && fresh(el) && matchesRecipient(el) &&
+    !el.closest('nav, aside, header, [role="menu"]');
+  if (dispatch?.entry) {
+    for (const [signal, selector] of Object.entries(dispatch.entry)) {
+      if (Array.from(document.querySelectorAll(selector)).some(candidate)) return signal;
+    }
+  }
+  if (selecting) {
+    const choices = Array.from((required || document).querySelectorAll(dispatch.selector))
+      .filter(el => within(el) && isVisible(el) && fresh(el));
+    if (!choices.length) return 'missing';
+    const eligible = choices.filter(candidate);
+    if (!eligible.length) return 'scope-lost';
+    if (eligible.length !== 1) return 'scope_ambiguous';
+    const [choice] = eligible;
+    const root = required || owner(choice);
+    // Top and bottom can coexist in one thread. Their usual preference
+    // order is never permission to choose between different recipients.
+    if (opening && dispatch.alternative && Array.from(document.querySelectorAll(dispatch.alternative))
+        .some(el => candidate(el) && owner(el) !== root)) return 'scope_ambiguous';
+    if (!root || root === document.body || !matchesRecipient(root) || !preservesRecipient(choice) ||
+        sendLike(choice) || (choice.closest(controlSelector) && sendLike(choice.closest(controlSelector)))) return 'scope-lost';
+    const state = actionable(choice);
+    if (state !== 'ready') return state;
+    delete document[readyPanel];
+    if (opening) {
+      const prior = new Set();
+      for (const input of root.querySelectorAll(inputSelector)) {
+        if (isVisible(input) && valueOf(input)?.trim()) prior.add(valueOf(input));
+      }
+      const hadSend = Array.from(root.querySelectorAll(controlSelector))
+        .some(el => isVisible(el) && !disabled(el) && sendLike(el));
+      document[wizardKey] = {
+        id: wizardId, url: currentUrl, panel: new WeakRef(root), matches: pin(root), stale: value => prior.has(value),
+        facts: recipient(choice), hadSend, top: action === 'top',
+      };
+    } else {
+      binding.facts = recipient(choice);
+    }
+    choice.click();
+    return 'activated';
+  }
 
-  // Prefer the verified input's own form or composer. A generic exact-text
-  // button is eligible only inside that control group, never page-wide.
-  const composer = '[data-testid="message-compose"], [data-testid="compose-area"], ' +
-    '[data-testid="composer"], [data-testid="message-composer"], [data-statflobot-chat-scope], .message-composer, .chat-composer';
-  const group = 'form, [role="form"], ' + composer;
-  const boundary = 'nav, aside, header, dialog, [role="menu"], [role="toolbar"], ' + panel;
-  // The editor and action bar can live in sibling wrappers in the same
-  // conversation. Never widen a search to an arbitrary page ancestor.
-  // The temporary wizard marker is removed after Next. Use the same
-  // bound element for its sibling editor and action bar during rechecks.
+  // A second editor inside the selected conversation is still a conflict.
+  // Never select an editor by focus, order, nonempty text or template match.
+  let fields = Array.from((required || document).querySelectorAll(inputSelector)).filter(el =>
+    within(el) && isVisible(el) && (el.matches('textarea, input[type="text"], input:not([type])') || el.isContentEditable));
+  if (!required && fields.length > 1 && destination) {
+    // For preloaded drafts, exclude stale/other conversations only if one
+    // unique matching owner remains. Never split competitors within it.
+    const owners = new Set(fields.filter(candidate).map(owner));
+    if (owners.size === 1) fields = fields.filter(el => owners.has(owner(el)));
+  }
+  if (fields.length > 1) return 'multiple_editors';
+  const [field] = fields;
+  if (field && (!matchesRecipient(field, true) || !fresh(field))) return 'scope-lost';
+  const previous = document[readyPanel];
+  const pinned = previous && previous.id === wizardId && (!probing || wizardId);
+  if (pinned && !previous.field(field)) return 'scope-lost';
+  if (pinned && !previous.sameDraft(field && valueOf(field))) return custom ? 'mismatch' : 'draft_changed';
+  if (field && disabled(field)) return custom ? 'mismatch' : 'disabled';
+  const draft = field && valueOf(field);
+  if (custom && (!field || draft !== dispatch.expectedText.replace(/\r\n?/g, '\n'))) return 'mismatch';
+  if (!custom && field && !draft?.trim()) return 'disabled';
+
   const nearest = field?.closest(group);
   const scope = field && ((required && (!nearest || !required.contains(nearest)) ? required : nearest) ||
     field.closest('[data-testid="chat-view"], [data-testid="conversation-panel"]') || field.parentElement);
-  // A verified premade can expose Send with no editable field. Preserve only
-  // the existing explicit Statflo controls in that case, never generic buttons.
-  const wizard = required || document.querySelector('[data-statflobot-chat-scope]');
-  if (wizard && field && !wizard.contains(field)) return 'missing';
+  const wizard = required;
   const selector = scope || wizard
-    ? 'button, [role="button"], input[type="submit"], input[type="button"]'
+    ? controlSelector
     : 'button[data-testid="btn"], button[aria-label="Send" i], button[aria-label="Send message" i]';
-  const exact = value => /^send(?: message)?$/i.test((value || '').replace(/\s+/g, ' ').trim());
   const buttons = Array.from((scope || wizard || document).querySelectorAll(selector)).filter(el => {
     if (el.matches('a[href], [role="link"]')) return false;
+    // For an editorless top template retain the release's explicit-button
+    // requirement; an arbitrary text-only action is not an SMS draft.
+    if (!field && binding?.top && !el.matches('button[data-testid="btn"], button[aria-label="Send" i], button[aria-label="Send message" i]')) return false;
     if (scope) {
       if (scope === document.body && el.parentElement !== scope) return false;
       if (el.closest(boundary) !== field.closest(boundary)) return false;
       if (el.closest(group) !== field.closest(group) || (el.form && el.form !== field.form)) return false;
     }
-    if (wizard && !wizard.contains(el)) return false;
+    if (wizard && (!within(el) || (!scope && el.closest(group) !== wizard.closest(group)))) return false;
+    if (!scope && wizard && el.closest(boundary) !== wizard.closest(boundary)) return false;
     if (!scope && !wizard && el.closest('form, [role="form"], ' + boundary) &&
         !el.closest(composer + ', [data-testid="conversation-panel"], [data-testid="chat-view"]')) return false;
     const label = el.getAttribute('aria-label');
@@ -152,57 +278,57 @@ function inspectSend(dispatch) {
   if (!buttons.length) return 'missing';
   const visible = buttons.filter(isVisible);
   if (!visible.length) return 'hidden';
-  if (visible.length > 1) return 'ambiguous';
-  const button = visible[0];
-  if (disabled(button)) return 'disabled';
-
-  // Polling and dispatch do the same hit test. Do not force an obscured click.
-  const rect = button.getBoundingClientRect();
-  const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-  if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
-    // Never click during scroll. A fresh poll must still pass all checks.
-    button.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-    return 'hidden';
-  }
-  const target = document.elementFromPoint(x, y);
-  if (!target || !button.contains(target)) return 'hidden';
-  const root = button.closest(panel) || scope || button.parentElement;
+  if (visible.length > 1) return 'multiple_buttons';
+  const [button] = visible;
+  if (!fresh(button) || !matchesRecipient(button, !field) || !preservesRecipient(button, field)) return 'scope-lost';
+  const state = actionable(button);
+  if (state !== 'ready') return state;
+  if (binding && (field ? binding.stale(draft) : binding.hadSend)) return 'draft_changed';
+  const root = button.closest(panel) || wizard || scope || button.parentElement;
   const container = scope || button.closest(group) || root;
   const identity = container === document.body ? button : container;
-  if (!dispatch) {
-    document[readyPanel] = new WeakRef(identity);
-  } else {
-    // The same template may be present in another conversation.
-    if ((custom || dispatch === true) && document[readyPanel]?.deref() !== identity) return 'scope-lost';
-    // A SPA can reuse the same form and draft for a different recipient. Check
-    // the live bindings in the dispatch task, without persisting any identifiers.
-    if (destination) {
-      if (destination.url !== document.location.href) return 'scope-lost';
-      for (const el of [field, button].filter(Boolean)) {
-        const attr = name => el.closest('[' + name + ']')?.getAttribute(name);
-        const account = attr('data-account-id'), contact = attr('data-contact-id');
-        const required = el === (field || button) && destination.required;
-        if ((required?.account && !account) || (required?.contact && !contact)) return 'scope-lost';
-        if ((account && destination.account && account !== destination.account) ||
-            (contact && destination.contact && contact !== destination.contact)) return 'scope-lost';
-        let numberPresent = false;
-        for (const name of ['data-phone', 'data-phone-number', 'data-number', 'data-to']) {
-          const value = attr(name);
-          if (value) numberPresent = true;
-          if (value && destination.number &&
-              value.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '') !== destination.number) return 'scope-lost';
-        }
-        if (required?.number && !numberPresent) return 'scope-lost';
-      }
-    }
-    delete document[readyPanel];
-    document[pending] = {
-      button: new WeakRef(button),
-      panel: new WeakRef(root),
-      previous: new WeakSet(sending(root)),
+  if (probing && action !== 'duplicate' && !(wizardId && previous?.id === wizardId)) {
+    // Only a local comparison survives the probe. Nothing is serialized back
+    // except a fixed state, and dispatch consumes the binding exactly once.
+    document[readyPanel] = {
+      id: wizardId, url: currentUrl, group: pin(identity), root: pin(root),
+      field: pin(field), button: pin(button), sameDraft: value => value === draft,
     };
-    button.click();
+    return 'ready';
   }
+  if (!previous || previous.id !== wizardId || previous.url !== currentUrl ||
+      !previous.group(identity) || !previous.root(root) ||
+      !previous.field(field) || !previous.button(button)) return 'scope-lost';
+  if (!previous.sameDraft(draft)) return 'draft_changed';
+
+  // Use the selected editor and conversation history, not another panel's
+  // draft or the last outbound bubble on the entire page. Also recheck this
+  // within the dispatch task to close the gap after a successful duplicate probe.
+  if (!custom && draft && root?.querySelectorAll && (!probing || action === 'duplicate')) {
+    // Without an explicit conversation, outbound history can be a sibling
+    // of the form. Keep the existing page-wide duplicate veto in that case.
+    const history = button.closest(panel) || document;
+    const bubbles = history.querySelectorAll(
+      '[class*="outbound"] [class*="text"], [class*="sent"] [class*="text"], ' +
+      '[class*="message-out"] p, [class*="message-out"] span, [data-testid*="message-out"], ' +
+      '[class*="my-message"] p, .message-content, [class*="outgoing"] [class*="body"]'
+    );
+    const historyRows = Array.from(bubbles).filter(el => el.closest(panel) === button.closest(panel));
+    const normalize = text => (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const matches = el => el && normalize(el.textContent) === normalize(draft);
+    if (matches(historyRows.at(-1))) return 'duplicate';
+    if (history === document && matches(historyRows.filter(el =>
+      el.closest(boundary) === button.closest(boundary)).at(-1))) return 'duplicate';
+  }
+  if (probing) return 'ready';
+  delete document[readyPanel];
+  delete document[wizardKey];
+  document[pending] = {
+    button: new WeakRef(button),
+    panel: new WeakRef(root),
+    previous: new WeakSet(sending(root)),
+  };
+  button.click();
   return 'ready';
 }
 

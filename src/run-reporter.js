@@ -39,6 +39,7 @@ const OBSERVATIONS = new Set([
   'composer_late', 'send_late', 'send_lookup_timeout', 'composer_extended', 'send_target_changed',
   'composer_missing', 'composer_hidden', 'composer_disabled', 'composer_ready',
   'send_missing', 'send_hidden', 'send_disabled', 'send_ready', 'send_ambiguous',
+  'send_multiple_editors', 'send_multiple_buttons', 'send_scope_lost', 'send_draft_changed', 'send_scope_ambiguous',
   'hold_hidden', 'hold_unscoped', 'hold_notice', 'line_uncertain', 'profile_unavailable',
   'dnc_saved', 'dnc_save_unknown', 'dnc_not_logged', 'dnc_identity_changed',
   'dnc_form_unavailable', 'dnc_guard_blocked',
@@ -110,6 +111,10 @@ function logExcerpt(entries, header) {
   // for the actual stop and the last entry before selecting any noisy errors.
   const result = entries.findLastIndex(entry => entry.text.includes('[RUN_RESULT]'));
   if (result >= 0) add(result);
+  // A stop can interrupt the next contact before it has an outcome. Retain
+  // the last completed totals even if thousands of probes followed them.
+  const totals = entries.findLastIndex(entry => /^\[INFO\] \[RUN_(?:CLIENT_DONE|SUMMARY)\] .*\bprocessed=\d+/.test(entry.text));
+  if (totals >= 0) add(totals);
   if (entries.length) add(entries.length - 1);
   const priorityBudget = Math.min(3000, Math.floor(bodyLimit * 0.8));
   // Keep the first failure and recent failures before nearby informational
@@ -134,10 +139,10 @@ function logExcerpt(entries, header) {
  * support attachment keeps its larger existing server-side delivery budget.
  * Returns null if the file is missing or unreadable.
  */
-function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
-  if (!logFilePath) return null;
+function sanitizeLog(logFilePath, { supportAttachment = false, stopRequested = false, onRunRecord } = {}) {
+  if (!logFilePath && !stopRequested) return null;
   try {
-    const raw   = fs.readFileSync(logFilePath, 'utf8');
+    const raw   = logFilePath ? fs.readFileSync(logFilePath, 'utf8') : '';
     const lines = raw.trim().split('\n');
     const safe  = [];
     const counts = Object.create(null);
@@ -157,6 +162,9 @@ function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
         // payloads or credentials, even when a useful stop shares their line.
         const clean = redactDiagnosticLine(msg);
         if (!clean || clean === '[REDACTED]') continue;
+        if (onRunRecord && /^\[(?:RUN_CLIENT_DONE|RUN_SUMMARY|RUN_SKIP_REASON|DUPLICATE_SKIP_TRACKED_SEPARATELY)\] /.test(clean)) {
+          onRunRecord(clean);
+        }
         const text = `[${parsed.level.toUpperCase()}] ${clean}` +
           (msg.length > 1000 ? ' …[entry truncated]' : '');
         const failure = parsed.level === 'error' ||
@@ -166,6 +174,14 @@ function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
       } catch {
         // skip malformed JSON lines
       }
+    }
+    // A desktop Stop terminates the worker before it can log RUN_RESULT.
+    // Record that explicit request only, never infer an interruption from
+    // missing data or overwrite an existing worker result on historical reads.
+    if (stopRequested && !safe.some(entry => /^\[\w+\] \[RUN_RESULT\] /.test(entry.text))) {
+      const msg = '[RUN_RESULT] status=stopped reason=stop-requested';
+      trace.record(msg);
+      safe.push({ text: '[INFO] ' + msg, failure: false });
     }
     const outcomes = trace.snapshot();
     const evidence = trace.evidence();

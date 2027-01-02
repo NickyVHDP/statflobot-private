@@ -13,7 +13,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { sanitizeLog } = require('../../src/run-reporter');
 const { createInterface } = require('node:readline');
-const { redactDiagnosticText, redactDiagnosticLine, redactDiagnosticField } = require('../../src/diagnostic-privacy');
+const { redactDiagnosticText, redactDiagnosticLine, redactDiagnosticField, boundedDiagnostics } = require('../../src/diagnostic-privacy');
 const { normalizeAppVersion, readRunVersion } = require('../../src/run-version');
 
 // ── Cloud verification setup ──────────────────────────────────────────────────
@@ -472,6 +472,7 @@ let state = {
   lastDeviceReg: null,   // result of most recent registerDeviceAsync call
   lastRunLogsDir:  null, // logsDir used by the most recent bot spawn
   lastRunLogFile:  null, // exact log file path captured from bot stdout
+  stopRequested:   false, // true only for /api/stop, not any 'stopped' status
   lastRunStatus:   null, // 'complete' | 'stopped' | 'error' | 'incomplete' | 'sign_in_required'
   lastRunToken:       null, // JWT from most recent /api/start — used for identity lock
   lastRunUserId:      null, // authenticated account owning the active run
@@ -629,15 +630,15 @@ function parseLogLevel(line) {
   return 'info';
 }
 
-function parseStats(line) {
+function parseStats(line, stats = state.stats) {
   // Trust individual run records, never matching words inside client names,
   // page text or the uploader's "skipped" total (which already includes DNC).
   const text = line.replace(/\x1b\[[0-9;]*m/g, '').trim()
     .replace(/^\[(?:INFO|WARN)\]\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\s+/, '');
   const result = text.match(/^\[RUN_RESULT\] status=(completed|completed_with_errors|completed_no_sends|failed|stopped|browser_closed|incomplete|sign_in_required) reason=([a-z][a-z-]{0,79})$/);
   if (result) {
-    if (state.stats.status) return false;
-    state.stats.status = result[1];
+    if (stats.status) return false;
+    stats.status = result[1];
     // Only expose known, customer-safe reason codes to the renderer.
     if (['failed', 'incomplete', 'sign_in_required'].includes(result[1]) && [
       'statflo-sign-in-required',
@@ -648,13 +649,13 @@ function parseStats(line) {
       'statflo-transition-unresolved',
       'statuslist-recovery-failed-after-outcome',
       'statuslist-recovery-failed-before-exhaustion',
-    ].includes(result[2])) state.stats._runError = result[2];
+    ].includes(result[2])) stats._runError = result[2];
     return true;
   }
   const reasonMatch = text.match(/^\[RUN_SKIP_REASON\]\s+reason=(SKIPPED_[A-Z0-9_]{1,80})\s+total=(\d+)$/);
   if (reasonMatch) {
-    state.stats.skipReasons ??= {};
-    state.stats.skipReasons[reasonMatch[1]] = Number(reasonMatch[2]);
+    stats.skipReasons ??= {};
+    stats.skipReasons[reasonMatch[1]] = Number(reasonMatch[2]);
     return true;
   }
 
@@ -665,7 +666,7 @@ function parseStats(line) {
     skipped: 'skipped', duplicateSkipped: 'duplicateSkipped', dupSkip: 'duplicateSkipped', fail: 'failed',
   };
   for (const [, key, value] of text.matchAll(/\s(processed|sent|dnc|skip|skipped|duplicateSkipped|dupSkip|fail)=(\d+)\b/g)) {
-    state.stats[keys[key]] = Number(value);
+    stats[keys[key]] = Number(value);
   }
   return true;
 }
@@ -999,6 +1000,7 @@ app.post('/api/start', async (req, res) => {
   state.runState          = 'running';
   state.lastRunStatus     = null;
   state.lastRunLogFile    = null;
+  state.stopRequested     = false;
   state.lastRunToken      = token;
   state.lastRunUserId     = userId;
   state.lastRunBotDataDir = botDataRoot;
@@ -1450,14 +1452,22 @@ app.post('/api/stop', async (req, res) => {
   if (state.runState !== 'running' && state.runState !== 'login_required') {
     return res.status(409).json({ error: 'No active run to stop' });
   }
+  // The worker can be uploading its final report while the Stop button is
+  // still visible. Don't kill that upload or replace it with a second row.
+  if (state.stats.status) return res.json({ ok: true });
   killActiveProcess();
   state.runState = 'idle';
   state.loginState = null;
   state.lastRunStatus = 'stopped';
-  if (!state.lastRunLogFile) {
-    const newest = latestLogFile(state.lastRunLogsDir);
-    if (newest) state.lastRunLogFile = newest.path;
-  }
+  state.stopRequested = true;
+  // File writes precede stdout. Recover only completed counters from this
+  // worker's own log, never a prior run or an in-flight line/Send probe.
+  const saved = {};
+  const stoppedLog = sanitizeLog(state.lastRunLogFile, {
+    stopRequested: true, onRunRecord: line => parseStats(line, saved),
+  });
+  if (saved.processed >= state.stats.processed) Object.assign(state.stats, saved);
+  state.stats.status = 'stopped';
 
   const freshToken = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
   const freshTokenUserId = decodeJwtSub(freshToken);
@@ -1465,7 +1475,7 @@ app.post('/api/stop', async (req, res) => {
     ? freshToken
     : state.lastRunToken;
   const stoppedPayload = {
-    list_name: state.lastRunList,
+    list_name: state.lastRunList ? state.lastRunList + ' Attempt' : null,
     mode: 'live',
     status: 'stopped',
     sent_count: state.stats.messaged,
@@ -1474,7 +1484,7 @@ app.post('/api/stop', async (req, res) => {
     dnc_count: state.stats.dnc,
     duplicate_skipped_count: state.stats.duplicateSkipped,
     skip_reasons: state.stats.skipReasons ?? {},
-    raw_log_sanitized: sanitizeLog(state.lastRunLogFile),
+    raw_log_sanitized: stoppedLog,
     app_version: SERVER_VERSION,
     platform: process.platform,
   };
@@ -2192,17 +2202,7 @@ const SUPPORT_LOG_MAX_CHARS = 200_000;
 
 function tailLog(content, maxChars = SUPPORT_LOG_MAX_CHARS) {
   const str = String(content ?? '');
-  if (str.length <= maxChars) return { text: str, truncated: false };
-  // Keep version and whole-run diagnostic counters even for a long support tail.
-  const header = str.match(/^\[INFO\] \[RUN_VERSION\] [^\n]*\n(?:\[INFO\] \[RUN_(?:DIAGNOSTICS|EVIDENCE)\] [^\n]*\n){0,2}/)?.[0] ?? '';
-  const notice = '…[earlier entries truncated]…\n';
-  const budget = maxChars - header.length - notice.length;
-  if (budget <= 0) return { text: header.slice(0, maxChars), truncated: true };
-  const start = str.indexOf('\n', str.length - budget);
-  return {
-    text: header + notice + (start < 0 ? str.slice(-budget) : str.slice(start + 1)),
-    truncated: true,
-  };
+  return { text: boundedDiagnostics(str, maxChars), truncated: str.length > maxChars };
 }
 
 /**
@@ -2213,10 +2213,10 @@ function tailLog(content, maxChars = SUPPORT_LOG_MAX_CHARS) {
 function resolveLatestFailedLog() {
   try {
     const logsDir = state.lastRunLogsDir;
-    const file    = state.lastRunLogFile || (logsDir ? latestLogFile(logsDir)?.path : null);
+    const file    = state.lastRunLogFile || (!state.stopRequested && logsDir ? latestLogFile(logsDir)?.path : null);
     if (!file) return { content: null, file: null, available: false, reason: 'no run log found on this machine' };
     // Never attach raw JSON, names or logger metadata to the support request.
-    const content = sanitizeLog(file, { supportAttachment: true });
+    const content = sanitizeLog(file, { supportAttachment: true, stopRequested: state.stopRequested });
     if (!content) return { content: null, file, available: false, reason: 'no readable diagnostic entries' };
     return { content, file, available: true, reason: null };
   } catch (err) {

@@ -23,7 +23,7 @@ function fixture() {
     const el = {
       isConnected: true, ownerDocument: document, parentElement: document,
       getBoundingClientRect: () => ({ width: 40, height: 20, left: 0, top: 0 }),
-      closest: s => s.includes('aria-disabled') && el.ariaDisabled,
+      closest: s => s.includes('aria-disabled') && el.ariaDisabled ? el : null,
       matches: s => s.includes('textarea') && group === fields,
       contains: n => n === el, scrollIntoView() {}, click() { clicks.push(el); },
       getAttribute: s => s === 'aria-label' ? el.label : null, ...opts,
@@ -52,7 +52,8 @@ test('missing, ambiguous, disabled, covered or hidden sends never click', () => 
     ['missing', f => f.button.textContent = 'Send later'],
     ['missing', f => { f.button.label = 'Send'; f.button.textContent = 'Send later'; }],
     ['missing', f => f.button.label = 'Send invitation'],
-    ['ambiguous', f => f.add(f.buttons, { label: 'Send' })],
+    ['multiple_buttons', f => f.add(f.buttons, { label: 'Send' })],
+    ['multiple_editors', f => f.add(f.fields, { value: 'Text' })],
     ['hidden', f => f.button.style = { visibility: 'hidden' }],
     ['hidden', f => f.document.hit = f.next],
     ['disabled', f => f.button.ariaDisabled = true],
@@ -73,7 +74,7 @@ test('missing, ambiguous, disabled, covered or hidden sends never click', () => 
 test('custom send checks exact text and uniqueness in the same dispatch', () => {
   for (const change of [
     f => f.field.value = 'Text!', f => f.field.readOnly = true,
-    f => f.fields.pop(), f => f.add(f.fields, { value: 'Text' }),
+    f => f.fields.pop(),
     f => f.field.style = { display: 'none' }, f => f.dispatch.expectedText = null,
   ]) {
     const f = fixture();
@@ -81,6 +82,10 @@ test('custom send checks exact text and uniqueness in the same dispatch', () => 
     assert.equal(f.check(f.dispatch), 'mismatch');
     assert.equal(f.clicks.length, 0);
   }
+  const competing = fixture();
+  competing.add(competing.fields, { value: 'Text' });
+  assert.equal(competing.check(competing.dispatch), 'multiple_editors');
+  assert.deepEqual(competing.clicks, []);
 });
 
 test('chooser click respects hit testing; stale handles are not ready', async () => {

@@ -160,7 +160,8 @@ async function run(list, everyone, states, {
       if (state() === 'dnc-on-poll' || (dispatch && state() === 'dnc-at-click')) return 'dnc';
       if (state() === 'premade-disabled') return 'disabled';
       if (state() === 'duplicate-after-refresh' && !refreshed) return 'disabled';
-      if (dispatch) {
+      // Read-only readiness checks now carry the selected SMS destination.
+      if (dispatch && !dispatch.probeOnly) {
         // Simulate replacement after the last polling check, at the atomic
         // compare-and-click boundary. A mismatch must not record a click.
         if (state() === 'changed-draft') textarea.value = 'unexpected replacement';

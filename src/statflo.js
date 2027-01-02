@@ -1161,7 +1161,7 @@ function inspectSms(el, request = {}) {
     } else if (channel !== 'sms' && (kind === 'call' || !channel)) channel = kind;
   }
   const markedDnc = channel === 'sms';
-  const signature = JSON.stringify([profile, evidence, attr('data-testid'), attr('data-line-id'), markedDnc]);
+  const signature = JSON.stringify([profile, evidence, attr('data-testid'), owner('data-line-id'), markedDnc]);
   const bindings = Symbol.for('statflobot.sms-lines');
   if (doc) doc[bindings] ??= new WeakMap();
   if (request.bind) {
@@ -1172,7 +1172,7 @@ function inspectSms(el, request = {}) {
         binding.signature !== signature || binding.dispatched) return { state: 'identity_changed' };
   }
 
-  const snapshot = { profile, key, markedDnc, alreadySuppressed, explicitStatus, channel, singleRow: !!singleRow };
+  const snapshot = { profile, key, line: owner('data-line-id'), markedDnc, alreadySuppressed, explicitStatus, channel, singleRow: !!singleRow };
   if (!el.getBoundingClientRect || !doc) return { ...snapshot, state: 'detached' };
   const view = doc.defaultView;
   const style = view.getComputedStyle(el);
@@ -1226,6 +1226,12 @@ function inspectSms(el, request = {}) {
       field.getClientRects().length && !field.closest('[hidden], [aria-hidden="true"]') &&
       field.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false))
       return { state: 'identity_changed' };
+    if (request.remember) {
+      const visible = Array.from(doc.querySelectorAll(request.remember)).filter(node =>
+        node.getClientRects().length && !node.closest('[hidden], [aria-hidden="true"]') &&
+        node.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false);
+      doc[Symbol.for('statflobot.sms-origin')] = { token: request.token, previous: new WeakSet(visible) };
+    }
     doc[bindings].get(el).dispatched = true;
     el.click();
     return { state: 'dispatched' };
@@ -1245,7 +1251,7 @@ async function captureSmsControl(handle, page) {
 
 // Two identical, actionable samples AFTER the scroll. Compare the last sample
 // and click atomically. Never retry a click if the bridge lost its response.
-async function openSmsControl(page, handle, requireFreshComposer = false) {
+async function openSmsControl(page, handle, requireFreshComposer = false, remember = false) {
   logger.info('[SMS_PROBE_START]');
   if (requireFreshComposer && await smsNoticeKind(page)) {
     // A notice that predates dispatch cannot establish a verdict for this row.
@@ -1261,6 +1267,8 @@ async function openSmsControl(page, handle, requireFreshComposer = false) {
     const result = await handle.evaluate(inspectSms, {
       token: expected.token, selector: SELECTORS.smsButton, url: page.url(),
       selectors: requireFreshComposer && [...COMPOSER_SELECTORS, ...SELECTORS.premadeCardItem, SELECTORS.chatStarterButton].join(', '),
+      remember: remember && [...COMPOSER_SELECTORS, ...SELECTORS.premadeCardItem,
+        SELECTORS.chatStarterButton, 'button', '[role="button"]', 'input[type="submit"]', 'input[type="button"]'].join(', '),
       scroll: pass === 0, stable,
     }).catch(() => null);
     state = result?.state || 'detached';
@@ -1711,10 +1719,21 @@ async function restoreProfileAndRequerySmsLines(page, binding, dispatched = true
  * Only open the same SMS line we inspected. A stale selector or an overlay
  * must not fall through to a blind coordinate click.
  */
-async function clickSmsButton(page, btn) {
-  await openSmsControl(page, btn);
+async function clickSmsButton(page, btn, target = {}, clientProfileUrl) {
+  const selected = smsSnapshots.get(btn);
+  const profile = selected?.profile;
+  const account = smsRouteAccount(clientProfileUrl) || profile?.account || smsRouteAccount(profile?.url);
+  if (!profile || (account && [profile.account, smsRouteAccount(profile.url)].some(id => id && id !== account))) {
+    throw new SendTargetChangedError();
+  }
+  await openSmsControl(page, btn, false, true);
   logger.info('Clicked SMS line button');
-  return waitForFirstAttemptMessageUiReady(page);
+  // A profile may route into a conversation. Only trust controls newly
+  // exposed by this exact SMS click. Bind the live URL at chooser/readiness.
+  target.destination = {
+    account, contact: profile.contact, line: selected.line, number: selected.key?.slice(4) || '', smsToken: selected.token,
+  };
+  return waitForFirstAttemptMessageUiReady(page, target.destination);
 }
 
 /**
@@ -1774,7 +1793,7 @@ const MESSAGE_UI_SIGNALS = [
  * Returns the signal name so the caller can skip redundant re-detection.
  * Throws on hard timeout. Never "proceeds anyway".
  */
-async function waitForFirstAttemptMessageUiReady(page) {
+async function waitForFirstAttemptMessageUiReady(page, destination) {
   // Extended timeouts — 15 s total gives Statflo more room on slow loads.
   const STAGE_A_MS  = 2000;  const STAGE_A_INT = 150;
   const STAGE_B_MS  = 6000;  const STAGE_B_INT = 250;
@@ -1815,9 +1834,14 @@ async function waitForFirstAttemptMessageUiReady(page) {
       }
     } catch { /* non-fatal */ }
 
-    // PRIORITY 2: Send already enabled — skip premade/Chat Starter.
-    try { if (await isSendEnabled(page)) return 'sendEnabled'; }
-    catch (err) { if (err.isLineRestriction) throw err; }
+    // A stale editor must not redirect a premade or Chat Starter selection.
+    const signal = await page.evaluate(inspectSend, {
+      destination, probeOnly: true,
+      entry: { premadeCards: SELECTORS.premadeCardItem.join(', '), chatStarter: SELECTORS.chatStarterButton },
+    }).catch(() => null);
+    stopRestrictedLine(signal);
+    if (signal === 'premadeCards' || signal === 'chatStarter') return signal;
+    if (signal === 'ready') return 'sendEnabled';
 
     // PRIORITY 3: Normal UI signals (premade cards, Chat Starter, textarea, etc.)
     for (const { signal, selector } of MESSAGE_UI_SIGNALS) {
@@ -1887,8 +1911,8 @@ async function waitForFirstAttemptMessageUiReady(page) {
  * Checks multiple selectors in priority order so that premade-card and
  * first-contact flows (where .primary may not yet be applied) are not missed.
  */
-async function isSendEnabled(page) {
-  const state = await page.evaluate(inspectSend, false).catch(() => null);
+async function isSendEnabled(page, destination) {
+  const state = await page.evaluate(inspectSend, destination ? { destination, probeOnly: true } : false).catch(() => null);
   stopRestrictedLine(state);
   return state === 'ready';
 }
@@ -1913,15 +1937,26 @@ async function highlightClickTarget(page, element, durationMs = 500) {
 /**
  * Poll for Send enabled. Returns true if Send becomes enabled within timeoutMs.
  */
-async function pollSendEnabled(page, timeoutMs = 4000, intervalMs = 150, target) {
-  const probe = target?.wizard ? { wizard: target.wizard, probeOnly: true } : false;
+async function pollSendEnabled(page, timeoutMs = 4000, intervalMs = 150, target, intermediate = false) {
+  const probe = target?.wizard || target?.destination
+    ? { wizard: target.wizard, destination: target.destination, probeOnly: true } : false;
   const deadline = Date.now() + timeoutMs;
   let state;
   while (Date.now() < deadline) {
     state = await page.evaluate(inspectSend, probe).catch(() => null);
     stopRestrictedLine(state);
-    if (state === 'scope-lost') return false;
+    if (state === 'scope-lost' || (state === 'draft_changed' && !intermediate)) {
+      observe(state === 'scope-lost' ? 'send_scope_lost' : 'send_draft_changed');
+      throw new SendTargetChangedError();
+    }
     if (state === 'ready') return true;
+    if (state === 'multiple_editors' || state === 'multiple_buttons') {
+      if (target) {
+        await recordPageStructure(page, target.stage || 'clickSend');
+        throw new SendConflictError(state);
+      }
+      break;
+    }
     await page.waitForTimeout(intervalMs);
   }
   observe('send_' + (state || 'missing'));
@@ -2009,20 +2044,6 @@ async function refreshComposerInputSignals(page, selector, messageText) {
   }
 }
 
-// Electron's bridge serializes handles as selector/index references. A DOM
-// node returned by evaluateHandle cannot be used as a live parent there.
-// Scope Next to the actual wizard container, even if Chat Starter disappears.
-async function markChatScope(button, marker) {
-  return button.evaluate((btn, id) => {
-    for (let el = btn.parentElement; el && el !== document.body; el = el.parentElement) {
-      if (el.getBoundingClientRect().width < 200) continue;
-      el.setAttribute('data-statflobot-chat-scope', id);
-      return true;
-    }
-    return false;
-  }, marker).catch(() => false);
-}
-
 async function findReadyControl(page, selectors) {
   for (const selector of selectors) {
     for (const handle of await page.$$(selector).catch(() => [])) {
@@ -2040,147 +2061,78 @@ async function activateControl(handle) {
   return (await readState(handle, 'activate')) === 'ready';
 }
 
-/**
- * Flow A — TOP premade cards (div.rounded-2xl.bg-blue-100) are visible.
- * Works for 1 or 2 cards. Clicks first card, verifies insertion, retries if needed.
- */
-async function runTopPremadeFlow(page) {
-  let card = await findReadyControl(page, SELECTORS.premadeCardItem);
+// Scope and activate without selector/index handles. A wizard gets one
+// renderer-local binding from the chooser through Next, readiness and Send.
+let chooserSequence = 0;
+async function selectInConversation(page, target, action, selector, waitMs = 1000) {
+  const opening = action === 'starter' || action === 'top';
+  const wizard = opening ? String(++chooserSequence) : target.wizard;
+  const deadline = Date.now() + waitMs;
+  do {
+    const state = await page.evaluate(inspectSend, {
+      action, wizard, probeOnly: true, selector, destination: target.destination,
+      alternative: action === 'top' ? SELECTORS.chatStarterButton :
+        action === 'starter' ? SELECTORS.premadeCardItem.join(', ') : undefined,
+    }).catch(() => null);
+    if (state === 'activated') {
+      target.wizard = wizard;
+      return true;
+    }
+    stopRestrictedLine(state);
+    if (state === 'scope_ambiguous') throw new SendConflictError(state);
+    if (!state || state === 'scope-lost') {
+      observe('send_scope_lost');
+      throw new SendTargetChangedError();
+    }
+    if (action === 'top' && state === 'missing') return false;
+    await page.waitForTimeout(100);
+  } while (Date.now() < deadline);
+  return false;
+}
 
-  if (!card) {
-    logger.warn('[PREMADE_FLOW_FAILED] no visible premade card found');
+async function runTopPremadeFlow(page, target = {}) {
+  target.stage = 'runTopPremadeFlow';
+  if (!await selectInConversation(page, target, 'top', SELECTORS.premadeCardItem.join(', '))) {
+    logger.warn('[PREMADE_FLOW_FAILED] no usable premade card found');
     return false;
   }
-
-  // A stale or hidden textarea with text is not proof of successful insertion.
-  // Wait for the actual Send control; never force a click or reuse coordinates.
-  if (!await activateControl(card)) return false;
   logger.info('[PREMADE_CLICKED]');
-
-  // ── Verification phase (up to 8 s total) ─────────────────────────────────
-  logger.info('[PREMADE_INSERT_WAIT] verifying composer insertion (up to 8 s)');
-  const verifyDeadline = Date.now() + 8000;
-  let confirmed = false;
-  while (Date.now() < verifyDeadline && !confirmed) {
-    confirmed = await pollSendEnabled(page, 300);
-    if (!confirmed) await page.waitForTimeout(200);
-  }
-
-  if (confirmed) {
-    logger.info('[PREMADE_SEND_READY] composer confirmed after initial click');
+  // Observe delayed insertion. Never replay a selection into a remounted UI.
+  if (await pollSendEnabled(page, 11000, 150, target)) {
     logger.info('[PREMADE_FLOW_CONFIRMED]');
     return true;
   }
-
-  // ── Retry strategies ──────────────────────────────────────────────────────
-  // Re-query once if the SPA re-rendered the chooser. A newly enabled
-  // Send takes precedence over clicking the option a second time.
-  card = await findReadyControl(page, SELECTORS.premadeCardItem);
-  if (card && (await isSendEnabled(page) ||
-      (await activateControl(card) && await pollSendEnabled(page, 3000)))) {
-    logger.info('[PREMADE_FLOW_CONFIRMED] after recheck');
-    return true;
-  }
-
-  logger.warn('[PREMADE_FLOW_FAILED] premade content never inserted and Send never enabled after all retry strategies');
+  logger.warn('[PREMADE_FLOW_FAILED] selected draft and Send were not verified');
   await recordPageStructure(page, 'runTopPremadeFlow');
   return false;
 }
 
-/**
- * Flow B — BOTTOM Chat Starter / premade wizard.
- *
- * Priority chain (A → B → C → D):
- *   A) Send already enabled after wizard opens → send immediately.
- *   B) Click/select the visible premade card → re-check Send.
- *   C) Click Next/arrow → re-check Send.
- *   D) All paths exhausted → return false.
- *
- * Never fails just because Next/arrow is unavailable.
- * Returns true when Send is confirmed ready; caller handles the actual send.
- */
-async function runBottomChatStarterFlow(page, target) {
-  const chatStarter = await findFirst(page, SELECTORS.chatStarterButton, 5000);
-  if (!chatStarter) {
-    logger.warn('Bottom Chat Starter flow: Chat Starter button not found');
-    return false;
-  }
-
-  const marker = String(Date.now());
-  const scoped = await markChatScope(chatStarter, marker);
-  const scope = scoped ? `[data-statflobot-chat-scope="${marker}"]` : null;
-  try {
-    if (!scoped) return false;
-    const ready = await completeChatStarter(page, chatStarter, scope);
-    if (!ready) return false;
-    // Hold a weak reference, not a selector/index that may resolve to
-    // another panel between wizard readiness and actual dispatch.
-    const bound = await page.evaluate(selector => {
-      const panel = document.querySelector(selector);
-      if (!panel?.isConnected) return false;
-      document[Symbol.for('statflobot.wizard')] = { selector, panel: new WeakRef(panel) };
-      return true;
-    }, scope).catch(() => false);
-    if (bound && target) target.wizard = scope;
-    return bound;
-  } finally {
-    if (scope) await page.evaluate(selector => {
-      document.querySelector(selector)?.removeAttribute('data-statflobot-chat-scope');
-    }, scope).catch(() => {});
-  }
+async function runBottomChatStarterFlow(page, target = {}) {
+  if (!await selectInConversation(page, target, 'starter', SELECTORS.chatStarterButton, 5000)) return false;
+  return completeChatStarter(page, target);
 }
 
-async function completeChatStarter(page, chatStarter, scope) {
-  if (!await activateControl(chatStarter)) return false;
-  logger.info('Bottom Chat Starter: clicked Chat Starter');
+async function completeChatStarter(page, target) {
+  target.stage = 'completeChatStarter';
   await quickSettle(page, 600);
-
-  // ── Path A: Send already enabled — premade auto-selected ─────────────────
-  const immediateSend = await pollSendEnabled(page, 800);
-  if (immediateSend) {
-    logger.info('[BOTTOM_PREMADE_SEND_READY_IMMEDIATE] Send already enabled after wizard open — sending immediately');
+  // A previous draft can still be on screen while the wizard awaits Next.
+  // It cannot authorize a Send, but the same verified wizard can advance.
+  if (await pollSendEnabled(page, 800, 150, target, true)) {
     logger.info('[BOTTOM_PREMADE_FLOW_CONFIRMED] path=immediate');
     return true;
   }
-
-  // ── Path B: click the visible premade card/item ───────────────────────────
-  const premadeItem = await findFirst(page, SELECTORS.premadeItem, 1500).catch(() => null);
-  if (premadeItem && await activateControl(premadeItem)) {
-    logger.info('[BOTTOM_PREMADE_NEXT_FALLBACK] clicked visible premade item');
-    await page.waitForTimeout(400);
-    const afterItemClick = await pollSendEnabled(page, 1200);
-    if (afterItemClick) {
-      logger.info('[BOTTOM_PREMADE_SEND_READY_IMMEDIATE] Send enabled after premade item click');
+  if (await selectInConversation(page, target, 'item', SELECTORS.premadeItem, 1500)) {
+    if (await pollSendEnabled(page, 1600, 150, target, true)) {
       logger.info('[BOTTOM_PREMADE_FLOW_CONFIRMED] path=item-click');
       return true;
     }
   }
-
-  // ── Path C: click in-container Next/arrow button ──────────────────────────
-  const nextButtons = [];
-  if (scope) {
-    for (const button of await page.$$(`${scope} button[aria-label="Next"]`)) {
-      if (await readState(button, 'action') === 'ready') nextButtons.push(button);
-    }
-  }
-  if (nextButtons.length > 0) {
-    logger.info(`[BOTTOM_PREMADE_NEXT_FALLBACK] ${nextButtons.length} available Next control(s) in wizard`);
-    if (nextButtons.length !== 1 || !await activateControl(nextButtons[0])) return false;
-    logger.info('Bottom Chat Starter: clicked Next');
-
-    const afterNext = await pollSendEnabled(page, 2000);
-    if (afterNext) {
-      logger.info('Bottom Chat Starter: Send enabled after Next');
+  if (await selectInConversation(page, target, 'next', SELECTORS.chatStarterNextButton, 2000)) {
+    if (await pollSendEnabled(page, 4000, 150, target)) {
       logger.info('[BOTTOM_PREMADE_FLOW_CONFIRMED] path=next-click');
       return true;
     }
-    logger.warn('Bottom Chat Starter: Send not enabled after Next click');
-  } else {
-    logger.warn('[BOTTOM_PREMADE_NEXT_FALLBACK] no in-container Next button found — skipping Next path');
   }
-
-  // ── Path D: all paths exhausted ───────────────────────────────────────────
-  logger.warn('Bottom Chat Starter: all paths exhausted — Send never became enabled');
   await recordPageStructure(page, 'completeChatStarter');
   return false;
 }
@@ -2200,25 +2152,25 @@ async function completeChatStarter(page, chatStarter, scope) {
 async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDisplay, destination) {
   logger.info(`[EVERYONE_FIRST_CONTACT_FLOW_START] client=${clientNum} line=${lineDisplay}`);
 
-  const premadeTarget = {};
+  const premadeTarget = { destination };
   let optionClicked = false;
 
   try {
-    const premadeOk = await runTopPremadeFlow(page);
+    const premadeOk = await runTopPremadeFlow(page, premadeTarget);
     if (premadeOk) {
       optionClicked = true;
       logger.info(`[EVERYONE_FIRST_CONTACT_OPTION_CLICKED] client=${clientNum} line=${lineDisplay} method=premade`);
     }
-  } catch (err) { if (err.isLineRestriction) throw err; /* fall through to Chat Starter */ }
+  } catch (err) { if (err.isLineRestriction || err.isDraftChanged || err.isSendConflict) throw err; }
 
-  if (!optionClicked) {
+  if (!optionClicked && !premadeTarget.wizard) {
     try {
       const chatOk = await runBottomChatStarterFlow(page, premadeTarget);
       if (chatOk) {
         optionClicked = true;
         logger.info(`[EVERYONE_FIRST_CONTACT_OPTION_CLICKED] client=${clientNum} line=${lineDisplay} method=chatStarter`);
       }
-    } catch (err) { if (err.isLineRestriction) throw err; /* both flows failed */ }
+    } catch (err) { if (err.isLineRestriction || err.isDraftChanged || err.isSendConflict) throw err; }
   }
 
   if (!optionClicked) {
@@ -2262,7 +2214,8 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
  * No custom-text fallback. If both UI flows fail on this SMS line, the line is
  * exhausted and the caller moves to the next SMS line on the same client.
  */
-async function runFirstAttemptFlow(page, readySignal, premadeTarget) {
+async function runFirstAttemptFlow(page, readySignal, premadeTarget, destination) {
+  if (destination) premadeTarget.destination = destination;
   logger.info(`[PLATFORM_SHARED_FLOW] platform=${process.platform} attempt=1st engine=runFirstAttemptFlow signal=${readySignal}`);
 
   // ── PRIORITY 0: page closed ───────────────────────────────────────────────
@@ -2280,7 +2233,7 @@ async function runFirstAttemptFlow(page, readySignal, premadeTarget) {
   // ── PRIORITY 2: Send already enabled ─────────────────────────────────────
   if (readySignal === 'sendEnabled' || readySignal === 'sendArea') {
     logger.info('[FIRST_ATTEMPT_SEND_ALREADY_READY] Send already enabled — skipping premade/Chat Starter');
-    const sendReady = readySignal === 'sendEnabled' || await pollSendEnabled(page, 1500);
+    const sendReady = readySignal === 'sendEnabled' || await pollSendEnabled(page, 1500, 150, premadeTarget);
     if (sendReady) {
       logger.info('[FIRST_ATTEMPT_DIRECT_SEND] proceeding to click Send immediately');
       logger.info('[FIRST_ATTEMPT_FLOW_CONFIRMED] path=sendAreaReady');
@@ -2292,7 +2245,7 @@ async function runFirstAttemptFlow(page, readySignal, premadeTarget) {
 
   // ── PRIORITY 3: top premade cards ─────────────────────────────────────────
   let topCardsExist = readySignal === 'premadeCards';
-  if (!topCardsExist) {
+  if (!topCardsExist && readySignal !== 'chatStarter') {
     for (const sel of SELECTORS.premadeCardItem) {
       try {
         const handles = await page.$$(sel);
@@ -2306,10 +2259,10 @@ async function runFirstAttemptFlow(page, readySignal, premadeTarget) {
 
   if (topCardsExist) {
     logger.info('1st Attempt: top premade flow');
-    const ok = await runTopPremadeFlow(page);
+    const ok = await runTopPremadeFlow(page, premadeTarget);
     logger.info(`[PREMADE_SHARED_RESULT] platform=${process.platform} result=${ok ? 'confirmed' : 'failed'}`);
     if (ok) return 'topPremade';
-    throw new Error('1st Attempt: top premade flow failed — SMS line unusable');
+    if (premadeTarget.wizard) throw new Error('1st Attempt: top premade flow failed — SMS line unusable');
   }
 
   // ── PRIORITY 4: bottom Chat Starter wizard ────────────────────────────────
@@ -2509,10 +2462,9 @@ async function verifyMessagePopulated(page) {
 async function clickSend(page, expectedText, premadeTarget, destination) {
   // Premades are chosen by Statflo. For custom messages, require the same
   // exact draft in a single, editable composer at the instant of dispatch.
-  const dispatch = premadeTarget ? (premadeTarget.wizard ? premadeTarget : true) : {
-    expectedText, composerSelector: COMPOSER_SELECTORS.join(', '),
-  };
-  const request = destination ? { ...dispatch, premade: dispatch === true, destination } : dispatch;
+  const request = premadeTarget
+    ? { premade: true, wizard: premadeTarget.wizard, destination: destination ?? premadeTarget.destination }
+    : { expectedText, composerSelector: COMPOSER_SELECTORS.join(', '), destination };
   const deadline = Date.now() + 20000;
   logger.info('[SEND_BUTTON_LOOKUP_START]');
   let state;
@@ -2528,9 +2480,21 @@ async function clickSend(page, expectedText, premadeTarget, destination) {
     }
     stopRestrictedLine(state);
     if (state === 'scope-lost') {
+      observe('send_scope_lost');
       throw new SendTargetChangedError();
     }
-    if (state === 'mismatch') {
+    if (state === 'multiple_editors' || state === 'multiple_buttons' || state === 'scope_ambiguous') {
+      await recordPageStructure(page, 'clickSend');
+      throw new SendConflictError(state);
+    }
+    if (state === 'duplicate') {
+      logger.warn('[DUPLICATE_PROTECTION] matching draft at dispatch; no click');
+      const duplicate = new DraftChangedError();
+      duplicate.message = SKIP_REASONS.MATCHING_MESSAGE;
+      throw duplicate;
+    }
+    if (state === 'mismatch' || state === 'draft_changed') {
+      observe('send_draft_changed');
       logger.warn('[COMPOSER_SIGNAL_REFRESH_MISMATCH] draft missing, ambiguous or changed; Send not clicked');
       throw new DraftChangedError();
     }
@@ -2599,14 +2563,15 @@ async function waitForMessageDeliveryConfirmation(page, timeoutMs = 10000) {
 
   // ── Phase 1: fast-path ────────────────────────────────────────────────────
   const FAST_MS = 1800;
-  const started = await waitForSendStarted(page, FAST_MS);
+  const interrupted = () => { throw new UncertainSendError(); };
+  const started = await waitForSendStarted(page, FAST_MS).catch(interrupted);
   if (started) {
     logger.info('[SEND_STARTED_FAST] send-accepted signal detected — moving to next client');
     logger.info('[SEND_CONFIRMED_OR_TIMEOUT] result=confirmed-fast');
     return true;
   }
 
-  if (await waitForSendStarted(page, Math.max(0, timeoutMs - FAST_MS))) {
+  if (await waitForSendStarted(page, Math.max(0, timeoutMs - FAST_MS)).catch(interrupted)) {
     logger.info('[SEND_CONFIRMATION_SUCCESS] delayed acceptance signal detected');
     return true;
   }
@@ -2622,7 +2587,18 @@ async function waitForMessageDeliveryConfirmation(page, timeoutMs = 10000) {
  *
  * Returns true if a duplicate is detected.
  */
-async function checkForDuplicateMessage(page, messageText) {
+async function checkForDuplicateMessage(page, messageText, target) {
+  if (target?.wizard) {
+    const state = await page.evaluate(inspectSend, {
+      action: 'duplicate', wizard: target.wizard, destination: target.destination, probeOnly: true,
+    }).catch(() => null);
+    stopRestrictedLine(state);
+    if (state === 'duplicate') return true;
+    if (state === 'ready') return false;
+    if (state === 'multiple_editors' || state === 'multiple_buttons') throw new SendConflictError(state);
+    observe(state === 'scope-lost' || !state ? 'send_scope_lost' : 'send_' + state);
+    throw new SendTargetChangedError();
+  }
   // Chat Starter chooses the template in Statflo, not in our list config.
   // Compare only a readable draft. Never log its contents.
   if (!messageText) {
@@ -2846,7 +2822,7 @@ async function runFirstAttemptShared(page, ctx) {
   let lastError      = null;
   const lineReport   = [];
 
-  const premadeTarget = {};
+  let premadeTarget;
   /** Record one line's outcome for the run log and the final decision. */
   function recordLine(lineNum, state, details) {
     lineReport.push({ line: lineNum, state, details });
@@ -2910,6 +2886,7 @@ async function runFirstAttemptShared(page, ctx) {
       }
 
       let readySignal;
+      premadeTarget = {};
       if (isFirstAttempt) {
         // Line 1 gets a full retry before the loop advances to line 2.
         // Sequence: clicked → waited out the full readiness budget → retried the
@@ -2923,10 +2900,10 @@ async function runFirstAttemptShared(page, ctx) {
         logger.info(`[FIRST_ATTEMPT_LINE1_CLICKED] client="${clientName}"`);
         logger.info(`[FIRST_ATTEMPT_LINE1_WAIT_START] client="${clientName}"`);
         try {
-          readySignal = await clickSmsButton(page, targetButton);
+          readySignal = await clickSmsButton(page, targetButton, premadeTarget, clientProfileUrl);
           logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal}`);
         } catch (line1Err) {
-          if (line1Err.isLineRestriction) throw line1Err;
+          if (line1Err.isLineRestriction || line1Err.isDraftChanged) throw line1Err;
           logger.warn(`[FIRST_ATTEMPT_LINE1_RETRY_CLICK] client="${clientName}" first attempt failed (${line1Err.message}) — reloading and retrying line 1`);
           await page.goto(clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout });
           await waitForClientDetailReady(page, 'statusFilter');
@@ -2943,7 +2920,7 @@ async function runFirstAttemptShared(page, ctx) {
           logger.info(`[FIRST_ATTEMPT_LINE1_CLICKED] client="${clientName}" attempt=retry`);
           logger.info(`[FIRST_ATTEMPT_LINE1_WAIT_START] client="${clientName}" attempt=retry`);
           try {
-            readySignal = await clickSmsButton(page, retryTarget.handle);
+            readySignal = await clickSmsButton(page, retryTarget.handle, premadeTarget, clientProfileUrl);
             logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal} attempt=retry`);
           } catch (retryErr) {
             logger.warn(`[FIRST_ATTEMPT_LINE1_FINAL_SKIP] client="${clientName}" — retry also failed: ${retryErr.message}`);
@@ -2951,7 +2928,7 @@ async function runFirstAttemptShared(page, ctx) {
           }
         }
       } else {
-        readySignal = await clickSmsButton(page, targetButton);
+        readySignal = await clickSmsButton(page, targetButton, premadeTarget, clientProfileUrl);
       }
 
       // A hold-on signal means Statflo refused the line up front. Classify it
@@ -2969,6 +2946,7 @@ async function runFirstAttemptShared(page, ctx) {
       flowSucceeded = true;
       sentOnLine = lineNum;
     } catch (lineErr) {
+      if (lineErr.isDraftChanged || lineErr.isUncertainSend || lineErr.isSendConflict) throw lineErr;
       if (!isPageAlive(page) || lineErr.message?.includes('Target page, context or browser has been closed')) {
         logger.warn('[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed during 1st Attempt line attempt');
         throw new BrowserClosedError();
@@ -3053,7 +3031,7 @@ async function runFirstAttemptShared(page, ctx) {
   logger.info(`${clientName}: ${flowLabel} complete — Send button confirmed enabled`);
 
   logger.info('[MODE] LIVE');
-  const isDupe1st = await checkForDuplicateMessage(page, listConfig.text);
+  const isDupe1st = await checkForDuplicateMessage(page, listConfig.text, premadeTarget);
   let sendAccepted = false;
   if (isDupe1st) {
     logger.warn(`[DUPLICATE_PROTECTION] ${clientName}: skipping send — last message already matches template`);
@@ -3214,6 +3192,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
 
     try {
       let readySignal;
+      const premadeTarget = {};
       if (lineIdx === 0) {
         // Everyone Mode: line 1 gets extended wait + one retry before being skipped.
         logger.info(`[FIRST_ATTEMPT_LINE1_CLICK_TARGET] client="${clientName}" key=${lineKey}`);
@@ -3221,10 +3200,10 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
         logger.info(`[FIRST_ATTEMPT_LINE1_CLICKED] client="${clientName}"`);
         logger.info(`[FIRST_ATTEMPT_LINE1_WAIT_START] client="${clientName}"`);
         try {
-          readySignal = await clickSmsButton(page, targetButton);
+          readySignal = await clickSmsButton(page, targetButton, premadeTarget, clientProfileUrl);
           logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal}`);
         } catch (line1Err) {
-          if (line1Err.isLineRestriction) throw line1Err;
+          if (line1Err.isLineRestriction || line1Err.isDraftChanged) throw line1Err;
           logger.warn(`[FIRST_ATTEMPT_LINE1_RETRY_CLICK] client="${clientName}" first attempt failed (${line1Err.message}) — reloading and retrying`);
           await navigationWithNetworkRetry(page, clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout }, 'everyone-line1-retry');
           await waitForClientDetailReady(page, 'statusFilter');
@@ -3240,7 +3219,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
           logger.info(`[FIRST_ATTEMPT_LINE1_CLICKED] client="${clientName}" attempt=retry`);
           logger.info(`[FIRST_ATTEMPT_LINE1_WAIT_START] client="${clientName}" attempt=retry`);
           try {
-            readySignal = await clickSmsButton(page, retryTarget.handle);
+            readySignal = await clickSmsButton(page, retryTarget.handle, premadeTarget, clientProfileUrl);
             logger.info(`[FIRST_ATTEMPT_LINE1_UI_READY] client="${clientName}" signal=${readySignal} attempt=retry`);
           } catch (retryErr) {
             logger.warn(`[FIRST_ATTEMPT_LINE1_FINAL_SKIP] client="${clientName}" — retry also failed: ${retryErr.message}`);
@@ -3248,13 +3227,12 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
           }
         }
       } else {
-        readySignal = await clickSmsButton(page, targetButton);
+        readySignal = await clickSmsButton(page, targetButton, premadeTarget, clientProfileUrl);
       }
 
-      const premadeTarget = {};
       await runFirstAttemptFlow(page, readySignal, premadeTarget);
 
-      const isDupe = await checkForDuplicateMessage(page, listConfig.text);
+      const isDupe = await checkForDuplicateMessage(page, listConfig.text, premadeTarget);
       if (isDupe) {
         logger.warn(`[DUPLICATE_PROTECTION] ${clientName} line=${lineIdx + 1}: last message already matches template`);
         recordLine(lineIdx + 1, 'matching-message', 'no new send');
@@ -3265,7 +3243,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
           logger.success(`[EVERYONE_LINE_SENT] index=${lineIdx} displayLine=${lineIdx + 1} client="${clientName}"`);
           anySent = true;
           sentCount++;
-          recordLine(lineIdx + 1, 'sent', 'delivery confirmed');
+          recordLine(lineIdx + 1, 'sent', 'send accepted');
           await waitForEveryoneModeReady(page, `post-send-line${lineIdx + 1}`);
           const rateDelay = 1200 + Math.floor(Math.random() * 800);
           logger.info(`[EVERYONE_MODE_RATE_LIMIT_DELAY] waiting ${rateDelay}ms between lines`);
@@ -3277,7 +3255,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
         }
       }
     } catch (lineErr) {
-      if (lineErr.isUncertainSend) {
+      if (lineErr.isUncertainSend || lineErr.isDraftChanged || lineErr.isSendConflict) {
         if (!anySent) throw lineErr;
         break; // keep earlier confirmed sends, but no further actions on this account
       }
@@ -3399,7 +3377,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
     }
   } catch (directErr) {
     directMissing = directErr.isDncFallback && directErr.directMissing === true;
-    if (directErr.isUncertainSend || directErr.isDraftChanged) throw directErr;
+    if (directErr.isUncertainSend || directErr.isDraftChanged || directErr.isSendConflict) throw directErr;
     if (directErr.kind === 'dnc' && directErr.isLineRestriction) return { result: 'skipped', reason: directErr.message };
     if (directErr.isRecentMessage) {
       // A restriction can disappear on navigation. Exclude this exact line
@@ -3644,7 +3622,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       dncBlockedCount++;
     } else if (fallbackErr.isRecentMessage) {
       cooldownBlockedCount++;
-    } else if (fallbackErr.isUncertainSend || fallbackErr.isDraftChanged) {
+    } else if (fallbackErr.isUncertainSend || fallbackErr.isDraftChanged || fallbackErr.isSendConflict) {
       if (anySent) return 'messaged';
       throw fallbackErr;
     } else if (!isPageAlive(page) || fallbackErr.message?.includes('Target page, context or browser has been closed') || fallbackErr.message?.includes('Target closed')) {
@@ -3927,10 +3905,11 @@ async function processClient(page, rowIndex, runConfig) {
     return 'messaged';
 
   } catch (err) {
-    if (err.isDraftChanged) {
+    if (err.isDraftChanged || err.isSendConflict) {
       const key = clientKey || normalizeClientName(clientName);
       if (key) runConfig.processedClients?.add(key);
       await returnToList(page, list).catch(() => {});
+      if (err.isSendConflict) return { result: 'failed', reason: err.message };
       return { result: 'skipped', reason: err.message };
     }
     if (err.isUncertainSend) {
@@ -4413,25 +4392,25 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       // regular textarea.  Use the same premade helpers as 1st Attempt / Everyone Mode.
       logger.info(`[SMS_LINE_FIRST_CONTACT_PREMADE_FLOW_START] line=${lineNum} client=${clientNum}`);
 
-      const premadeTarget = {};
+      const premadeTarget = { destination: target.destination };
       let premadeOk = false;
 
       try {
-        const topOk = await runTopPremadeFlow(page);
+        const topOk = await runTopPremadeFlow(page, premadeTarget);
         if (topOk) {
           logger.info(`[SMS_LINE_PREMADE_TOP_FOUND] line=${lineNum}`);
           premadeOk = true;
         }
-      } catch (err) { if (err.isLineRestriction) throw err; /* fall through to Chat Starter */ }
+      } catch (err) { if (err.isLineRestriction || err.isDraftChanged || err.isSendConflict) throw err; }
 
-      if (!premadeOk) {
+      if (!premadeOk && !premadeTarget.wizard) {
         try {
           const botOk = await runBottomChatStarterFlow(page, premadeTarget);
           if (botOk) {
             logger.info(`[SMS_LINE_PREMADE_BOTTOM_FOUND] line=${lineNum}`);
             premadeOk = true;
           }
-        } catch (err) { if (err.isLineRestriction) throw err; /* both premade flows failed */ }
+        } catch (err) { if (err.isLineRestriction || err.isDraftChanged || err.isSendConflict) throw err; }
       }
 
       if (!premadeOk) {
@@ -4470,7 +4449,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       logger.info(`[SMS_SEND_READY_TRUE] line=${lineNum}`);
       logger.info(`[POST_DNC_SEND_CLICK] clicking Send (premade) on line ${lineNum}`);
       logger.info('[MODE] LIVE');
-      // No duplicate-text check for premade flows — no template text to compare.
+      // The selected premade draft is checked for duplicates at dispatch.
       await clickSend(page, undefined, premadeTarget, target.destination);
       logger.info(`[SMS_LINE_PREMADE_SEND_SUCCESS] line=${lineNum}`);
       logger.info(`[SMS_LINE_SEND_CLICKED] line=${lineNum}`);
@@ -4717,6 +4696,16 @@ class DncFallbackNeeded extends Error {
     super('DNC_FALLBACK');
     this.isDncFallback = true;
     this.directMissing = directMissing;
+  }
+}
+
+// A failed resolver is a technical outcome, not a restriction, draft edit,
+// or attempted Send. Stop this account without walking to another line.
+class SendConflictError extends Error {
+  constructor(state) {
+    super('send_' + state);
+    this.isSendConflict = true;
+    observe(this.message);
   }
 }
 
@@ -5265,8 +5254,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         stats.processed++;
         stats.skipped++;
         stats.skipReasons ??= {};
-        const reason = err.isLineRestriction ? err.message :
-          err.isDraftChanged ? SKIP_REASONS.DRAFT_CHANGED : SKIP_REASONS.SEND_STATE_UNCERTAIN;
+        const reason = err.isUncertainSend ? SKIP_REASONS.SEND_STATE_UNCERTAIN : err.message;
         finalOutcome = 'result=skipped reason=' + reason;
         stats.skipReasons[reason] = (stats.skipReasons[reason] ?? 0) + 1;
         logger.info(`[RUN_SKIP_REASON] reason=${reason} total=${stats.skipReasons[reason]}`);

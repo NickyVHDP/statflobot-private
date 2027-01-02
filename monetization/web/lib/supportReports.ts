@@ -66,29 +66,7 @@ function unpackLegacyDiagnostics(value: unknown): string {
   return version ? '[INFO] [RUN_VERSION] appVersion=' + version + '\n' + text : text;
 }
 
-// Keep complete, already projected records. Retain whole-run metadata and the
-// stop reason even when old noisy uploads exceed the admin/email text budget.
-function boundedDiagnostics(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const lines = text.split('\n');
-  const header = ['RUN_VERSION', 'RUN_DIAGNOSTICS', 'RUN_EVIDENCE']
-    .map(key => lines.find(line => line.startsWith('[INFO] [' + key + '] ')))
-    .filter(Boolean).join('\n');
-  const notice = '[INFO] [LOG_EXCERPT] earlier entries omitted';
-  const start = (header ? header + '\n' : '') + notice + '\n';
-  const result = lines.find(line => /^\[(?:INFO|ERROR|WARN)\] \[RUN_RESULT\] /.test(line));
-  let remaining = maxChars - start.length - (result ? result.length + 1 : 0);
-  const tail = [];
-  for (let index = lines.length - 1; index >= 0; index--) {
-    const line = lines[index];
-    if (line === result || /^\[INFO\] \[RUN_(?:VERSION|DIAGNOSTICS|EVIDENCE)\] /.test(line)) continue;
-    if (line.length + 1 > remaining) break;
-    tail.push(line);
-    remaining -= line.length + 1;
-  }
-  if (result) tail.unshift(result);
-  return (start + tail.reverse().join('\n')).slice(0, maxChars);
-}
+const { boundedDiagnostics } = privacy;
 
 export function sanitizeSupportDiagnosticText(value: unknown, maxChars = 250_000): string {
   return boundedDiagnostics(redactDiagnosticText(unpackLegacyDiagnostics(value)), maxChars);

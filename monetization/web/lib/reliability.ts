@@ -211,7 +211,13 @@ const DIAGNOSTIC_LABELS: Record<string, string> = {
   send_hidden: 'Send button hidden',
   send_disabled: 'Send button disabled',
   send_ready: 'Send button ready',
-  send_ambiguous: 'Multiple Send buttons',
+  // Older probes used the same result for competing editors and buttons.
+  send_ambiguous: 'Ambiguous Send check · editor or button not identified',
+  send_multiple_editors: 'Multiple candidate message editors',
+  send_multiple_buttons: 'Multiple visible Send controls in the selected scope',
+  send_scope_ambiguous: 'Multiple possible SMS composer scopes',
+  send_scope_lost: 'SMS composer or recipient binding lost',
+  send_draft_changed: 'Selected draft missing or changed',
   duplicate_block: 'Existing message matched',
   hold_hidden: 'Wait text in hidden content',
   hold_unscoped: 'Wait text outside notice',
@@ -478,7 +484,7 @@ export function runEvidence(log: string | null) {
   try {
     const { v, stop, events, omitted, inventory, structure } = JSON.parse(header[1]);
     if (v !== 1 || !valid(omitted) || !Array.isArray(events) || events.length > 60 ||
-        typeof stop !== 'string' || !/^(?:none|unknown|uncaught-exception|run-interrupted|statflo-(?:sign-in-required|transition-unresolved)|smartlist-(?:visible-already-processed|exhaustion-unverified)|(?:smart|status)list-recovery-failed-(?:after-outcome|before-exhaustion))$/.test(stop)) return null;
+        typeof stop !== 'string' || !privacy.isStopReason(stop)) return null;
     const rows = [];
     for (const tuple of events) {
       if (!Array.isArray(tuple) || tuple.length !== 3 || !valid(tuple[0]) || !valid(tuple[1])) return null;
@@ -550,6 +556,7 @@ const SKIP_MARKERS = new Set([
 // are useful context but are not on their own a reason to flag a success.
 const REVIEW_SIGNALS = new Set([
   'line_uncertain', 'send_target_changed', 'send_ambiguous', 'composer_mismatch', 'identity_block', 'recovery_failed',
+  'send_multiple_editors', 'send_multiple_buttons', 'send_scope_lost', 'send_draft_changed', 'send_scope_ambiguous',
   'dnc_save_unknown', 'dnc_not_logged', 'dnc_identity_changed', 'dnc_form_unavailable', 'dnc_guard_blocked',
 ]);
 

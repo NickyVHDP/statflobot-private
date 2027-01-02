@@ -73,7 +73,7 @@ jobs:
     needs: prepare
     # Retain the previous release's available runner pool for this rollout.
     # The same invocation must still produce both native architectures.
-    runs-on: ${{ github.ref_name == 'v1.5.94' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ${{ github.ref_name == 'v1.5.95' && 'macos-15-intel' || 'macos-latest' }}
 
     steps:
       - name: Checkout repo
@@ -245,6 +245,8 @@ jobs:
           for APPDIR in "$RUNNER_TEMP/statflobot-signature-verify/arm64" "$RUNNER_TEMP/statflobot-signature-verify/x64"; do
             APP="$APPDIR/StatfloBot.app/Contents/Resources"
             cmp src/statflo.js "$APP/src/statflo.js"
+            cmp src/main.js "$APP/src/main.js"
+            cmp src/run-reporter.js "$APP/src/run-reporter.js"
             cmp src/smartlist-state.js "$APP/src/smartlist-state.js"
             cmp src/control-readiness.js "$APP/src/control-readiness.js"
             cmp src/page-structure.js "$APP/src/page-structure.js"
@@ -397,6 +399,8 @@ jobs:
         run: |
           RESOURCES="desktop/dist/win-unpacked/resources"
           cmp src/statflo.js "$RESOURCES/src/statflo.js"
+          cmp src/main.js "$RESOURCES/src/main.js"
+          cmp src/run-reporter.js "$RESOURCES/src/run-reporter.js"
           cmp src/smartlist-state.js "$RESOURCES/src/smartlist-state.js"
           cmp src/control-readiness.js "$RESOURCES/src/control-readiness.js"
           cmp src/page-structure.js "$RESOURCES/src/page-structure.js"

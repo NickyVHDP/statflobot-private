@@ -177,7 +177,7 @@ test('offline desktop controls with a real DOM and no live transport', async t =
     for (const [markup, expected] of [
       ['<button>Send later</button>', 'missing'],
       ['<button aria-label="Send">Send invitation</button>', 'missing'],
-      ['<button>Send</button><button aria-label="Send">Send</button>', 'ambiguous'],
+      ['<button>Send</button><button aria-label="Send">Send</button>', 'multiple_buttons'],
       ['<button aria-disabled="true">Send</button>', 'disabled'],
       ['<button>Send</button><div role="alert">This number has opted out</div>', 'dnc'],
       ...['Wait before messaging again', 'Contact again after 12'].map(text =>
@@ -222,8 +222,8 @@ test('offline desktop controls with a real DOM and no live transport', async t =
 
   await t.test('a bound wizard retains its sibling actions after the temporary marker is removed', async () => {
     await page.setContent(`<section style="width:300px">
-      <button aria-label="Chat Starter" onclick="this.remove()">Start</button>
-      <div><textarea id="message-input">Fixture</textarea></div>
+      <button aria-label="Chat Starter" onclick="this.nextElementSibling.firstElementChild.value='Fixture';this.remove()">Start</button>
+      <div><textarea id="message-input"></textarea></div>
       <div><button id="right" onclick="this.disabled=true">Send</button></div>
       </section><button aria-label="Send" id="wrong" onclick="this.disabled=true">Send</button>`);
     const target = {};
@@ -247,7 +247,7 @@ test('offline desktop controls with a real DOM and no live transport', async t =
 
   await t.test('wizard removal after readiness cannot redirect the click to another thread', async () => {
     await page.setContent(`<section style="width:300px">
-      <button aria-label="Chat Starter">Start</button><button data-testid="btn">Send</button>
+      <button aria-label="Chat Starter" onclick="this.nextElementSibling.disabled=false">Start</button><button disabled data-testid="btn">Send</button>
       </section><button aria-label="Send" id="wrong" onclick="this.disabled=true">Send</button>`);
     const target = {};
     assert.equal(await bot.runBottomChatStarterFlow(appPage, target), true);
@@ -272,8 +272,8 @@ test('offline desktop controls with a real DOM and no live transport', async t =
   });
 
   await t.test('premade selection waits for Send', async () => {
-    await page.setContent(`<div class="rounded-2xl bg-blue-100" onclick="document.querySelector('button').disabled=false">Choose</div>
-      <button data-testid="btn" disabled>Send</button>`);
+    await page.setContent(`<section><div class="rounded-2xl bg-blue-100" onclick="document.querySelector('button').disabled=false">Choose</div>
+      <button data-testid="btn" disabled>Send</button></section>`);
     assert.equal(await bot.runTopPremadeFlow(appPage), true);
   });
 

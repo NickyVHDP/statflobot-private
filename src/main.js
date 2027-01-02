@@ -697,7 +697,9 @@ async function finishRun(stats) {
     : stats.failed > 0 ? 'completed_with_errors'
     : stats.messaged === 0 && (stats.skipped + stats.dnc) > 0 ? 'completed_no_sends'
     : 'completed';
-  logger.info(`[RUN_RESULT] status=${runStatus} reason=${stats._runError ?? 'none'}`);
+  const reason = stats._runError ?? (stats._browserClosed ? 'browser-closed'
+    : allFailed ? 'all-clients-failed' : stats.failed > 0 ? 'client-errors' : 'none');
+  logger.info(`[RUN_RESULT] status=${runStatus} reason=${reason}`);
   if (runStatus === 'incomplete' || runStatus === 'sign_in_required') {
     logger.warn(`[RUN_INCOMPLETE] ${stats.messaged} sent; completion could not be verified.`);
   }
@@ -714,7 +716,7 @@ async function finishRun(stats) {
 main().catch(async err => {
   if (err instanceof session.LoginCancelledError || err.name === 'LoginCancelledError') {
     logger.info('[LOGIN_CANCELLED_BY_USER] browser closed by user — exiting cleanly');
-    logger.info('[RUN_RESULT] status=stopped reason=none');
+    logger.info('[RUN_RESULT] status=stopped reason=login-cancelled');
     await Promise.allSettled([
       session.closeBrowser(),
       runReporter.report(
