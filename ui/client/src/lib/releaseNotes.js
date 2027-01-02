@@ -2,6 +2,18 @@
 // build can explain its own changes, even before the network is available.
 // Add an entry only when a release changes something a customer can see or use.
 export const RELEASE_NOTES = {
+  '1.5.99': {
+    customerFacing: true,
+    title: 'A note from the creator',
+    intro: 'I’m sorry StatfloBot has been less reliable lately. I know how frustrating it is to start a run and see no messages sent. I’m working on fixes, but I no longer have direct access to Statflo, so I can’t always reproduce what you’re seeing.',
+    changes: [
+      {
+        title: 'Would you be willing to help me test?',
+        description: 'If your organization can provide an approved test account or arrange a screen share using test data, please reach out at statflobot.store/support. Seeing the issue firsthand could help me verify a fix and get it to you sooner.',
+      },
+    ],
+    action: 'Please don’t share passwords, sign-in codes or customer information. Thank you for your patience and support.',
+  },
   '1.5.97': {
     customerFacing: true,
     title: 'A skip doesn’t mean your run failed',

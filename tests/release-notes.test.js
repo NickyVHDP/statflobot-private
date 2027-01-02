@@ -12,6 +12,24 @@ const app = fs.readFileSync(path.join(root, 'ui/client/src/App.jsx'), 'utf8');
 const account = fs.readFileSync(path.join(root, 'ui/client/src/screens/AccountScreen.jsx'), 'utf8');
 const desktopPackage = require('../desktop/package.json');
 
+test('1.5.99 shows the optional, authorized testing invitation once, independently of earlier notes', async t => {
+  const release = await import('../ui/client/src/lib/releaseNotes.js');
+  const previous = global.localStorage;
+  const seen = new Map([[release.releaseNotesStorageKey('1.5.98'), '1']]);
+  global.localStorage = { getItem: key => seen.get(key), setItem: (key, value) => seen.set(key, value) };
+  t.after(() => { global.localStorage = previous; });
+  for (const context of [{}, { isAdmin:true }, { isLifetime:true }, { isLifetime:false }]) {
+    assert.equal(release.shouldShowReleaseNotes('1.5.99', context), true);
+    const note = release.getReleaseNotes('1.5.99', context);
+    assert.match(note.intro, /sorry StatfloBot has been less reliable/);
+    assert.match(note.changes[0].description, /approved test account.*screen share.*statflobot\.store\/support/);
+    assert.match(note.action, /don’t share passwords, sign-in codes or customer information/);
+  }
+  release.markReleaseNotesSeen('1.5.99');
+  assert.equal(release.shouldShowReleaseNotes('1.5.99'), false);
+  assert.ok(release.getReleaseNotes('1.5.99'));
+});
+
 test('1.5.97 explains safe skips, saved DNCs and failed runs once for everyone', async t => {
   const release = await import('../ui/client/src/lib/releaseNotes.js');
   const previous = global.localStorage;
