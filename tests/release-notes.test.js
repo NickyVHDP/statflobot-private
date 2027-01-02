@@ -22,8 +22,9 @@ test('1.5.99 shows the optional, authorized testing invitation once, independent
     assert.equal(release.shouldShowReleaseNotes('1.5.99', context), true);
     const note = release.getReleaseNotes('1.5.99', context);
     assert.match(note.intro, /sorry StatfloBot has been less reliable/);
-    assert.match(note.changes[0].description, /approved test account.*screen share.*statflobot\.store\/support/);
-    assert.match(note.action, /don’t share passwords, sign-in codes or customer information/);
+    assert.deepEqual(note.changes, []);
+    assert.match(note.action, /authorized access to Statflo for testing.*statflobot\.store\/support/);
+    assert.doesNotMatch(JSON.stringify(note), /password|credentials|sign-in code|screen share/i);
   }
   release.markReleaseNotesSeen('1.5.99');
   assert.equal(release.shouldShowReleaseNotes('1.5.99'), false);
