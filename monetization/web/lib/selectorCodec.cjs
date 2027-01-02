@@ -3,6 +3,7 @@
 function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = null) {
   const maxNodes = 48;
   const maxCount = 10000;
+  const maxContextHints = 8;
   const tags = new Set(('html body main section aside article header footer nav div span label button a textarea input ' +
     'select optgroup option dialog form fieldset table thead tbody tr td th ul ol li p strong svg i iframe other').split(' '));
   const classes = new Set(('btn primary secondary plain tertiary disabled hidden active selected open loading spinner ' +
@@ -35,7 +36,8 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
     'aria-haspopup': ['listbox', 'dialog', 'menu', 'true', 'false'],
   };
   for (const key of ['aria-disabled','aria-selected','aria-hidden','aria-expanded','aria-busy','aria-checked',
-    'aria-pressed','aria-modal','aria-required','aria-invalid','contenteditable']) attrs[key] = ['true', 'false'];
+    'aria-pressed','aria-modal','aria-required','aria-invalid']) attrs[key] = ['true', 'false'];
+  attrs.contenteditable = ['true', 'false', '', 'plaintext-only'];
   const presence = ['disabled', 'hidden', 'readonly', 'inert', 'required', 'open', 'data-phone-row', 'data-placeholder'];
   const hintsFor = (tag, a) => {
     if (tag === 'other') return [];
@@ -46,11 +48,29 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
     const stable = (a.class || '').split(' ').filter(c => c && !['active','disabled','hidden','selected','open','loading'].includes(c));
     if (stable.length) hints.push(tag + '.' + stable.join('.'));
     if (a.type) hints.push(tag + '[type="' + a.type + '"]');
-    if (a.contenteditable) hints.push(tag + '[contenteditable="' + a.contenteditable + '"]');
+    if (Object.hasOwn(a, 'contenteditable')) hints.push(tag + '[contenteditable="' + a.contenteditable + '"]');
     hints.push(tag);
     return hints.slice(0, 3);
   };
-  if (options === 'policy') return { maxNodes, maxCount, tags, classes, attrs, presence, hintsFor };
+  // At most one contextual variant. Rebuild it on both sides of the bridge
+  // from previously checked, immediate ancestry, never a DOM path or index.
+  const contextualHint = (nodes, parent, css) => {
+    let fallback;
+    for (let depth = 0; parent && depth < 8; depth++) {
+      const row = nodes[parent - 1];
+      if (!row.attached || row.frame !== 'main' || row.shadow || row.context !== 'light') return;
+      const testId = row.attrs['data-testid'];
+      const role = row.attrs.role;
+      if (['chat-view','conversation-panel','message-compose','compose-area','composer','message-composer','phone-row'].includes(testId))
+        return '[data-testid="' + testId + '"] ' + css;
+      if (['dialog','form','tabpanel','toolbar','listbox','menu'].includes(role))
+        fallback ||= '[role="' + role + '"] ' + css;
+      if (['form','dialog','nav'].includes(row.tag)) fallback ||= row.tag + ' ' + css;
+      parent = row.parent;
+    }
+    return fallback;
+  };
+  if (options === 'policy') return { maxNodes, maxCount, maxContextHints, tags, classes, attrs, presence, hintsFor, contextualHint };
 }
 const rules = snapshot('policy');
 const plain = obj => !!obj && typeof obj === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(obj));
@@ -93,6 +113,7 @@ function cleanSnapshot(input) {
         (!limited && input.matches.length !== matchCount) || (selected && !input.candidates.includes(selected)) ||
         input.matches.some(n => !input.candidates.includes(n))) return null;
     const nodes = [];
+    let contextBudget = rules.maxContextHints;
     for (const node of raw) {
       if (!plain(node)) return null;
       const { id: index, parent, tag, visible, attached, enabled, frame, shadow, context, position, box, hit } = node;
@@ -103,13 +124,26 @@ function cleanSnapshot(input) {
           !Array.isArray(box) || box.length !== 4 || ![...box].every(n => int(n, 0, 1000)) ||
           !['clear','covered','hidden','offscreen','unknown'].includes(hit)) return null;
       const expected = input.candidates.includes(index) ? rules.hintsFor(tag, attrs) : [];
-      if (!Array.isArray(node.hints) || node.hints.length !== expected.length) return null;
+      // Older captures have only the base hints. An extra selector must be
+      // exactly the one derived from this control's validated ancestry.
+      if (!Array.isArray(node.hints)) return null;
+      const contextual = node.hints.length === expected.length + 1;
+      if (contextual && expected.length && attached && frame === 'main' && !shadow && context === 'light') {
+        const css = rules.contextualHint(nodes, parent, expected[0]);
+        if (css) expected.push(css);
+      }
+      if (node.hints.length !== expected.length) return null;
       const hints = [];
       for (const selector of expected) {
         const hint = node.hints[hints.length];
         if (!plain(hint) || hint.selector !== selector || !count(hint.documentCount) || !count(hint.scopeCount) ||
             !bool(hint.limited)) return null;
         hints.push({ selector, documentCount: hint.documentCount, scopeCount: hint.scopeCount, limited: hint.limited });
+      }
+      if (contextual) {
+        const extra = hints.at(-1);
+        if (--contextBudget < 0 || !extra.documentCount || extra.documentCount >= hints[0].documentCount ||
+            extra.scopeCount > extra.documentCount || extra.scopeCount > hints[0].scopeCount) return null;
       }
       nodes.push({ id: index, parent, tag, attrs, visible, attached, enabled, frame, shadow, context, position, box: [...box], hit, hints });
     }
@@ -118,8 +152,11 @@ function cleanSnapshot(input) {
       if (!plain(input.cssCounts) || !count(input.cssCounts.documentCount) || !count(input.cssCounts.scopeCount)) return null;
       cssCounts = {documentCount:input.cssCounts.documentCount, scopeCount:input.cssCounts.scopeCount};
     }
+    const busy = input.busy;
+    if (busy !== undefined && (!bool(busy) || !scope)) return null;
     return { scope, selected, nodes, matches: [...input.matches], candidates: [...input.candidates],
-      matchCount, scopeCount, limited, scopeSource, matchState, ...(cssCounts && {cssCounts}) };
+      matchCount, scopeCount, limited, scopeSource, matchState, ...(cssCounts && {cssCounts}),
+      ...(busy !== undefined && {busy}) };
   } catch { return null; }
 }
 const s = {
@@ -200,6 +237,30 @@ const reasons = new Set(('ready disabled hidden covered offscreen detached missi
   'no_empty_proof waiting wait saved done submitted timeout renderer_error composer_missing premadeCards chatStarter ' +
   'control_missing scope_changed guard_failed change_observed ambiguous option-unavailable').split(' '));
 const transitions = new Set(['observed','pending','not_observed','blocked','unknown','not_applicable']);
+// Only finite decision codes and aggregate filter counts cross the bridge.
+// Never accept control labels, run-relative identifiers or an absolute clock.
+const gates = new Set(('competing_editors competing_buttons competing_choices other_conversation ' +
+  'editor_disabled editor_replaced editor_identity draft_empty draft_mismatch draft_stale draft_changed ' +
+  'button_identity button_disabled button_covered button_offscreen button_hidden no_matching_button ' +
+  'line_changed route_changed panel_changed ready_target_changed restricted duplicate_history ' +
+  'wizard_control_disabled wizard_control_covered wizard_control_offscreen ' +
+  'sending_indicator clicked_button_disabled receipt_not_seen').split(' '));
+const exclusionKeys = ['link','non_explicit','boundary','form','outside_wizard','conflicting_label','other_label','unrelated'];
+function decisionFacts(e) {
+  const out = {};
+  if (gates.has(e.gate)) out.gate = e.gate;
+  const rejected = {};
+  for (const key of exclusionKeys) {
+    const n = e.rejected?.[key];
+    if (Number.isSafeInteger(n) && n > 0 && n <= 10000) rejected[key] = n;
+  }
+  if (Object.keys(rejected).length) out.rejected = rejected;
+  for (const key of ['atMs','elapsedMs']) {
+    const n = e[key];
+    if (Number.isSafeInteger(n) && n >= 0 && n <= 86400000 && n % 50 === 0) out[key] = n;
+  }
+  return out;
+}
 const checkpoints = {
   navigateToSmartList: s.smartListsTab, clickNextActionApply: 'button[data-testid="btn"]',
   waitForClientListReady: s.smartListCard, selectStatusWhenReady:s.statusDropdown, waitForStatusListReady:s.clientNameLink,
@@ -222,6 +283,7 @@ function cleanEvent(e) {
     dispatched: typeof e.dispatched === 'boolean' ? e.dispatched : null,
     transition: transitions.has(e.transition) ? e.transition : 'unknown',
     reason: reasons.has(e.reason) ? e.reason : 'unknown',
+    ...decisionFacts(e),
     before:e.before ? cleanSnapshot(e.before) : null, after:e.after ? cleanSnapshot(e.after) : null,
   };
 }
@@ -244,8 +306,10 @@ function followUp(events, i) {
     if (p.dispatched || p.reason === 'renderer_error') break;
     let observed = false;
     if (expected === 'send_acceptance' || expected === 'activity_receipt') {
-      if (p.operation !== (expected === 'send_acceptance' ? 'acceptance' : 'receipt')) break;
-      observed = ['accepted','saved'].includes(p.reason);
+      const send = expected === 'send_acceptance';
+      if (p.action !== e.action || p.operation !== (send ? 'acceptance' : 'receipt')) break;
+      observed = p.transition === 'observed' && p.reason === (send ? 'accepted' : 'saved');
+      if (!observed && (p.transition !== 'unknown' || p.reason !== 'unconfirmed')) break;
     } else if (expected === 'verified_list') {
       if (p.action !== 'smartLists' || !['read','settle','failure'].includes(p.operation)) break;
       observed = p.operation === 'settle' && ['empty','populated'].includes(p.reason);

@@ -76,7 +76,9 @@ export default function PrivacyPage() {
             <p>
               The desktop app automatically saves a limited set of control checks with your cloud
               run history. They describe which controls the bot looked for, the layout and visibility
-              of matches, which control it tried to use and whether the page responded. Only the
+              of matches, which control it tried to use and whether the page responded. These
+              checks may include approximate timing within a run, counts of alternative controls
+              and predefined reasons why the bot did not select them. Only the
               StatfloBot owner can open these details in the dashboard to troubleshoot runs.
               Cloud run history and its control checks are scheduled for removal after 30 days.
             </p>

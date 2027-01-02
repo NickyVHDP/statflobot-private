@@ -104,6 +104,86 @@ test('offline Electron renderer selector evidence', async t => {
     assert.ok(candidates.some(n => n.tag === 'button' && n.frame === 'child' && n.hints[0].limited));
   });
 
+  await t.test('a miss retains changed controls, root rivals and measured ancestor hints in a crowded panel', async () => {
+    const noise = '<button type="button" hidden></button>'.repeat(160);
+    const changed = '<span title="Send Message" id="' + secret + '" class="' + secret + '">' + secret + '</span>';
+    await page.setContent('<aside>' + changed + '</aside><section data-testid="conversation-panel"><form>' +
+      noise + '<div contenteditable="plaintext-only" aria-label="' + secret + '">' + secret + '</div>' +
+      changed + noise + '</form></section>');
+    const snap = await sample(page);
+    assert.equal(snap.selected, null);
+    assert.equal(snap.matchCount, 0);
+    assert.deepEqual(snap.matches, []);
+    assert.ok(snap.limited && snap.nodes.length <= 48);
+    const candidates = snap.candidates.map(id => snap.nodes[id - 1]);
+    assert.ok(candidates.some(n => n.attrs.contenteditable === 'plaintext-only'));
+    const rivals = candidates.filter(n => n.attrs.title === 'Send Message');
+    assert.equal(rivals.length, 2);
+    const inside = rivals.find(n => !n.hints[0].limited);
+    const outside = rivals.find(n => n.hints[0].limited);
+    assert.equal(snap.nodes[outside.parent - 1].tag, 'aside');
+    assert.deepEqual(inside.hints[0], {
+      selector:'span[title="Send Message"]', documentCount:2, scopeCount:1, limited:false,
+    });
+    assert.deepEqual(inside.hints.at(-1), {
+      selector:'[data-testid="conversation-panel"] span[title="Send Message"]', documentCount:1, scopeCount:1, limited:false,
+    });
+    for (const alteration of [
+      { selector:'form span[title="Send Message"]' }, { selector:'[id="' + secret + '"] span' },
+      { documentCount:2 }, { scopeCount:2 },
+    ]) {
+      const forged = structuredClone(snap);
+      Object.assign(forged.nodes[inside.id - 1].hints.at(-1), alteration);
+      assert.equal(cleanSnapshot(forged), null);
+    }
+    inside.hints.pop();
+    assert.deepEqual(cleanSnapshot(snap), snap, 'older base-only hints remain valid');
+  });
+
+  await t.test('empty resolver results keep nearby unlabeled controls without changing selection or CSS counts', async () => {
+    const noise = '<button type="button" hidden></button>'.repeat(150);
+    await page.setContent('<form>' + noise + '<div contenteditable>' + secret + '</div>' +
+      '<div><span role="button" aria-disabled="true" title="' + secret + '"></span></div>' +
+      '<div role="log"><span role="button" aria-label="More options"></span></div>' + noise + '</form>');
+    const raw = await page.evaluate(new Function('args', 'const snapshot = ' + snapshot.toString() +
+      ';return snapshot(args, null, document.querySelector("form"), [])'),
+    { origin, selector:'button,[role=button]', action });
+    assert.doesNotMatch(JSON.stringify(raw), /PRIVATE|8085550100|More options/);
+    const snap = cleanSnapshot(raw);
+    assert.deepEqual(snap, raw);
+    assert.equal(snap.scopeSource, 'provided');
+    assert.equal(snap.matchState, 'resolver');
+    assert.deepEqual(snap.cssCounts, { documentCount:302, scopeCount:302 });
+    assert.equal(snap.matchCount, 0);
+    assert.equal(snap.selected, null);
+    const candidates = snap.candidates.map(id => snap.nodes[id - 1]);
+    assert.ok(candidates.some(n => n.hints.some(h => h.selector === 'div[contenteditable=""]')));
+    const peer = candidates.find(n => n.attrs.role === 'button');
+    assert.equal(peer.enabled, false);
+    assert.equal(peer.hints[0].documentCount, 2, 'counts come from the original DOM, not the bounded sample');
+  });
+
+  await t.test('action-specific near misses survive unrelated controls and never nominate a replacement', async () => {
+    const s = require('../src/selectors');
+    const noise = '<button hidden></button>'.repeat(140);
+    for (const [action, selector, markup, expected] of [
+      ['sms', s.smsButton, '<span class="row-icon-sms"></span>', 'span.row-icon-sms'],
+      ['composer', s.messageInput, '<div role="textbox"></div>', 'div[role="textbox"]'],
+      ['starter', s.chatStarterButton, '<span title="Chat Starter"></span>', 'span[title="Chat Starter"]'],
+      ['premade', s.premadeCardItem[0], '<section data-testid="' + secret + '" class="rounded-2xl"></section>', 'section.rounded-2xl'],
+      ['next', s.chatStarterNextButton, '<span title="Next"></span>', 'span[title="Next"]'],
+      ['dnc', s.customerInteractionDropdown, '<div role="listbox"></div>', 'div[role="listbox"]'],
+      ['smartLists', s.slFilterButton, '<span id="sl-filter-button"></span>', 'span[id="sl-filter-button"]'],
+    ]) {
+      await page.setContent(noise + markup + noise);
+      const snap = await sample(page, {action, selector});
+      assert.equal(snap.matchCount, 0, action);
+      assert.equal(snap.selected, null, action);
+      assert.ok(snap.limited && snap.nodes.length <= 48, action);
+      assert.ok(snap.candidates.some(id => snap.nodes[id - 1].hints[0]?.selector === expected), action);
+    }
+  });
+
   await t.test('bounded output, static text locator and unsupported selectors', async () => {
     await page.setContent('<button>Apply</button>' + button.repeat(90));
     const matching = await sample(page, { selector: 'button:has-text("Apply")', action: 'smartLists' });

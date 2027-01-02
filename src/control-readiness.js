@@ -27,6 +27,17 @@ function controlState(el, kind) {
 // A primary button, or the first generic wizard button, is NOT necessarily Send.
 // All actions below run in the renderer: neither markup nor drafts enter diagnostics.
 function inspectSend(dispatch, trace) {
+  // Observe the exact branch already taken, not a second approximation of
+  // it. Diagnostics must never change the result, look up a new target,
+  // retain a value/label, or grant permission to send.
+  function decision(result, gate) {
+    try { trace?.guard?.(gate); } catch { /* optional */ }
+    return result;
+  }
+  function excluded(reason) {
+    try { trace?.exclude?.(reason); } catch { /* optional */ }
+    return false;
+  }
   const destination = dispatch?.destination;
   // Each embedded evaluation has a fresh JS closure, but shares the same
   // document. Only compare the draft in-page; never return or log its contents.
@@ -62,8 +73,9 @@ function inspectSend(dispatch, trace) {
       sending(receipt.panel.deref()).some(el => !receipt.previous.has(el)));
     if (sendBtnDisabled || sendingActive) delete document[pending];
     trace?.(sent, receipt?.panel.deref());
-    if (dispatch === 'probe') return { sendingActive, sendBtnDisabled };
-    return sendBtnDisabled ? 'accepted' : 'unknown';
+    const receiptGate = sendingActive ? 'sending_indicator' : sendBtnDisabled ? 'clicked_button_disabled' : 'receipt_not_seen';
+    if (dispatch === 'probe') return decision({ sendingActive, sendBtnDisabled }, receiptGate);
+    return decision(sendBtnDisabled ? 'accepted' : 'unknown', receiptGate);
   }
   // One serialized predicate for composer waits, readiness and the final
   // atomic Send. A notice-only read must not clear an in-flight receipt.
@@ -96,10 +108,10 @@ function inspectSend(dispatch, trace) {
   const probing = !dispatch || !!dispatch.probeOnly;
   const custom = !probing && dispatch !== true && !dispatch.premade && !wizardId;
   if (custom && (!dispatch.composerSelector || typeof dispatch.expectedText !== 'string' ||
-      !dispatch.expectedText.trim())) return 'mismatch';
+      !dispatch.expectedText.trim())) return decision('mismatch', 'draft_mismatch');
   if (!probing) delete document[pending];
   if (probing && !wizardId && !action) delete document[readyPanel];
-  if (restriction) return restriction === 'blocked' ? 'disabled' : restriction;
+  if (restriction) return decision(restriction === 'blocked' ? 'disabled' : restriction, 'restricted');
 
   const composer = '[data-testid="message-compose"], [data-testid="compose-area"], ' +
     '[data-testid="composer"], [data-testid="message-composer"], .message-composer, .chat-composer';
@@ -109,14 +121,14 @@ function inspectSend(dispatch, trace) {
   const attr = (el, key) => el.closest('[' + key + ']')?.getAttribute(key) || '';
   const currentUrl = document.location?.href;
   const origin = destination?.smsToken && document[Symbol.for('statflobot.sms-origin')];
-  if (destination?.smsToken && origin?.token !== destination.smsToken) return 'scope-lost';
-  if (destination?.url && destination.url !== currentUrl) return 'scope-lost';
+  if (destination?.smsToken && origin?.token !== destination.smsToken) return decision('scope-lost', 'line_changed');
+  if (destination?.url && destination.url !== currentUrl) return decision('scope-lost', 'route_changed');
   if (destination?.account && currentUrl) {
     const route = new URL(currentUrl);
     const id = route.pathname.match(/\/accounts\/([^/]+)/i)?.[1] ||
       route.searchParams.get('account_id') || route.searchParams.get('accountId') ||
       (route.pathname === '/accounts' && route.searchParams.get('client'));
-    if (id && id !== destination.account) return 'scope-lost';
+    if (id && id !== destination.account) return decision('scope-lost', 'route_changed');
   }
 
   // Conflicting attributes always veto a target. Missing metadata alone can
@@ -155,7 +167,7 @@ function inspectSend(dispatch, trace) {
   const binding = !opening && wizardId ? document[wizardKey] : null;
   const required = binding && binding.id === wizardId && binding.panel.deref();
   if (!opening && wizardId && (!required?.isConnected || !binding.matches(required) ||
-      binding.url !== currentUrl || !matchesRecipient(required))) return 'scope-lost';
+      binding.url !== currentUrl || !matchesRecipient(required))) return decision('scope-lost', 'panel_changed');
 
   // Resolve the chooser *and* its click in one renderer task. The desktop
   // adapter's selector/index handles may resolve to a different node on reuse.
@@ -164,15 +176,15 @@ function inspectSend(dispatch, trace) {
     el.closest(panel) === required.closest(panel));
   const fresh = el => !origin?.previous.has(el);
   function actionable(el) {
-    if (disabled(el)) return 'disabled';
+    if (disabled(el)) return decision('disabled', selecting ? 'wizard_control_disabled' : 'button_disabled');
     const rect = el.getBoundingClientRect();
     const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
     if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
       el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-      return 'hidden';
+      return decision('hidden', selecting ? 'wizard_control_offscreen' : 'button_offscreen');
     }
     const hit = document.elementFromPoint(x, y);
-    return hit && el.contains(hit) ? 'ready' : 'hidden';
+    return hit && el.contains(hit) ? 'ready' : decision('hidden', selecting ? 'wizard_control_covered' : 'button_covered');
   }
   const inputSelector = custom ? dispatch.composerSelector :
     '#message-input, textarea[placeholder*="message" i], textarea[placeholder*="reply" i], ' +
@@ -205,13 +217,13 @@ function inspectSend(dispatch, trace) {
     trace?.(eligible.length === 1 ? eligible[0] : null, required || (eligible.length === 1 ? owner(eligible[0]) : null),
       dispatch.selector, eligible);
     if (!eligible.length) return 'scope-lost';
-    if (eligible.length !== 1) return 'scope_ambiguous';
+    if (eligible.length !== 1) return decision('scope_ambiguous', 'competing_choices');
     const [choice] = eligible;
     const root = required || owner(choice);
     // Top and bottom can coexist in one thread. Their usual preference
     // order is never permission to choose between different recipients.
     if (opening && dispatch.alternative && Array.from(document.querySelectorAll(dispatch.alternative))
-        .some(el => candidate(el) && owner(el) !== root)) return 'scope_ambiguous';
+        .some(el => candidate(el) && owner(el) !== root)) return decision('scope_ambiguous', 'other_conversation');
     if (!root || root === document.body || !matchesRecipient(root) || !preservesRecipient(choice) ||
         sendLike(choice) || (choice.closest(controlSelector) && sendLike(choice.closest(controlSelector)))) return 'scope-lost';
     const state = actionable(choice);
@@ -247,22 +259,22 @@ function inspectSend(dispatch, trace) {
   }
   if (fields.length > 1) {
     trace?.(null, required || null, inputSelector, fields, 'scoped-editor');
-    return 'multiple_editors';
+    return decision('multiple_editors', 'competing_editors');
   }
   const [field] = fields;
-  const rejectField = reason => {
+  const rejectField = (reason, gate) => {
     trace?.(field, required || null, inputSelector, fields, 'scoped-editor');
-    return reason;
+    return decision(reason, gate);
   };
-  if (field && (!matchesRecipient(field, true) || !fresh(field))) return rejectField('scope-lost');
+  if (field && (!matchesRecipient(field, true) || !fresh(field))) return rejectField('scope-lost', 'editor_identity');
   const previous = document[readyPanel];
   const pinned = previous && previous.id === wizardId && (!probing || wizardId);
-  if (pinned && !previous.field(field)) return rejectField('scope-lost');
-  if (pinned && !previous.sameDraft(field && valueOf(field))) return rejectField(custom ? 'mismatch' : 'draft_changed');
-  if (field && disabled(field)) return rejectField(custom ? 'mismatch' : 'disabled');
+  if (pinned && !previous.field(field)) return rejectField('scope-lost', 'editor_replaced');
+  if (pinned && !previous.sameDraft(field && valueOf(field))) return rejectField(custom ? 'mismatch' : 'draft_changed', 'draft_changed');
+  if (field && disabled(field)) return rejectField(custom ? 'mismatch' : 'disabled', 'editor_disabled');
   const draft = field && valueOf(field);
-  if (custom && (!field || draft !== dispatch.expectedText.replace(/\r\n?/g, '\n'))) return rejectField('mismatch');
-  if (!custom && field && !draft?.trim()) return rejectField('disabled');
+  if (custom && (!field || draft !== dispatch.expectedText.replace(/\r\n?/g, '\n'))) return rejectField('mismatch', 'draft_mismatch');
+  if (!custom && field && !draft?.trim()) return rejectField('disabled', 'draft_empty');
 
   const nearest = field?.closest(group);
   const scope = field && ((required && (!nearest || !required.contains(nearest)) ? required : nearest) ||
@@ -272,34 +284,34 @@ function inspectSend(dispatch, trace) {
     ? controlSelector
     : 'button[data-testid="btn"], button[aria-label="Send" i], button[aria-label="Send message" i]';
   const buttons = Array.from((scope || wizard || document).querySelectorAll(selector)).filter(el => {
-    if (el.matches('a[href], [role="link"]')) return false;
+    if (el.matches('a[href], [role="link"]')) return excluded('link');
     // For an editorless top template retain the release's explicit-button
     // requirement; an arbitrary text-only action is not an SMS draft.
-    if (!field && binding?.top && !el.matches('button[data-testid="btn"], button[aria-label="Send" i], button[aria-label="Send message" i]')) return false;
+    if (!field && binding?.top && !el.matches('button[data-testid="btn"], button[aria-label="Send" i], button[aria-label="Send message" i]')) return excluded('non_explicit');
     if (scope) {
-      if (scope === document.body && el.parentElement !== scope) return false;
-      if (el.closest(boundary) !== field.closest(boundary)) return false;
-      if (el.closest(group) !== field.closest(group) || (el.form && el.form !== field.form)) return false;
+      if (scope === document.body && el.parentElement !== scope) return excluded('unrelated');
+      if (el.closest(boundary) !== field.closest(boundary)) return excluded('boundary');
+      if (el.closest(group) !== field.closest(group) || (el.form && el.form !== field.form)) return excluded('form');
     }
-    if (wizard && (!within(el) || (!scope && el.closest(group) !== wizard.closest(group)))) return false;
-    if (!scope && wizard && el.closest(boundary) !== wizard.closest(boundary)) return false;
+    if (wizard && (!within(el) || (!scope && el.closest(group) !== wizard.closest(group)))) return excluded('outside_wizard');
+    if (!scope && wizard && el.closest(boundary) !== wizard.closest(boundary)) return excluded('boundary');
     if (!scope && !wizard && el.closest('form, [role="form"], ' + boundary) &&
-        !el.closest(composer + ', [data-testid="conversation-panel"], [data-testid="chat-view"]')) return false;
+        !el.closest(composer + ', [data-testid="conversation-panel"], [data-testid="chat-view"]')) return excluded('unrelated');
     const label = el.getAttribute('aria-label');
     const text = el.matches('input') ? el.value : (el.innerText ?? el.textContent);
-    if (label && text?.trim() && /[a-z]/i.test(text) && !exact(text)) return false;
-    return exact(label || text?.trim() || el.getAttribute('title'));
+    if (label && text?.trim() && /[a-z]/i.test(text) && !exact(text)) return excluded('conflicting_label');
+    return exact(label || text?.trim() || el.getAttribute('title')) || excluded('other_label');
   });
   const visible = buttons.filter(isVisible);
   trace?.(visible.length === 1 ? visible[0] : null, scope || wizard || null, selector, buttons);
-  if (!buttons.length) return 'missing';
-  if (!visible.length) return 'hidden';
-  if (visible.length > 1) return 'multiple_buttons';
+  if (!buttons.length) return decision('missing', 'no_matching_button');
+  if (!visible.length) return decision('hidden', 'button_hidden');
+  if (visible.length > 1) return decision('multiple_buttons', 'competing_buttons');
   const [button] = visible;
-  if (!fresh(button) || !matchesRecipient(button, !field) || !preservesRecipient(button, field)) return 'scope-lost';
+  if (!fresh(button) || !matchesRecipient(button, !field) || !preservesRecipient(button, field)) return decision('scope-lost', 'button_identity');
   const state = actionable(button);
   if (state !== 'ready') return state;
-  if (binding && (field ? binding.stale(draft) : binding.hadSend)) return 'draft_changed';
+  if (binding && (field ? binding.stale(draft) : binding.hadSend)) return decision('draft_changed', 'draft_stale');
   const root = button.closest(panel) || wizard || scope || button.parentElement;
   const container = scope || button.closest(group) || root;
   const identity = container === document.body ? button : container;
@@ -314,8 +326,8 @@ function inspectSend(dispatch, trace) {
   }
   if (!previous || previous.id !== wizardId || previous.url !== currentUrl ||
       !previous.group(identity) || !previous.root(root) ||
-      !previous.field(field) || !previous.button(button)) return 'scope-lost';
-  if (!previous.sameDraft(draft)) return 'draft_changed';
+      !previous.field(field) || !previous.button(button)) return decision('scope-lost', 'ready_target_changed');
+  if (!previous.sameDraft(draft)) return decision('draft_changed', 'draft_changed');
 
   // Use the selected editor and conversation history, not another panel's
   // draft or the last outbound bubble on the entire page. Also recheck this
@@ -332,9 +344,9 @@ function inspectSend(dispatch, trace) {
     const historyRows = Array.from(bubbles).filter(el => el.closest(panel) === button.closest(panel));
     const normalize = text => (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const matches = el => el && normalize(el.textContent) === normalize(draft);
-    if (matches(historyRows.at(-1))) return 'duplicate';
+    if (matches(historyRows.at(-1))) return decision('duplicate', 'duplicate_history');
     if (history === document && matches(historyRows.filter(el =>
-      el.closest(boundary) === button.closest(boundary)).at(-1))) return 'duplicate';
+      el.closest(boundary) === button.closest(boundary)).at(-1))) return decision('duplicate', 'duplicate_history');
   }
   if (probing) return 'ready';
   delete document[readyPanel];

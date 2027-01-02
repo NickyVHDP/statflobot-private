@@ -45,6 +45,30 @@ const reasons = new Set(('ready disabled hidden covered offscreen detached missi
   'no_empty_proof waiting wait saved done submitted timeout renderer_error composer_missing premadeCards chatStarter ' +
   'control_missing scope_changed guard_failed change_observed ambiguous option-unavailable').split(' '));
 const transitions = new Set(['observed','pending','not_observed','blocked','unknown','not_applicable']);
+// Only finite decision codes and aggregate filter counts cross the bridge.
+// Never accept control labels, run-relative identifiers or an absolute clock.
+const gates = new Set(('competing_editors competing_buttons competing_choices other_conversation ' +
+  'editor_disabled editor_replaced editor_identity draft_empty draft_mismatch draft_stale draft_changed ' +
+  'button_identity button_disabled button_covered button_offscreen button_hidden no_matching_button ' +
+  'line_changed route_changed panel_changed ready_target_changed restricted duplicate_history ' +
+  'wizard_control_disabled wizard_control_covered wizard_control_offscreen ' +
+  'sending_indicator clicked_button_disabled receipt_not_seen').split(' '));
+const exclusionKeys = ['link','non_explicit','boundary','form','outside_wizard','conflicting_label','other_label','unrelated'];
+function decisionFacts(e) {
+  const out = {};
+  if (gates.has(e.gate)) out.gate = e.gate;
+  const rejected = {};
+  for (const key of exclusionKeys) {
+    const n = e.rejected?.[key];
+    if (Number.isSafeInteger(n) && n > 0 && n <= 10000) rejected[key] = n;
+  }
+  if (Object.keys(rejected).length) out.rejected = rejected;
+  for (const key of ['atMs','elapsedMs']) {
+    const n = e[key];
+    if (Number.isSafeInteger(n) && n >= 0 && n <= 86400000 && n % 50 === 0) out[key] = n;
+  }
+  return out;
+}
 const checkpoints = {
   navigateToSmartList: s.smartListsTab, clickNextActionApply: 'button[data-testid="btn"]',
   waitForClientListReady: s.smartListCard, selectStatusWhenReady:s.statusDropdown, waitForStatusListReady:s.clientNameLink,
@@ -67,6 +91,7 @@ function cleanEvent(e) {
     dispatched: typeof e.dispatched === 'boolean' ? e.dispatched : null,
     transition: transitions.has(e.transition) ? e.transition : 'unknown',
     reason: reasons.has(e.reason) ? e.reason : 'unknown',
+    ...decisionFacts(e),
     before:e.before ? cleanSnapshot(e.before) : null, after:e.after ? cleanSnapshot(e.after) : null,
   };
 }
@@ -89,8 +114,10 @@ function followUp(events, i) {
     if (p.dispatched || p.reason === 'renderer_error') break;
     let observed = false;
     if (expected === 'send_acceptance' || expected === 'activity_receipt') {
-      if (p.operation !== (expected === 'send_acceptance' ? 'acceptance' : 'receipt')) break;
-      observed = ['accepted','saved'].includes(p.reason);
+      const send = expected === 'send_acceptance';
+      if (p.action !== e.action || p.operation !== (send ? 'acceptance' : 'receipt')) break;
+      observed = p.transition === 'observed' && p.reason === (send ? 'accepted' : 'saved');
+      if (!observed && (p.transition !== 'unknown' || p.reason !== 'unconfirmed')) break;
     } else if (expected === 'verified_list') {
       if (p.action !== 'smartLists' || !['read','settle','failure'].includes(p.operation)) break;
       observed = p.operation === 'settle' && ['empty','populated'].includes(p.reason);
@@ -221,6 +248,10 @@ function observeInteraction(execute, inspect, spec) {
       }
     } catch { /* no evidence */ }
   };
+  let gate;
+  const rejected = Object.create(null);
+  trace.guard = value => { gate = value; };
+  trace.exclude = key => { rejected[key] = Math.min((rejected[key] || 0) + 1, 10000); };
   function remove() {
     try {
       window.removeEventListener('click',seen,true);
@@ -240,7 +271,7 @@ function observeInteraction(execute, inspect, spec) {
       try { after = inspect(spec, selected, scope?.isConnected ? scope : null, receiptMatches); } catch { /* best effort */ }
     }
     const evidence = { before,after,dispatched:dispatched || (selected && !listening ? null : false),
-      change, selector:spec.selector, rationale:spec.rationale };
+      change, gate, rejected, selector:spec.selector, rationale:spec.rationale };
     return {value, evidence, failed};
   }
   const failure = () => finish(null, true);
@@ -279,27 +310,32 @@ function classify(spec, value, evidence) {
 // or raw log text. The worker can exit with no reader; fail quietly.
 const {pipeWriter} = require('./selector-pipe');
 
-function createInspector({origin, write}) {
+function createInspector({origin, write, nowMs = () => performance.now()}) {
   const expected = new URL(origin);
   if (expected.protocol !== 'https:') return null;
   let step = 0, last = '';
+  const start = nowMs();
+  const rounded = ms => Math.round(ms / 50) * 50;
   const seen = new Map();
   const prefix = '(' + observeInteraction.toString() + ')';
   const capture = '(' + snapshot.toString() + ')';
-  function record(spec, value, evidence, failed) {
+  function record(spec, value, evidence, failed, started) {
     try {
       if (!failed && !evidence?.before && !evidence?.after) return;
       const [transition,reason] = failed ? ['unknown','renderer_error'] : classify(spec,value,evidence);
       const event = cleanEvent({...spec, step:step+1, reason,transition,
+        gate:evidence?.gate, rejected:evidence?.rejected,
+        atMs:rounded(started-start), elapsedMs:rounded(nowMs()-started),
         action:evidence?.rationale === 'selected-entry' ? actionFor(evidence.selector) : spec.action,
         selector:evidence?.selector || spec.selector, rationale:evidence?.rationale || spec.rationale,
         before:evidence?.before, after:evidence?.after, dispatched:evidence?.dispatched});
       if (!event) return;
       const snap = event.before || event.after;
       const key = [event.action,event.operation,event.selector,event.requestedIndex,event.reason,
-        snap?.scope,snap?.selected,snap?.matchCount,snap?.scopeCount,
+        event.gate,JSON.stringify(event.rejected),event.transition,event.dispatched,
+        snap?.scope,snap?.selected,snap?.matchCount,snap?.scopeCount,snap?.busy,event.after?.busy,
         snap?.nodes.filter(n => snap.candidates.includes(n.id)).map(n =>
-          [n.id,n.parent,n.tag,n.hit,n.enabled,n.attached].join(':')).join(',')].join('|');
+          [n.id,n.parent,n.tag,n.hit,n.enabled,n.attached,n.visible,n.attrs['aria-busy'],n.attrs['data-state']].join(':')).join(',')].join('|');
       if (!failed && !event.dispatched && spec.operation !== 'failure' && key === last) return;
       last = key;
       write(event);
@@ -326,8 +362,9 @@ function createInspector({origin, write}) {
         const source = '(function(..._args_){\n' + preamble +
           '\nreturn ' + prefix + '(trace=>(' + fn.toString() +
           ')(...(_args_.length ? _args_ : [undefined]),trace),' + capture + ',' + context + ');\n})';
+        const started = nowMs();
         return {source, timeout:spec.operation === 'failure' ? 650 : undefined,
-          complete:r=>record(spec,r?.value,r?.evidence,!!r?.failed), failed:()=>record(spec,null,null,true)};
+          complete:r=>record(spec,r?.value,r?.evidence,!!r?.failed,started), failed:()=>record(spec,null,null,true,started)};
       } catch { return null; }
     },
   };

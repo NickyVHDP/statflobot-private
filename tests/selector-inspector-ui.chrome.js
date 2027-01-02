@@ -11,6 +11,7 @@ const { chromium } = require('playwright');
 const { build } = require('../ui/client/node_modules/esbuild');
 const { snapshot } = require('../src/selector-snapshot');
 const { buildBundle } = require('../src/selector-inspector');
+const { fixtureFor } = require('../scripts/selector-fixture');
 
 const runId = '00000000-0000-4000-8000-000000000095';
 const otherRunId = '00000000-0000-4000-8000-000000000096';
@@ -102,6 +103,17 @@ test('no customer diagnostic prompt; owner-only inspection binds to the selected
     ],
   });
   assert.equal(bundle.events.length, 2);
+  const saved = buildBundle({
+    runId, version:'1.5.99', dropped:1, events:[
+      { step:1, action:'send', operation:'dispatch', selector, rationale:'pinned-draft', dispatched:false,
+        transition:'blocked', reason:'multiple_buttons', before:{ ...matched, selected:null, limited:true },
+        gate:'competing_buttons', rejected:{ other_label:2, private_label:7 }, atMs:0, elapsedMs:0 },
+      { step:3, action:'send', operation:'dispatch', selector, rationale:'pinned-draft', dispatched:true,
+        transition:'pending', reason:'dispatched', before:matched, atMs:1250, elapsedMs:100 },
+      { step:4, action:'send', operation:'acceptance', selector, rationale:'fresh-receipt', dispatched:false,
+        transition:'observed', reason:'accepted', atMs:1350, elapsedMs:50 },
+    ],
+  });
   await page.evaluate(bundle => {
     localStorage.setItem('statfloIdentityKey', 'fixture');
     window.electron = { isElectron:true, embeddedBrowser:{
@@ -137,7 +149,7 @@ test('no customer diagnostic prompt; owner-only inspection binds to the selected
       }
       return new Response(JSON.stringify({ ok:true, isDesktop:true, routeListIncludesDiagnosticsCapture:true }));
     };
-  }, bundle);
+  }, saved);
   await page.addScriptTag({content:script});
   const getCalls = path => page.evaluate(path => window.calls.filter(c => c.path === path), path);
   const route='/api/admin/selector-inspector/import';
@@ -213,8 +225,36 @@ test('no customer diagnostic prompt; owner-only inspection binds to the selected
   assert.equal(lookup.body,undefined);
   assert.match(await inspector.innerText(),/Saved control checks for this run/);
   assert.ok((await inspector.innerText()).includes(runId));
+  const summary=inspector.getByRole('region',{name:'Verification summary'});
+  assert.match(await summary.innerText(), /1 blocked.*0 not observed/);
+  assert.match(await summary.innerText(), /Send clicks captured: 1 · With a linked acceptance signal: 1/);
+  assert.match(await summary.innerText(), /neither signal proves delivery/);
+  assert.match(await inspector.innerText(), /Gate: competing buttons/);
+  assert.match(await inspector.innerText(), /Filtered Send candidates · other label: 2/);
+  assert.doesNotMatch(await inspector.innerText(), /private[_ ]label/);
+  const reference=inspector.getByRole('region',{name:'Same-run comparison'});
+  assert.match(await reference.innerText(), /partial · no choice recorded/);
+  assert.match(await reference.innerText(), /Observed #3 · dispatch · before/);
+  assert.match(await reference.innerText(), /send acceptance: observed #4/);
+  assert.match(await reference.innerText(), /chose button · clear · enabled/);
+  const steps=inspector.getByRole('combobox',{name:'Step'});
+  await reference.getByRole('button',{name:'Inspect observed step #3'}).click();
+  assert.equal(await steps.inputValue(),'1');
+  assert.equal(await steps.evaluate(el=>el===document.activeElement),true);
+  assert.equal(await reference.count(),0);
+  await summary.getByText('Step timeline').click();
+  const timeline=summary.getByRole('list',{name:'Recorded steps'});
+  assert.match(await timeline.innerText(), /\+0 ms · duration 0 ms/);
+  assert.match(await timeline.locator('[aria-current="step"]').innerText(), /\+1.25 s · duration 100 ms/);
+  await timeline.getByRole('button',{name:/#4 send/}).press('Enter');
+  assert.equal(await steps.inputValue(),'2');
+  assert.match(await inspector.innerText(), /No structure captured/);
+  await summary.getByRole('button',{name:/First blocked/}).click();
+  assert.equal(await steps.inputValue(),'0');
   await inspector.getByText(/Preview exact JSON/).click();
-  assert.match(await inspector.locator('pre').innerText(), /statflobot.selector.v1/);
+  const preview=await inspector.locator('pre').innerText();
+  assert.match(preview, /statflobot.selector.v1/);
+  assert.doesNotMatch(preview, /private_label|private draft|private-id/);
   assert.equal((await getCalls(route)).length,0);
   await page.evaluate(()=>window.changeUser({id:'other'}));
   await inspector.waitFor({state:'hidden'});
@@ -236,6 +276,8 @@ test('no customer diagnostic prompt; owner-only inspection binds to the selected
   await input.setInputFiles(attachment);
   await inspector.waitFor();
   assert.equal(await inspector.getByRole('checkbox').count(),0,'owner reviews a frozen copy without launching a run');
+  assert.match(await inspector.innerText(), /Timing unavailable/);
+  assert.match(await inspector.innerText(), /No observed comparison for this action/);
   assert.match(await inspector.innerText(), /0 matches.*Bot choice: None/);
   await inspector.getByRole('button', {name:/Choose #\d+ textarea/}).click();
   await inspector.getByRole('region', {name:'Control comparison'}).waitFor();
@@ -255,6 +297,7 @@ test('no customer diagnostic prompt; owner-only inspection binds to the selected
   assert.equal(exported.comparisons[0].chosen,null);
   assert.equal(exported.comparisons[1].chosen.id,matched.selected);
   assert.equal(exported.comparisons[1].intended.id,hidden.id);
+  assert.equal(fixtureFor(exported,2,'before').intended,hidden.id);
   assert.equal(await page.evaluate(()=>window.activations),0);
   assert.equal((await getCalls('/api/start')).length,2);
   assert.equal((await getCalls(route)).length,2);

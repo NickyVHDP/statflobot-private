@@ -42,7 +42,7 @@ function bridge(dom, write, loseReply) {
   const page = new adapter.module.exports.EmbeddedPage(origin);
   page._cachedUrl = url;
   page.waitForTimeout = async ms=>{now+=ms;};
-  if (write) page._inspector = createInspector({origin,write});
+  if (write) page._inspector = createInspector({origin,write,nowMs:()=>now});
   return {page,bot:load('statflo')};
 }
 
@@ -77,6 +77,7 @@ test('automatic inspection through the production serialized adapter', async t=>
     assert.equal(receipt.nodes.find(n=>n.id===receipt.selected).enabled,false);
     assert.equal(click.transition,'pending');
     assert.equal(events.at(-1).reason,'accepted');
+    assert.equal(events.at(-1).gate,'clicked_button_disabled');
     const bundle=buildBundle({events,runId,version:'1.5.95'});
     assert.doesNotMatch(JSON.stringify(bundle),/PRIVATE|https?:|onclick|access_token|@/);
     assert.equal(bundle.events.length,3);
@@ -90,6 +91,7 @@ test('automatic inspection through the production serialized adapter', async t=>
     const {page,events,total}=await setup(form(editor+send+other));
     assert.equal(await page.evaluate(inspectSend,false),'multiple_buttons');
     const event=events[0], snap=event.before;
+    assert.equal(event.gate,'competing_buttons');
     assert.equal(snap.selected,null);
     assert.equal(snap.matchCount,2);
     assert.equal(event.dispatched,false);
@@ -112,6 +114,7 @@ test('automatic inspection through the production serialized adapter', async t=>
     const {page,events,total}=await setup(form(field+field+send));
     assert.equal(await page.evaluate(inspectSend,false),'multiple_editors');
     assert.equal(events[0].reason,'multiple_editors');
+    assert.equal(events[0].gate,'competing_editors');
     assert.match(events[0].selector,/inline-field/);
     assert.equal(events[0].before.matches.length,2);
     assert.equal(await total(),0);
@@ -121,13 +124,52 @@ test('automatic inspection through the production serialized adapter', async t=>
       (value==='hidden'?'hidden':value==='disabled'?'disabled':'')))+
       (value==='covered'?'<div style="position:fixed;inset:0"></div>':''));
     assert.notEqual(await page.evaluate(inspectSend,false),'ready');
+    assert.equal(events[0].gate,'button_'+value);
     const snap=events[0].before;
     const button=snap.nodes.find(n=>snap.matches.includes(n.id));
     assert.equal(value==='disabled' ? button.enabled : button.hit,value==='disabled' ? false : value);
     assert.equal(await total(),0);
   });
 
-  await t.test('a missing composer leaves alternatives BEFORE recovery; rep can identify a new control',async()=>{
+  await t.test('empty draft, filtered candidates, and an eligible replacement produce separate checks without a speculative click', async()=>{
+    const {page, events, total}=await setup(form('<textarea id="message-input"></textarea>'+
+      '<button type="button">PRIVATE_LABEL</button><button type="button" aria-label="Send">PRIVATE_ACTION</button>'+
+      '<nav><button type="button">Send</button></nav>'));
+    assert.equal(await page.evaluate(inspectSend,false),'disabled');
+    assert.equal(events.at(-1).gate,'draft_empty');
+    await dom.locator('textarea').fill('PRIVATE_BODY');
+    assert.equal(await page.evaluate(inspectSend,false),'missing');
+    assert.equal(events.at(-1).gate,'no_matching_button');
+    assert.deepEqual(events.at(-1).rejected,{boundary:1, conflicting_label:1, other_label:1});
+    await dom.locator('form').evaluate((el,html)=>el.insertAdjacentHTML('beforeend',html),send);
+    assert.equal(await page.evaluate(inspectSend,false),'ready');
+    assert.equal(await total(),0);
+    assert.equal(await page.evaluate(inspectSend,{expectedText:'PRIVATE_BODY',composerSelector:'#message-input'}),'ready');
+    assert.equal(await total(),1);
+    const bundle=require('../monetization/web/lib/selectorEvidence.cjs').cleanRunEvidence(
+      {schema:'statflobot.selector.v1',events,dropped:0},runId);
+    assert.equal(bundle.events[1].rejected.other_label,1);
+    assert.equal(bundle.events[1].gate,'no_matching_button');
+    assert.equal(bundle.events.at(-1).followUp.transition,'unknown');
+    assert.doesNotMatch(JSON.stringify(bundle),/PRIVATE|https:|onclick/);
+  });
+  await t.test('same missing-control probe across a loader transition keeps both phases and a relative time',async()=>{
+    const {page,events,total}=await setup('<div role="progressbar">PRIVATE_OTHER</div>'+form(editor+
+      '<div role="progressbar">PRIVATE_LOADER</div><button type="button">PRIVATE_ACTION</button>'));
+    assert.equal(await page.evaluate(inspectSend,false),'missing');
+    await page.waitForTimeout(133);
+    assert.equal(await page.evaluate(inspectSend,false),'missing');
+    await dom.locator('form [role=progressbar]').evaluate(el=>{el.hidden=true;});
+    await page.waitForTimeout(904);
+    assert.equal(await page.evaluate(inspectSend,false),'missing');
+    assert.equal(await total(),0);
+    const report = require('../monetization/web/lib/selectorEvidence.cjs').cleanRunEvidence(
+      {schema:'statflobot.selector.v1',events,dropped:0},runId);
+    assert.deepEqual(report.events.map(e=>[e.reason,e.before.busy,e.atMs,e.elapsedMs]),
+      [['missing',true,0,0],['missing',false,1050,0]]);
+    assert.doesNotMatch(JSON.stringify(report),/PRIVATE|onclick|https?:/);
+  });
+  await t.test('a missing composer leaves alternatives BEFORE recovery; owner can identify a new control',async()=>{
     const {bot,page,events,total}=await setup('<main data-account-id="fixture-account">'+
       '<button class="dialTwilio js-trigger-twilio-message row-icon-sms" data-phone="2025550101" onclick="window.total++">SMS</button>'+
       '<button class="btn primary" aria-label="Reply">PRIVATE_BODY</button></main>');

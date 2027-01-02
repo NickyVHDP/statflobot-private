@@ -6,6 +6,7 @@
 function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = null) {
   const maxNodes = 48;
   const maxCount = 10000;
+  const maxContextHints = 8;
   const tags = new Set(('html body main section aside article header footer nav div span label button a textarea input ' +
     'select optgroup option dialog form fieldset table thead tbody tr td th ul ol li p strong svg i iframe other').split(' '));
   const classes = new Set(('btn primary secondary plain tertiary disabled hidden active selected open loading spinner ' +
@@ -38,7 +39,8 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
     'aria-haspopup': ['listbox', 'dialog', 'menu', 'true', 'false'],
   };
   for (const key of ['aria-disabled','aria-selected','aria-hidden','aria-expanded','aria-busy','aria-checked',
-    'aria-pressed','aria-modal','aria-required','aria-invalid','contenteditable']) attrs[key] = ['true', 'false'];
+    'aria-pressed','aria-modal','aria-required','aria-invalid']) attrs[key] = ['true', 'false'];
+  attrs.contenteditable = ['true', 'false', '', 'plaintext-only'];
   const presence = ['disabled', 'hidden', 'readonly', 'inert', 'required', 'open', 'data-phone-row', 'data-placeholder'];
   const hintsFor = (tag, a) => {
     if (tag === 'other') return [];
@@ -49,11 +51,29 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
     const stable = (a.class || '').split(' ').filter(c => c && !['active','disabled','hidden','selected','open','loading'].includes(c));
     if (stable.length) hints.push(tag + '.' + stable.join('.'));
     if (a.type) hints.push(tag + '[type="' + a.type + '"]');
-    if (a.contenteditable) hints.push(tag + '[contenteditable="' + a.contenteditable + '"]');
+    if (Object.hasOwn(a, 'contenteditable')) hints.push(tag + '[contenteditable="' + a.contenteditable + '"]');
     hints.push(tag);
     return hints.slice(0, 3);
   };
-  if (options === 'policy') return { maxNodes, maxCount, tags, classes, attrs, presence, hintsFor };
+  // At most one contextual variant. Rebuild it on both sides of the bridge
+  // from previously checked, immediate ancestry, never a DOM path or index.
+  const contextualHint = (nodes, parent, css) => {
+    let fallback;
+    for (let depth = 0; parent && depth < 8; depth++) {
+      const row = nodes[parent - 1];
+      if (!row.attached || row.frame !== 'main' || row.shadow || row.context !== 'light') return;
+      const testId = row.attrs['data-testid'];
+      const role = row.attrs.role;
+      if (['chat-view','conversation-panel','message-compose','compose-area','composer','message-composer','phone-row'].includes(testId))
+        return '[data-testid="' + testId + '"] ' + css;
+      if (['dialog','form','tabpanel','toolbar','listbox','menu'].includes(role))
+        fallback ||= '[role="' + role + '"] ' + css;
+      if (['form','dialog','nav'].includes(row.tag)) fallback ||= row.tag + ' ' + css;
+      parent = row.parent;
+    }
+    return fallback;
+  };
+  if (options === 'policy') return { maxNodes, maxCount, maxContextHints, tags, classes, attrs, presence, hintsFor, contextualHint };
 
   try {
     const { selector, action, origin } = options;
@@ -85,10 +105,12 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
         el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false;
     };
     const panels = 'dialog,[role=dialog],[role=alertdialog],[data-testid=chat-view],[data-testid=conversation-panel],' +
-      '[role=tabpanel],form,[role=form],.message-composer,.chat-composer,[data-testid=composer]';
+      '[role=tabpanel],form,[role=form],.message-composer,.chat-composer,[data-testid=composer],' +
+      '[data-testid=message-composer],[data-testid=message-compose],[data-testid=compose-area]';
     const chosen = permitted(chosenNode) ? chosenNode : null;
     let scope = permitted(scopeNode) ? scopeNode : null;
     let scopeSource = scope ? 'provided' : 'document';
+    let limited = !!(chosenNode && !chosen) || !!(scopeNode && scopeNode !== document && !scope);
     if (!scope && !scopeNode && chosen) {
       scope = chosen.closest(panels);
       if (scope) scopeSource = 'selected';
@@ -97,14 +119,30 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
       const groups = action === 'smartLists' ? ['[role=tabpanel]'] :
         ['dialog[open],[role=dialog],[role=alertdialog]','[data-testid=chat-view],[data-testid=conversation-panel]', panels];
       for (const group of groups) {
-        const possible = [...document.querySelectorAll(group)].filter(el => permitted(el) && visible(el));
+        const regions = document.querySelectorAll(group);
+        // Don't infer uniqueness from a prefix or force a layout probe for
+        // every row in a large list of forms.
+        if (regions.length > 64) { limited = true; break; }
+        const possible = [...regions].filter(el => permitted(el) && visible(el));
         if (possible.length) {
           if (possible.length === 1) { scope = possible[0]; scopeSource = 'inferred'; }
           break;
         }
       }
     }
-    let limited = !!(chosenNode && !chosen) || !!(scopeNode && scopeNode !== document && !scope);
+    // Observe a small set of visible loading signals in this scope only.
+    // Unscoped, detached and incomplete checks cannot prove readiness.
+    let busy;
+    if (scope?.isConnected) {
+      const markers = '[aria-busy=true],[role=progressbar],[data-state=loading],[data-testid=loading],.spinner';
+      const indicators = scope.querySelectorAll(markers);
+      if (scope.matches(markers) && visible(scope)) busy = true;
+      for (let i = 0; !busy && i < Math.min(8, indicators.length); i++) {
+        if (permitted(indicators[i]) && visible(indicators[i])) busy = true;
+      }
+      if (!busy && indicators.length <= 8) busy = false;
+      if (indicators.length > 8) limited = true;
+    }
     let matchState = 'resolver';
     let matches;
     if (exactMatches != null) {
@@ -146,20 +184,51 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
       } catch { /* only the adapter's resolved count is available */ }
     }
 
-    // Discover alternative interactable controls even for zero matches. Never
-    // cross a foreign frame, inspect a closed root or copy message history.
+    // Separate, fixed discovery lanes: a long list of generic buttons must
+    // not crowd a changed control and its neighboring editor out of a miss.
+    // No fuzzy comparisons with private text or arbitrary attribute values.
+    const editors = 'textarea,[role=textbox],[contenteditable=true],[contenteditable=""],[contenteditable=plaintext-only],' +
+      '#message-input,[data-testid=inline-field],.message-compose,input[type=text],input:not([type])';
+    const senders = '[aria-label="Send" i],[aria-label="Send message" i],[title="Send" i],[title="Send message" i],' +
+      'input[type=submit],button[type=submit],.btn.primary';
+    const wizard = '[aria-label="Chat Starter" i],[title="Chat Starter" i],[aria-label="Next" i],[title="Next" i],' +
+      '[data-testid=premade-next],.premade-next';
+    const nearby = {
+      composer: editors, send: senders, next: wizard, starter: wizard,
+      sms: '.dialTwilio,.js-trigger-twilio-message,.row-icon-sms,[aria-label="SMS" i],[title="SMS" i],' +
+        '[aria-label="Text message" i],[aria-label="View Account" i]',
+      premade: '.premade-message-item,.template-item,[data-testid=premade-item],[data-testid=premade-btn],' +
+        '.rounded-2xl.bg-blue-100,[data-testid].rounded-2xl,[data-testid].bg-blue-100,[aria-label="Templates" i]',
+      dnc: 'select,[role=combobox],[role=listbox],[role=radio],input[type=radio],#phoneMessage,' +
+        '.stfloCallWidget__button--save,[aria-label="Save" i],[aria-label="Log an Activity" i]',
+      smartLists: '[role=tab],[role=listbox],select,#nav-smart-lists,#sl-filter-button,#applySmartListFilters,' +
+        '[data-testid=main-tabs-tab-smartlist],[data-testid=btn-sl-filter-button],[aria-label="Apply" i],[aria-label="Filters" i]',
+    };
+    const companion = action === 'composer' ? senders + ',' + wizard :
+      ['send','next','starter','premade','sms'].includes(action) ? editors : null;
     const controls = 'button,a,input,textarea,select,[role=button],[role=link],[role=combobox],[role=textbox],[onclick],' +
       'select#conversationSelectType option,select#filterByCompletedCall option,select[id*="phoneOutcome"] option,' +
-      '[role=tab],[role=radio],[role=option],[role=menuitem],[contenteditable=true],[tabindex],.premade-message-item,' +
+      '[role=tab],[role=radio],[role=option],[role=menuitem],[role=listbox],[role=checkbox],[role=switch],' +
+      '[contenteditable]:not([contenteditable=false]),[tabindex],.premade-message-item,' +
       '.template-item,[data-testid=premade-item],div[class*="rounded-2xl"][class*="bg-blue-100"],iframe';
+    const near = new Set();
+    const companions = new Set();
     const alternatives = new Set();
     const roots = [document];
-    const scan = root => {
-      const items = root.querySelectorAll(controls);
-      if (items.length > 128) limited = true;
-      for (let i = 0; i < Math.min(128, items.length); i++) {
-        if (permitted(items[i])) alternatives.add(items[i]);
+    const collect = (root, css, pool, cap) => {
+      const items = root.querySelectorAll(css);
+      const overflow = items.length - cap;
+      if (overflow > 0) limited = true;
+      for (let i = 0; i < Math.min(cap, items.length); i++) {
+        // Footers often hold the active conversation's compose / send UI.
+        const el = items[overflow > 0 && i >= cap / 2 ? i + overflow : i];
+        if (permitted(el)) pool.add(el);
       }
+    };
+    const scan = root => {
+      collect(root, nearby[action], near, 20);
+      if (companion) collect(root, companion, companions, 12);
+      collect(root, controls, alternatives, 96);
     };
     if (scope) scan(scope);
     let budget = 640;
@@ -206,20 +275,48 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
         rows.push(item);
       }
     };
-    const priority = [...alternatives];
-    const preferred = action === 'composer' ? 'textarea,[contenteditable=true],[role=textbox],input[type=text]' :
-      action === 'dnc' ? 'select,[role=combobox],input[type=radio],textarea,button' :
-      action === 'smartLists' ? '[role=tab],select,a,button' :
-      'button,[role=button],input[type=submit],input[type=button]';
+    const scopedMatches = matches.filter(inScope);
+    const scopedNear = [...near].filter(inScope);
+    const scopedCompanions = [...companions].filter(inScope);
+    const peers = new Set();
+    // On a miss, an unlabeled icon next to a known editor may be the most
+    // useful contrast. Check only adjacent controls, up to one wrapper away.
+    if (!chosen?.isConnected || !scopedMatches.length) {
+      for (const pool of [scopedNear, scopedCompanions]) {
+        for (const anchor of new Set([pool[0], pool.at(-1)])) {
+          let el = anchor;
+          for (let depth = 0; depth < 2 && el && el !== scope; depth++, el = el.parentElement) {
+            for (const side of [el.previousElementSibling, el.nextElementSibling]) {
+              if (!permitted(side)) continue;
+              const peer = side.matches(controls) ? side : side.firstElementChild;
+              if (permitted(peer) && peer.matches(controls)) peers.add(peer);
+            }
+          }
+        }
+      }
+    }
+    const priority = [...new Set([...near, ...companions, ...peers, ...alternatives])];
+    const scopedAlternatives = priority.filter(inScope);
     add(chosen);
     add(scope);
-    for (const el of matches) if (inScope(el)) add(el);
-    for (const el of priority) if (inScope(el) && el.matches(preferred)) add(el);
+    // Reserve room for contrasts, including a plausible control just outside
+    // the expected scope. Never promote alternatives to resolver matches.
+    for (const pool of [scopedMatches, scopedNear, scopedCompanions, [...peers]]) {
+      add(pool[0]);
+      add(pool.at(-1));
+    }
+    if (scope && !scopedMatches.length) {
+      add(matches[0]);
+      add([...near].find(el => !inScope(el)));
+    }
+    for (const el of scopedMatches) add(el);
+    for (const el of scopedAlternatives) if (near.has(el) || companions.has(el) || peers.has(el)) add(el);
     for (const el of matches) add(el);
+    for (const el of scopedAlternatives) add(el);
     for (const el of priority) add(el);
 
     const idsOf = list => list.map(el => idsByNode.get(el)).filter(Boolean);
-    const candidates = idsOf([...new Set([chosen, ...matches.filter(inScope), ...priority.filter(inScope),
+    const candidates = idsOf([...new Set([chosen, ...scopedMatches, ...scopedAlternatives,
       ...matches, ...priority])].filter(Boolean));
     const cache = new Map();
     function countSelector(root, css) {
@@ -256,7 +353,9 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
       const rel = (n, max) => Math.max(0, Math.min(1000, Math.round(n * 1000 / Math.max(1, max))));
       return { box: [rel(left, innerWidth), rel(top, innerHeight), rel(width, innerWidth), rel(height, innerHeight)], hit };
     }
-    const nodes = rows.map(el => {
+    const nodes = [];
+    let contextBudget = maxContextHints;
+    for (const el of rows) {
       const id = idsByNode.get(el);
       const parent = idsByNode.get(parentOf(el)) || null;
       const a = {};
@@ -285,18 +384,28 @@ function snapshot(options, chosenNode = null, scopeNode = null, exactMatches = n
         if (position >= 1024) { limited = true; break; }
         position++;
       }
-      const hints = candidates.includes(id) ? hintsFor(tag, a).map(css => {
+      const measure = css => {
         const documentCount = attached ? countSelector(root, css) : 0;
         return { selector: css, documentCount,
           scopeCount: !scope ? documentCount : scope.getRootNode() === root ? countSelector(scope, css) : 0,
-          limited: !attached || frame !== 'main' || shadow || !inScope(el) || documentCount === maxCount };
-      }) : [];
-      return { id, parent, tag, attrs: a, ...boxAndHit(el, shown), visible: shown, enabled, attached, frame,
-        shadow, context, position, hints };
-    });
+          limited: !attached || frame !== 'main' || shadow || el === scope || !inScope(el) || documentCount === maxCount };
+      };
+      const hints = candidates.includes(id) ? hintsFor(tag, a).map(measure) : [];
+      const first = hints[0];
+      if (contextBudget && first?.documentCount > 1 && attached && frame === 'main' && !shadow) {
+        const css = contextualHint(nodes, parent, first.selector);
+        if (css) {
+          contextBudget--;
+          const scoped = measure(css);
+          if (scoped.documentCount && scoped.documentCount < first.documentCount) hints.push(scoped);
+        }
+      }
+      nodes.push({ id, parent, tag, attrs: a, ...boxAndHit(el, shown), visible: shown, enabled, attached, frame,
+        shadow, context, position, hints });
+    }
     return { scope: idsByNode.get(scope) || null, selected: idsByNode.get(chosen) || null,
       nodes, matches: idsOf(matches), candidates, matchCount, scopeCount, limited, scopeSource, matchState,
-      ...(cssCounts && {cssCounts}) };
+      ...(cssCounts && {cssCounts}), ...(busy !== undefined && {busy}) };
   } catch {
     // The inspected document may be navigating. Never export its exception.
     return null;
@@ -344,6 +453,7 @@ function cleanSnapshot(input) {
         (!limited && input.matches.length !== matchCount) || (selected && !input.candidates.includes(selected)) ||
         input.matches.some(n => !input.candidates.includes(n))) return null;
     const nodes = [];
+    let contextBudget = rules.maxContextHints;
     for (const node of raw) {
       if (!plain(node)) return null;
       const { id: index, parent, tag, visible, attached, enabled, frame, shadow, context, position, box, hit } = node;
@@ -354,13 +464,26 @@ function cleanSnapshot(input) {
           !Array.isArray(box) || box.length !== 4 || ![...box].every(n => int(n, 0, 1000)) ||
           !['clear','covered','hidden','offscreen','unknown'].includes(hit)) return null;
       const expected = input.candidates.includes(index) ? rules.hintsFor(tag, attrs) : [];
-      if (!Array.isArray(node.hints) || node.hints.length !== expected.length) return null;
+      // Older captures have only the base hints. An extra selector must be
+      // exactly the one derived from this control's validated ancestry.
+      if (!Array.isArray(node.hints)) return null;
+      const contextual = node.hints.length === expected.length + 1;
+      if (contextual && expected.length && attached && frame === 'main' && !shadow && context === 'light') {
+        const css = rules.contextualHint(nodes, parent, expected[0]);
+        if (css) expected.push(css);
+      }
+      if (node.hints.length !== expected.length) return null;
       const hints = [];
       for (const selector of expected) {
         const hint = node.hints[hints.length];
         if (!plain(hint) || hint.selector !== selector || !count(hint.documentCount) || !count(hint.scopeCount) ||
             !bool(hint.limited)) return null;
         hints.push({ selector, documentCount: hint.documentCount, scopeCount: hint.scopeCount, limited: hint.limited });
+      }
+      if (contextual) {
+        const extra = hints.at(-1);
+        if (--contextBudget < 0 || !extra.documentCount || extra.documentCount >= hints[0].documentCount ||
+            extra.scopeCount > extra.documentCount || extra.scopeCount > hints[0].scopeCount) return null;
       }
       nodes.push({ id: index, parent, tag, attrs, visible, attached, enabled, frame, shadow, context, position, box: [...box], hit, hints });
     }
@@ -369,8 +492,11 @@ function cleanSnapshot(input) {
       if (!plain(input.cssCounts) || !count(input.cssCounts.documentCount) || !count(input.cssCounts.scopeCount)) return null;
       cssCounts = {documentCount:input.cssCounts.documentCount, scopeCount:input.cssCounts.scopeCount};
     }
+    const busy = input.busy;
+    if (busy !== undefined && (!bool(busy) || !scope)) return null;
     return { scope, selected, nodes, matches: [...input.matches], candidates: [...input.candidates],
-      matchCount, scopeCount, limited, scopeSource, matchState, ...(cssCounts && {cssCounts}) };
+      matchCount, scopeCount, limited, scopeSource, matchState, ...(cssCounts && {cssCounts}),
+      ...(busy !== undefined && {busy}) };
   } catch { return null; }
 }
 

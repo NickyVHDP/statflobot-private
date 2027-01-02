@@ -5,8 +5,87 @@
 const MAX_LINE = 256 * 1024;
 const MAX_BYTES = 5 * 1024 * 1024;
 const MAX_EVENTS = 160;
+// Reserve space for the cloud envelope, regenerated summaries and follow-ups.
+const REPORT_BYTES = 126 * 1024;
+const ROW_OVERHEAD = 420;
 const failures = new Set(['not_observed', 'blocked', 'unknown']);
 const cloudId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+
+// Rank the same way at both limits. A long run can overflow the worker
+// inbox well before the report is requested. All indexes are rebuilt from
+// the bounded, sanitized queue, not a history of every step in the run.
+function rankEvidence(items) {
+  const issues = new Map(), observed = new Map(), dispatched = new Map();
+  const promote = (item, rank) => { if (item) item.rank = Math.max(item.rank, rank); };
+  let lastIssue;
+  for (const [i, item] of items.entries()) {
+    const e = item.event;
+    item.rank = i >= items.length - 12 ? 2 : 0;
+    if (failures.has(e.transition)) {
+      const key = [e.action, e.operation, e.selector, e.checkpoint, e.transition, e.reason, e.gate].join('|');
+      // Prefer the latest complete example over a later partial repeat.
+      const phases = Number(!!e.before) + Number(!!e.after);
+      if (phases >= (issues.get(key)?.phases ?? 0)) {
+        issues.set(key, { item, phases, good: observed.get(e.action), click: dispatched.get(e.action) });
+      }
+      lastIssue = i;
+      promote(item, 3);
+    }
+    if (e.action && e.transition === 'observed') observed.set(e.action, item);
+    if (e.dispatched) dispatched.set(e.action, item);
+    if (e.dispatched || e.operation === 'receipt' || e.operation === 'acceptance') promote(item, 1);
+  }
+  // Keep baselines even before a problem occurs. An observation and a click
+  // are different evidence; neither implies the operation was accepted.
+  for (const item of observed.values()) promote(item, 4);
+  for (const item of dispatched.values()) promote(item, 5);
+  for (const { item, good, click } of issues.values()) {
+    const e = item.event;
+    promote(item, e.operation === 'failure' || e.transition === 'blocked' ? 9 : 8);
+    promote(good, 7);
+    promote(click, 7);
+  }
+  if (lastIssue !== undefined) {
+    promote(items[lastIssue], 10);
+    for (const offset of [-1, 1]) {
+      const neighbour = items[lastIssue + offset];
+      if (neighbour?.event.step === items[lastIssue].event.step + offset) promote(neighbour, 6);
+    }
+  }
+  promote(items[0], 4);
+  promote(items.at(-1), 6);
+}
+
+function packReport(items) {
+  rankEvidence(items);
+  const ranked = items.slice().sort((a, b) => b.rank - a.rank || b.event.step - a.event.step);
+  const rows = new Map();
+  let remaining = REPORT_BYTES;
+  function keep(event, size = Buffer.byteLength(JSON.stringify(event))) {
+    const cost = size + ROW_OVERHEAD;
+    const extra = cost - (rows.get(event.step)?.cost || 0);
+    if (extra > remaining) return false;
+    remaining -= extra;
+    rows.set(event.step, { event, cost });
+    return true;
+  }
+  // Reserve about a quarter of the budget for representative reasons and
+  // context before spending the rest on complete, unmodified snapshots.
+  for (const { event, rank } of ranked) {
+    if (rank < 4 || remaining <= REPORT_BYTES * 0.75) break;
+    keep({ ...event, before: null, after: null });
+  }
+  for (const { event, size } of ranked) {
+    if (keep(event, size)) continue;
+    // If both phases cannot fit, retain one intact. Missing snapshots are
+    // unknown evidence, never a claim of zero matches.
+    if (event.before && event.after &&
+        (keep({ ...event, after: null }) || keep({ ...event, before: null }))) continue;
+    if (!rows.has(event.step)) keep({ ...event, before: null, after: null });
+  }
+  return items.flatMap(({ event }) => rows.get(event.step)?.event || []);
+}
+
 function prepareCapture({ verified, owner, env, version, attempt, everyone }, codec) {
   // Neither the UI nor inherited shell flags decide which runs to observe.
   for (const key of Object.keys(env)) {
@@ -30,12 +109,14 @@ function prepareCapture({ verified, owner, env, version, attempt, everyone }, co
       if (size > MAX_LINE) { dropped++; return; }
       items.push({ event, size });
       bytes += size;
-      // Protect the first observation and recent context. Prefer evicting
-      // older routine transitions over the evidence immediately before recovery.
+      // Keep both endpoints. Evict oldest first within the lowest tier.
       while (items.length > MAX_EVENTS || bytes > MAX_BYTES) {
-        const index = items.findIndex(({ event }, i) =>
-          i > 0 && i < items.length - 12 && !failures.has(event.transition));
-        bytes -= items.splice(index < 0 ? 1 : index, 1)[0].size;
+        rankEvidence(items);
+        let index = 1;
+        for (let i = 2; i < items.length - 1; i++) {
+          if (items[i].rank < items[index].rank) index = i;
+        }
+        bytes -= items.splice(index, 1)[0].size;
         dropped++;
       }
     } catch { dropped++; } // Never include raw input or parse errors in logs.
@@ -97,31 +178,7 @@ function prepareCapture({ verified, owner, env, version, attempt, everyone }, co
         platform: process.platform,
         version: typeof version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,5}$/.test(version) ? version : 'unknown',
       };
-      // Leave room for server-generated summaries. Prioritize the last failed
-      // check, its context and dispatched actions, then other distinct issues.
-      const lastIssue = items.findLastIndex(i => failures.has(i.event.transition));
-      const priority = (item,i) => {
-        if (i === lastIssue || i === items.length - 1) return 6;
-        if (lastIssue >= 0 && Math.abs(i - lastIssue) === 1) return 5;
-        if (item.event.operation === 'failure' || item.event.transition === 'blocked') return 4;
-        if (item.event.dispatched || ['receipt','acceptance'].includes(item.event.operation)) return 3;
-        return failures.has(item.event.transition) ? 2 : 1;
-      };
-      const ranked = items.map((item,i) => ({ ...item, rank:priority(item,i) }))
-        .sort((a,b) => b.rank - a.rank || b.event.step - a.event.step);
-      let remaining = 126 * 1024;
-      const events = [];
-      for (const {event,size} of ranked) {
-        // Keep the reason even for unusually large snapshots. Missing
-        // snapshots are unknown evidence, never a claim of zero matches.
-        const compact = size + 420 > remaining;
-        const row = compact ? { ...event, before:null, after:null } : event;
-        const cost = (compact ? Buffer.byteLength(JSON.stringify(row)) : size) + 420;
-        if (cost > remaining) continue;
-        remaining -= cost;
-        events.push(row);
-      }
-      events.sort((a,b) => a.step - b.step);
+      const events = packReport(items);
       const lost = Math.max(dropped + items.length - events.length, lastStep - events.length);
       return events.length ? { ...meta, events, dropped: lost } : null;
     },

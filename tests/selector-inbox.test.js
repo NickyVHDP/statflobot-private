@@ -18,13 +18,12 @@ const deployment = {
 // Test the framing/retention boundary independently of browser markup.
 const codec = {
   cleanEvent: input => Number.isInteger(input.step)
-    ? { step: input.step, transition: input.transition, before: input.spacer } : null,
+    ? { step: input.step, transition: input.transition, before: input.spacer, after: input.spacerAfter } : null,
 };
 function create(overrides = {}) {
   return prepareCapture({ verified: true, owner, env: { ...deployment }, version: '1.5.95', ...overrides }, codec);
 }
-function fixture() {
-  const capture = create();
+function fixture(capture = create()) {
   const child = new EventEmitter(), pipe = new PassThrough();
   child.stdio = [null, null, null, pipe];
   capture.bind(child);
@@ -164,17 +163,25 @@ test('bad frames, excess bytes and routine polls cannot displace first, recent o
   const bundle = await capture.forReport(owner);
   assert.equal(bundle.dropped, 43);
   assert.equal(bundle.events.length, 160);
-  assert.deepEqual(bundle.events.slice(0, 3).map(e => e.step), [1, 2, 43]);
+  // The last failure's immediate follow-up survives too.
+  assert.deepEqual(bundle.events.slice(0, 4).map(e => e.step), [1, 2, 3, 44]);
   assert.equal(bundle.events.at(-1).step, 200);
   assert.doesNotMatch(JSON.stringify(bundle), /overflow|untrusted-path/);
   const large = fixture();
   for (let step = 1; step <= 36; step++) {
-    large.pipe.write(JSON.stringify({ step, transition: 'unknown', spacer: 'x'.repeat(200 * 1024) }) + '\n');
+    const event = step === 2
+      ? { step, transition: 'blocked', spacer: 'x'.repeat(70 * 1024), spacerAfter: 'y'.repeat(75 * 1024) }
+      : { step, transition: 'unknown', spacer: 'x'.repeat(200 * 1024) };
+    large.pipe.write(JSON.stringify(event) + '\n');
   }
   large.close();
   const capped = await large.capture.forReport(owner);
+  assert.equal(capped.dropped, 36 - capped.events.length);
   assert.ok(capped.dropped > 0);
   assert.ok(Buffer.byteLength(JSON.stringify(capped)) < 128 * 1024);
+  const issue = capped.events.find(event => event.step === 2);
+  assert.equal(issue.before, 'x'.repeat(70 * 1024));
+  assert.equal(issue.after, null);
   assert.equal(capped.events.at(-1).step, 36);
   assert.equal(capped.events.at(-1).before, null);
 });
@@ -222,6 +229,52 @@ function importFixture() {
       before: null, transition: 'unknown', reason: 'unconfirmed' }],
   });
 }
+
+test('zero-send bursts preserve distinct gates, prior readiness and both phases within cloud limits', async () => {
+  const { capture, pipe, close } = fixture(prepareCapture({ verified: true, owner, env: { ...deployment } }));
+  const attempt = importFixture().events[0];
+  const sample = attempt.before;
+  const ready = { ...attempt, operation: 'check', dispatched: false, transition: 'observed',
+    reason: 'ready', after: sample, private: 'PRIVATE_FIXTURE' };
+  const other = { ...ready, action: 'composer', selector: '#message-input', rationale: 'composer-probe' };
+  const block = { ...ready, transition: 'blocked', reason: 'disabled', gate: 'editor_disabled',
+    after: { ...sample, nodes: [{ ...sample.nodes[0], enabled: false }] } };
+  let step = 0;
+  const emit = event => pipe.write(JSON.stringify({ ...event, step: ++step, atMs: step * 100, elapsedMs: 50 }) + '\n');
+  emit(other);
+  emit(ready);
+  emit(other);
+  emit(block); // The last ready observation for this action was step 2, not 3.
+  emit({ ...block, operation: 'failure', checkpoint: 'clickSend', reason: 'guard_failed',
+    transition: 'not_observed', gate: undefined });
+  // First exceed the event bound with successful observations, then flood
+  // the inbox with a different gate under the *same* action and reason.
+  for (let i = 0; i < 200; i++) emit(ready);
+  emit({ ...block, after: null }); // A partial repeat cannot replace the complete example.
+  for (let i = 0; i < 200; i++) emit({ ...block, gate: 'draft_empty' });
+  close();
+  const report = await capture.forReport(owner);
+  assert.ok(report.events.length <= 160);
+  assert.ok(Buffer.byteLength(JSON.stringify(report)) <= 128 * 1024);
+  assert.equal(report.dropped, step - report.events.length);
+  const bundle = require('../monetization/web/lib/selectorEvidence.cjs').cleanRunEvidence(report, cloudRunId);
+  assert.ok(bundle);
+  assert.ok(Buffer.byteLength(JSON.stringify(bundle)) <= 128 * 1024);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_FIXTURE/);
+  const byStep = new Map(report.events.map(event => [event.step, event]));
+  assert.deepEqual([...byStep.keys()], [...byStep.keys()].sort((a, b) => a - b));
+  assert.equal(byStep.get(2).reason, 'ready');
+  assert.equal(byStep.get(4).gate, 'editor_disabled');
+  assert.equal(byStep.get(5).checkpoint, 'clickSend');
+  assert.equal(byStep.get(step).gate, 'draft_empty');
+  for (const id of [2, 4, 5, step]) {
+    const event = byStep.get(id);
+    assert.equal(event.before.nodes[0].enabled, true);
+    assert.equal(event.after.nodes[0].enabled, id === 2);
+    assert.equal(event.atMs, id * 100);
+    assert.equal(event.elapsedMs, 50);
+  }
+});
 
 function fileRoute(verifyAccess = async () => ownerAccess, desktop = true) {
   let reads = 0;

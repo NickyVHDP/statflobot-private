@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, ScanSearch, X } from 'lucide-react';
 import { getAccessToken } from '../lib/cloudApi.js';
-import { compareSelection } from '../lib/selector-comparison.js';
+import { compareSelection, referenceStep, summarizeChecks } from '../lib/selector-comparison.js';
 
 const secondary = 'rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 
@@ -47,6 +47,102 @@ function describe(node) {
 
 function pretty(value) {
   return value ? String(value).replace(/[_-]/g, ' ') : 'unknown';
+}
+
+function timing(event) {
+  const ms = value => value >= 1000 ? (value / 1000).toFixed(2) + ' s' : value + ' ms';
+  return [
+    event.atMs != null && '+' + ms(event.atMs),
+    event.elapsedMs != null && 'duration ' + ms(event.elapsedMs),
+  ].filter(Boolean).join(' · ') || 'Timing unavailable';
+}
+
+function outcome(event) {
+  const { transition, reason, gate, followUp } = event;
+  return pretty(transition) + ' · ' + pretty(reason) + (gate ? ' · ' + pretty(gate) : '') +
+    (followUp ? ' → ' + pretty(followUp.expected) + ': ' + pretty(followUp.transition) +
+      (followUp.step ? ' #' + followUp.step : '') : '');
+}
+
+function filtered(event) {
+  return Object.entries(event.rejected || {}).map(([reason, count]) => pretty(reason) + ': ' + count).join(' · ');
+}
+
+function CheckSummary({ events, summary, index, onJump }) {
+  const { focus, blocked, notObserved, uncertain, sendClicks, linkedSignals } = summary;
+  const first = events[focus];
+  return (
+    <section aria-label="Verification summary" className="space-y-1 rounded-lg border border-slate-700 bg-slate-950/50 p-3 leading-relaxed">
+      <h3 className="font-semibold">Recorded checks · {blocked} blocked · {notObserved} not observed · {uncertain} uncertain</h3>
+      {first && (
+        <button type="button" className="text-left text-amber-300 hover:underline" onClick={() => onJump(focus)}>
+          {blocked + notObserved ? 'First blocked or unobserved check' : 'First uncertain check'}:
+          {' #'}{first.step} {first.action} / {pretty(first.operation)} · {outcome(first)}
+        </button>
+      )}
+      <p>Send clicks captured: {sendClicks} · With a linked acceptance signal: {linkedSignals}</p>
+      <p className="text-slate-400">Checks can be transient or incomplete. Missing evidence does not rule out an action. A click alone does not show acceptance; neither signal proves delivery.</p>
+      <details>
+        <summary className="cursor-pointer text-indigo-300">Step timeline</summary>
+        <p className="my-1 text-slate-400">Offsets from recorder start and action durations are rounded to 50 ms. Select a step to inspect it.</p>
+        <ol aria-label="Recorded steps" className="max-h-48 divide-y divide-slate-800 overflow-auto">
+          {events.map((entry, i) => (
+            <li key={entry.step}>
+              <button type="button" aria-current={index === i ? 'step' : undefined} onClick={() => onJump(i)}
+                className="w-full rounded p-2 text-left hover:bg-slate-800 focus-visible:-outline-offset-2 aria-[current=step]:bg-indigo-950">
+                <span className="flex flex-wrap justify-between gap-x-2">
+                  <span>#{entry.step} {entry.action} / {pretty(entry.operation)}</span>
+                  <span className="text-slate-300 tabular-nums">{timing(entry)}</span>
+                </span>
+                <span className={['blocked', 'not_observed'].includes(entry.transition) ? 'text-amber-300' : 'text-slate-300'}>
+                  {outcome(entry)}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ol>
+      </details>
+    </section>
+  );
+}
+
+function snapshotFacts(snapshot) {
+  if (!snapshot) return 'No snapshot';
+  const target = snapshot.nodes.find(node => node.id === snapshot.selected);
+  const matches = snapshot.matchState === 'unsupported' ? 'Selector not evaluated'
+    : snapshot.matchCount + ' ' + (snapshot.matchState === 'css' ? 'CSS' : 'resolver') +
+      ' matches · ' + snapshot.scopeCount + ' in scope';
+  return matches + (snapshot.busy ? ' · loading indicator visible' : '') + (snapshot.limited ? ' · partial' : '') + (target
+    ? ' · chose ' + target.tag + ' · ' + target.hit + (target.enabled ? ' · enabled' : ' · disabled') +
+      (target.attached ? '' : ' · detached')
+    : ' · no choice recorded');
+}
+
+function SameRunComparison({ event, phase, reference, onJump }) {
+  if (!reference) return <p className="mb-3 text-slate-400">No observed comparison for this action was captured in this run.</p>;
+  const otherPhase = reference[phase] ? phase : reference.before ? 'before' : 'after';
+  return (
+    <section aria-label="Same-run comparison" className="mb-3 rounded-lg border border-slate-700 p-3">
+      <h4 className="font-semibold">Same run · {event.action} · {event.selector === reference.selector ? 'same' : 'different'} selector</h4>
+      <div className="my-2 grid gap-3 sm:grid-cols-2">
+        {[event, reference].map((entry, i) => {
+          const side = i ? otherPhase : phase;
+          return (
+            <div key={entry.step}>
+              <p className="font-semibold">{i ? 'Observed' : 'Selected'} #{entry.step} · {pretty(entry.operation)} · {side}</p>
+              <p>{outcome(entry)}</p>
+              <p>{snapshotFacts(entry[side])}</p>
+              {entry.rejected && <p>Filtered Send candidates · {filtered(entry)}</p>}
+            </div>
+          );
+        })}
+      </div>
+      <p className="text-slate-400">Steps may involve different clients, scopes or controls. This is context, not a verified fix.</p>
+      <button type="button" className="mt-1 text-indigo-300 hover:underline" onClick={() => onJump(otherPhase)}>
+        Inspect observed step #{reference.step}
+      </button>
+    </section>
+  );
 }
 
 // Only UI primitives in the local desktop renderer. Never render recorded
@@ -123,17 +219,20 @@ function Comparison({ comparison }) {
   );
 }
 
-function SnapshotDetails({ event, phase, onPhase, comparison, onPick }) {
+function SnapshotDetails({ event, phase, onPhase, comparison, onPick, children }) {
   const snapshot = event[phase];
   const chosen = snapshot?.nodes.find(node => node.id === snapshot.selected);
   return (
     <div className="rounded-xl border border-slate-800 bg-[#0b0b12] p-4 leading-relaxed">
-      <p className="mb-1 font-medium">{event.action} · {pretty(event.operation)}{event.checkpoint && ' · ' + event.checkpoint}</p>
+      <p className="mb-1 break-words font-medium">#{event.step} {event.action} · {pretty(event.operation)}
+        {event.checkpoint && ' · ' + event.checkpoint} · {timing(event)}</p>
       <code className="block break-all text-indigo-200">{event.selector || 'No static selector available'}</code>
-      <p className="mt-2 text-slate-300">Click: {event.dispatched == null ? 'unverified' : event.dispatched ? 'dispatched' : 'not dispatched'}
+      <p className="mt-2 text-slate-300">Click: {event.dispatched == null ? 'unverified' : event.dispatched ? 'dispatched' : 'not observed'}
         {' · Transition: '}{pretty(event.transition)}
       </p>
       <p className="text-slate-400">Reason: {pretty(event.reason)} · Selection: {pretty(event.rationale)}</p>
+      {event.gate && <p className="text-amber-300">Gate: {pretty(event.gate)}</p>}
+      {event.rejected && <p>Filtered Send candidates · {filtered(event)}</p>}
       {event.followUp && <p className="text-slate-300">
         Expected {pretty(event.followUp.expected)}: {pretty(event.followUp.transition)}
         {event.followUp.step && ' · #' + event.followUp.step + ' ' + pretty(event.followUp.reason)}
@@ -146,6 +245,8 @@ function SnapshotDetails({ event, phase, onPhase, comparison, onPick }) {
           </button>
         ))}
       </div>
+      {children}
+      {snapshot?.busy != null && <p>Visible loading indicator in scope: {snapshot.busy ? 'yes' : 'none observed'}</p>}
       {!snapshot ? <p className="text-slate-400">No structure captured at this point.</p> : (
         <>
           <p>{snapshot.matchState === 'unsupported' ? 'Selector could not be evaluated' :
@@ -176,15 +277,21 @@ function SnapshotDetails({ event, phase, onPhase, comparison, onPick }) {
 
 function OwnerReview({ bundle, onClose }) {
   const { events } = bundle;
-  const [index, setIndex] = useState(() => {
-    const lastProblem = events.findLastIndex(item => ['not_observed', 'blocked', 'unknown'].includes(item.transition));
-    return lastProblem === -1 ? Math.max(0, events.length - 1) : lastProblem;
-  });
+  const summary = useMemo(() => summarizeChecks(events), [events]);
+  const stepSelect = useRef(null);
+  const [index, setIndex] = useState(() => summary.focus < 0 ? Math.max(0, events.length - 1) : summary.focus);
   const [phase, setPhase] = useState(events[index]?.before ? 'before' : 'after');
   const [comparisons, setComparisons] = useState([]);
   const event = events[index];
+  const reference = referenceStep(events, index, phase);
   const isCurrent = item => item.step === event?.step && item.phase === phase;
   const json = useMemo(() => JSON.stringify({ ...bundle, comparisons }, null, 2), [bundle, comparisons]);
+
+  function jump(next, side = events[next].before ? 'before' : 'after') {
+    setIndex(next);
+    setPhase(side);
+    stepSelect.current.focus();
+  }
 
   function pick(id) {
     const others = comparisons.filter(item => !isCurrent(item));
@@ -204,14 +311,11 @@ function OwnerReview({ bundle, onClose }) {
       )}
       {event ? (
         <>
+          <CheckSummary events={events} summary={summary} index={index} onJump={jump} />
           <label className="block">
             Step
-            <select className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 p-2"
-              value={index} onChange={e => {
-                const next = Number(e.target.value);
-                setPhase(events[next].before ? 'before' : 'after');
-                setIndex(next);
-              }}>
+            <select ref={stepSelect} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 p-2"
+              value={index} onChange={e => jump(Number(e.target.value))}>
               {events.map((entry, i) => (
                 <option key={entry.step} value={i}>
                   {entry.step} · {entry.action} / {pretty(entry.operation)} · {pretty(entry.reason)}
@@ -220,7 +324,10 @@ function OwnerReview({ bundle, onClose }) {
             </select>
           </label>
           <SnapshotDetails event={event} phase={phase} onPhase={setPhase}
-            comparison={comparisons.find(isCurrent)} onPick={pick} />
+            comparison={comparisons.find(isCurrent)} onPick={pick}>
+            {reference !== null && <SameRunComparison event={event} phase={phase} reference={events[reference]}
+              onJump={side => jump(reference, side)} />}
+          </SnapshotDetails>
           {!!comparisons.length && (
             <p className="text-slate-300">
               {comparisons.length} comparisons included. Your selections are local and are cleared when you close this window.

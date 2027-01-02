@@ -18,7 +18,43 @@ function fixtureFor(bundle, step, phase = 'before') {
   const intended = sample.candidates.includes(comparison?.intended?.id) ? comparison.intended.id : null;
   return { schema:'statflobot.fixture.v1',step,phase,action:event.action,selector:event.selector,
     operation:event.operation,reason:event.reason,dispatched:event.dispatched,transition:event.transition,
+    gate:event.gate, rejected:event.rejected, atMs:event.atMs, elapsedMs:event.elapsedMs,
     intended,sample };
+}
+
+// Compare saved evidence from two runs without fetching any account. A hint
+// missing from the second sample was not measured there, not a zero match.
+function compareSteps(left, right) {
+  const a = fixtureFor(...left), b = fixtureFor(...right);
+  if (a.action !== b.action || a.operation !== b.operation || a.phase !== b.phase)
+    throw Error('Choose the same action, operation and phase');
+  function facts({sample,step,reason,gate,rejected,selector,transition,dispatched}) {
+    const selected = sample.nodes.find(n=>n.id===sample.selected);
+    return {step,selector,reason,gate,rejected,transition,dispatched,limited:sample.limited,
+      scope:sample.scopeSource,busy:sample.busy,matchState:sample.matchState,
+      matches:sample.matchState==='unsupported' ? null : sample.matchCount,
+      inScope:sample.matchState==='unsupported' ? null : sample.scopeCount,
+      choice:selected ? {tag:selected.tag,hit:selected.hit,visible:selected.visible,
+        enabled:selected.enabled,attached:selected.attached} : null};
+  }
+  function measures({sample}) {
+    const counts = new Map();
+    for (const n of sample.nodes) {
+      if (n.shadow || n.frame!=='main' || !n.attached) continue;
+      for (const hint of n.hints) {
+        if (hint.limited) continue;
+        counts.set(hint.selector,{document:hint.documentCount,scope:hint.scopeCount});
+      }
+    }
+    return counts;
+  }
+  const first=measures(a), second=measures(b);
+  const hints=[...new Set([...first.keys(),...second.keys()])].map(selector=>({
+    selector, left:first.get(selector) || null, right:second.get(selector) || null,
+  }));
+  return {action:a.action,operation:a.operation,phase:a.phase,sameLocator:a.selector===b.selector,
+    left:facts(a),right:facts(b),hints,verified:false,
+    note:'Independent samples. Null means no comparable measurement. Counts are not permission to click.'};
 }
 
 // Serialized by Playwright. A detached test document, no copied content,
@@ -80,16 +116,24 @@ async function testSelector(fixture, selector) {
     return await page.evaluate(mountFixture,{fixture,selector});
   } finally { await browser.close(); }
 }
-async function main([file,number,phase = 'before',selector]) {
-  if (!file || !Number.isSafeInteger(Number(number))) throw Error('Usage');
+function readBundle(file) {
   const stat = fs.statSync(file);
   if (!stat.isFile() || stat.size > 48*1024*1024) throw Error('Invalid file');
-  const fixture = fixtureFor(JSON.parse(fs.readFileSync(file,'utf8')),Number(number),phase);
+  return JSON.parse(fs.readFileSync(file,'utf8'));
+}
+async function main([file,number,phase = 'before',selector,otherStep,side='before']) {
+  if (file==='--compare') {
+    const result=compareSteps([readBundle(number),Number(phase),side],[readBundle(selector),Number(otherStep),side]);
+    process.stdout.write(JSON.stringify(result,null,2)+'\n');
+    return;
+  }
+  if (!file || !Number.isSafeInteger(Number(number))) throw Error('Usage');
+  const fixture = fixtureFor(readBundle(file),Number(number),phase);
   const output = selector ? await testSelector(fixture,selector) : fixture;
   process.stdout.write(JSON.stringify(output,null,2)+'\n');
 }
 if (require.main === module) main(process.argv.slice(2)).catch(() => {
-  console.error('Cannot use this bundle, step, browser or CSS. Usage: node scripts/selector-fixture.js bundle.json STEP before|after [CSS]');
+  console.error('Check bundle, step, browser or CSS. Supply bundle.json STEP before|after [CSS] or --compare LEFT.json STEP RIGHT.json STEP [before|after] for matching operations.');
   process.exitCode = 1;
 });
-module.exports = {fixtureFor,mountFixture,testSelector};
+module.exports = {fixtureFor,mountFixture,testSelector,compareSteps};
