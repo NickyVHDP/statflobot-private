@@ -40,6 +40,8 @@ const OBSERVATIONS = new Set([
   'composer_missing', 'composer_hidden', 'composer_disabled', 'composer_ready',
   'send_missing', 'send_hidden', 'send_disabled', 'send_ready', 'send_ambiguous',
   'hold_hidden', 'hold_unscoped', 'hold_notice', 'line_uncertain', 'profile_unavailable',
+  'dnc_saved', 'dnc_save_unknown', 'dnc_not_logged', 'dnc_identity_changed',
+  'dnc_form_unavailable', 'dnc_guard_blocked',
 ]);
 const MARKERS = new Map(Object.entries({
   CLIENT_ALL_VISIBLE_ALREADY_PROCESSED: 'visible_seen',
@@ -150,7 +152,7 @@ function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
         const probe = msg.match(/^\[CONTROL_OBSERVATION\] ([a-z_]+)$/)?.[1];
         const key = OBSERVATIONS.has(probe) ? probe : MARKERS.get(msg.match(/^\[([A-Z_]+)\]/)?.[1]);
         if (key) counts[key] = Math.min(999999, (counts[key] ?? 0) + 1);
-        if (msg.includes('[CONTROL_OBSERVATION]')) continue;
+        if (msg.includes('[CONTROL_OBSERVATION]') || msg.startsWith('[PAGE_STRUCTURE]')) continue;
         // Reconstruct machine fields, never copy metadata, raw DOM/error
         // payloads or credentials, even when a useful stop shares their line.
         const clean = redactDiagnosticLine(msg);
@@ -158,7 +160,7 @@ function sanitizeLog(logFilePath, { supportAttachment = false } = {}) {
         const text = `[${parsed.level.toUpperCase()}] ${clean}` +
           (msg.length > 1000 ? ' …[entry truncated]' : '');
         const failure = parsed.level === 'error' ||
-          /\[(?:RUN_FAIL|RUN_ABORT[^\]]*|CLIENT_FAILURE_SUMMARY)\]/.test(text) ||
+          /\[(?:RUN_FAIL|RUN_ABORT[^\]]*|CLIENT_FAILURE_SUMMARY|DNC_NOT_LOGGED|DNC_SAVE_UNVERIFIED)\]/.test(text) ||
           (/\[CLIENT_FINAL_DECISION\]/.test(text) && /\bresult=failed\b/.test(text));
         safe.push({ text, failure });
       } catch {

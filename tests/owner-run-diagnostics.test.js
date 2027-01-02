@@ -119,6 +119,100 @@ test('owner sees numbered outcomes but no injected trace data or fabricated clie
   assert.doesNotMatch(JSON.stringify(runs), /never expose this/);
 });
 
+test('owner check labels and exports keep only validated page structure without changing outcomes', async t => {
+  const { PAGE_CHECKS, redactDiagnosticLine } = require('../monetization/web/lib/diagnosticPrivacy.cjs');
+  const { exportOwnerRun } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const send = [2, 3, 'send', ...PAGE_CHECKS.send.map(field => field === 'send' ? 'covered' : 'absent')];
+  const list = [0, 0, 'list', ...PAGE_CHECKS.list.map(field => field === 'busy' ? 'visible' : 'unknown')];
+  const makeRun = (id, structure) => ({ ...example, id, platform: 'darwin', status: 'incomplete', sent_count: 2, skipped_count: 0, skip_reasons: {},
+    raw_log_sanitized: '[INFO] [RUN_EVIDENCE] ' + JSON.stringify({
+      v: 1, stop: 'smartlist-exhaustion-unverified', omitted: 0, events: [[2, 3, 'send_accepted']], structure,
+    }),
+  });
+  const points = ['clickSend', 'waitForClientListReady'];
+  const fixture = makeRun('current', { rows: [send, list], points, omitted: 1, text: 'private-fixture' });
+  setup(t, [
+    fixture,
+    makeRun('legacy'),
+    makeRun('malformed', { rows: [[...send.slice(0, -1), 'private-fixture']], omitted: 0 }),
+    makeRun('injected', { rows: [[2, 3, 'constructor', 'private-fixture']], omitted: 0 }),
+    makeRun('injected-point', { rows: [send], points: ['private-fixture'], omitted: 0 }),
+    makeRun('wrong-stage', { rows: [send], points: ['waitForClientListReady'], omitted: 0 }),
+    { ...fixture, id: 'packed', raw_log_sanitized: redactDiagnosticLine(fixture.raw_log_sanitized) },
+  ]);
+  const { runs } = await (await get()).json();
+  const [current, older, malformed, injected, injectedPoint, wrongStage, packed] = runs.map(exportOwnerRun);
+  assert.doesNotMatch(JSON.stringify(runs), /private-fixture|constructor|RUN_EVIDENCE/);
+  const { structure, ...sequence } = current.evidence;
+  assert.equal(current.app_version, example.app_version);
+  assert.equal(current.platform, 'darwin');
+  assert.deepEqual(structure, runs[0].evidence.structure);
+  assert.deepEqual(structure.rows.map(row => row.checkpoint), points);
+  assert.deepEqual(packed.evidence, current.evidence);
+  for (const invalid of [injectedPoint, wrongStage]) {
+    assert.equal(invalid.evidence.structure?.rows[0]?.checkpoint, undefined);
+    assert.deepEqual(invalid.evidence.rows, sequence.rows);
+  }
+  assert.equal(structure.omitted, 1);
+  assert.deepEqual(structure.rows.map(({ client, attempt, stage }) => [client, attempt, stage]),
+    [[2, 3, 'Send check'], [0, 0, 'Smart Lists']]);
+  assert.match(structure.rows[0].label, /Send \(label or title\): covered/);
+  assert.match(structure.rows[1].label, /Loading indicator: visible/);
+  for (const run of [older, malformed, injected]) {
+    assert.deepEqual(run.evidence, sequence);
+    assert.equal(run.summary, current.summary);
+    assert.equal(run.needsReview, current.needsReview);
+  }
+  assert.match(sequence.rows[0].label, /delivery not verified/);
+});
+
+test('owner compares the same check across distinct comparable live runs, not clients, probes or legacy reports', async t => {
+  const { PAGE_CHECKS } = require('../monetization/web/lib/diagnosticPrivacy.cjs');
+  const make = (id, state, overrides = {}, point = 'clickSend') => {
+    const check = [1, 1, 'send', ...PAGE_CHECKS.send.map(field => field === 'send' ? state : 'absent')];
+    return { ...example, id, list_name: '3rd Attempt', platform: 'darwin', mode: 'live',
+      raw_log_sanitized: '[INFO] [RUN_EVIDENCE] ' + JSON.stringify({
+        v: 1, stop: 'none', events: [], omitted: 0,
+        structure: { rows: [check, check], points: [point, point], omitted: 0 },
+      }), ...overrides };
+  };
+  setup(t, [
+    make('a', 'covered'), make('b', 'covered'), make('c', 'hidden'), make('b', 'covered'),
+    make('d', 'hidden', { platform: 'win32' }), make('e', 'hidden', { list_name: '1st Attempt' }),
+    make('f', 'hidden', { app_version: '1.0.0' }), make('g', 'hidden', { mode: 'dry' }),
+    make('h', 'hidden', {}, 'completeChatStarter'), make('i', 'hidden', { raw_log_sanitized: null }),
+  ]);
+  const { runs } = await (await get()).json();
+  const [a, b, c, duplicate, ...others] = runs.map(r => r.evidence?.structure?.rows[0]?.comparison);
+  assert.deepEqual(a, { same: 1, other: 2 });
+  assert.deepEqual(b, a);
+  assert.deepEqual(duplicate, b);
+  assert.deepEqual(c, { same: 0, other: 2 });
+  assert.ok(others.every(item => item === undefined));
+});
+
+test('owner layout clues keep expected controls distinct from possible alternatives', async () => {
+  const { PAGE_CHECKS, redactDiagnosticLine } = require('../monetization/web/lib/diagnosticPrivacy.cjs');
+  const { runEvidence } = await import(web + 'lib/reliability.ts');
+  const alternatives = new Set(['altSms', 'rowActions', 'rich', 'icon', 'custom', 'grid']);
+  for (const [stage, fields] of Object.entries(PAGE_CHECKS)) {
+    const client = ['status', 'list'].includes(stage) ? 0 : 1;
+    const check = [client, 0, stage, ...fields.map(field => field === 'frame' ? 'present' : alternatives.has(field) ? 'visible' : 'absent')];
+    const line = '[INFO] [RUN_EVIDENCE] ' + JSON.stringify({
+      v: 1, stop: 'none', events: [], omitted: 0, structure: { rows: [check], omitted: 0 },
+    });
+    const [{ label, checkpoint }] = runEvidence(redactDiagnosticLine(line)).structure.rows;
+    assert.equal(checkpoint, undefined);
+    assert.equal(label.split(' · ').length, fields.length);
+    assert.doesNotMatch(label, /\bControl:|undefined/);
+    assert.match(label, /Frame element: present/);
+    if (stage === 'sms') assert.match(label, /SMS controls: not found.*Other SMS-labeled controls: visible/);
+    if (stage === 'send') assert.match(label, /Send \(label or title\): not found.*Icon buttons in editor group: visible/);
+    if (stage === 'activity') assert.match(label, /Native dropdown: not found.*Custom dropdown or listbox: visible/);
+    if (stage === 'list') assert.match(label, /Results panel: not found.*Table, grid or list: visible/);
+  }
+});
+
 test('an incomplete list is reviewable without a log and exports its real counts', async t => {
   const base = { ...example, sent_count: 2, skipped_count: 0, skip_reasons: {}, raw_log_sanitized: null };
   setup(t, [
@@ -254,6 +348,76 @@ test('recent-message skips alone are normal even with zero sends; other warnings
   assert.match(runs[0].categoryLabel, /Normal skip: this line was already messaged recently/);
   assert.match(runs[1].categoryLabel, /already messaged recently/);
   assert.match(runs[2].categoryLabel, /Hold On/);
+});
+
+test('owner and member distinguish text-only DNC on every listed line from an unavailable profile or a saved activity', async t => {
+  const { runNeedsReview, skipBreakdown } = await import('../ui/client/src/lib/runGuidance.js');
+  const { ownerSkipGuidance } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const run = { ...example, sent_count: 0, status: 'completed_no_sends', skip_reasons: { SKIPPED_ALL_LINES_SMS_DNC: 1 } };
+  setup(t, [
+    run,
+    { ...run, id: 'unclear', skip_reasons: { SKIPPED_DNC_UNVERIFIED: 1 } },
+    { ...run, id: 'interrupted', status: 'incomplete' },
+    { ...run, id: 'mixed', skipped_count: 2, skip_reasons: { ...run.skip_reasons, SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE: 1 } },
+  ]);
+  const { runs } = await (await get()).json();
+  assert.deepEqual(runs.map(item => item.needsReview), [false, true, true, false]);
+  assert.deepEqual(runs.map(runNeedsReview), [false, true, true, false]);
+  assert.match(ownerSkipGuidance(runs[0]), /every line had an SMS-specific DNC label/);
+  assert.equal(skipBreakdown(runs[0])[0].label, 'Every listed line marked DNC for texts · no activity added');
+});
+
+test('a confirmed DNC counts once, and an older DNC counter never proves a save', async t => {
+  const { runNeedsReview, skipBreakdown, skippedTotal } = await import('../ui/client/src/lib/runGuidance.js');
+  const { ownerSkipGuidance } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const run = { ...example, sent_count: 0, status: 'completed_no_sends', dnc_count: 1, skip_reasons: { SKIPPED_DNC_SAVED: 1 } };
+  setup(t, [
+    run,
+    { ...run, id: 'mixed', skipped_count: 2, skip_reasons: { ...run.skip_reasons, SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE: 1 } },
+    { ...run, id: 'legacy', skipped_count: 2, dnc_count: 2 },
+    { ...run, id: 'missing-counter', dnc_count: 0 },
+    { ...run, id: 'legacy-only', skip_reasons: {} },
+    { ...run, id: 'interrupted', status: 'incomplete' },
+  ]);
+  const { runs } = await (await get()).json();
+  assert.deepEqual(runs.map(item => item.needsReview), [false, false, true, true, true, true]);
+  assert.deepEqual(runs.map(runNeedsReview), [false, false, true, true, true, true]);
+  const label = 'Full account DNC successfully logged';
+  assert.equal(runs[0].categoryLabel, label);
+  assert.match(ownerSkipGuidance(runs[0]), /confirmed/);
+  for (const item of [...runs, { dnc: 1, skipped: 0, skipReasons: { SKIPPED_DNC_SAVED: 1 } }]) {
+    assert.equal(skipBreakdown(item).reduce((sum, row) => sum + row.count, 0), skippedTotal(item));
+  }
+  assert.deepEqual(skipBreakdown(runs[2]).map(row => [row.reason, row.count]), [['SKIPPED_DNC_SAVED', 1], ['LEGACY_RESTRICTION', 1]]);
+  for (const item of [runs[3], runs[4]]) assert.doesNotMatch(JSON.stringify(skipBreakdown(item)), /successfully logged/);
+});
+
+test('an unverified save and a withheld activity are reviewable with distinct evidence, even after other sends', async t => {
+  const { runNeedsReview, runGuidance, skipBreakdown } = await import('../ui/client/src/lib/runGuidance.js');
+  const { ownerSkipGuidance } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const signals = ['dnc_saved', 'dnc_save_unknown', 'dnc_not_logged', 'dnc_identity_changed', 'dnc_form_unavailable', 'dnc_guard_blocked'];
+  const header = '[INFO] [RUN_DIAGNOSTICS] ' + JSON.stringify({
+    v: 1, counts: Object.fromEntries(signals.map(signal => [signal, 1])), outcomes: { steps: 'VQND', omitted: 0 },
+  }) + '\n[INFO] [RUN_EVIDENCE] ' + JSON.stringify({
+    v: 1, stop: 'none', omitted: 0, events: signals.map((signal, index) => [Math.min(index + 1, 3), 0, signal]),
+  });
+  setup(t, [
+    { ...example, skip_reasons: { SKIPPED_DNC_SAVE_UNVERIFIED: 1 } },
+    { ...example, id: 'withheld', skip_reasons: { SKIPPED_DNC_NOT_LOGGED: 1 } },
+    { ...example, id: 'evidence', dnc_count: 1, skipped_count: 4, sent_count: 0, raw_log_sanitized: header,
+      skip_reasons: { SKIPPED_DNC_SAVED: 1, SKIPPED_DNC_SAVE_UNVERIFIED: 1, SKIPPED_DNC_NOT_LOGGED: 1, SKIPPED_ALL_LINES_DNC: 1 } },
+  ]);
+  const { runs } = await (await get()).json();
+  assert.ok(runs.every(run => run.needsReview && runNeedsReview(run) && !run.reportableFailure));
+  for (const guidance of [runGuidance, ownerSkipGuidance]) {
+    assert.match(guidance(runs[0]), /Do not retry/);
+    assert.match(guidance(runs[1]), /before submitting/);
+  }
+  const mixed = runs[2];
+  assert.deepEqual(mixed.diagnostics.map(item => item.signal), signals);
+  assert.deepEqual(mixed.evidence.rows.map(item => item.label), mixed.diagnostics.map(item => item.label));
+  assert.deepEqual(mixed.positions.groups.slice(0, 3).map(item => item.label), skipBreakdown(mixed).slice(0, 3).map(item => item.label));
+  assert.match(mixed.positions.groups[3].label, /account-wide status unverified/);
 });
 
 test('mixed runs separate missing controls, incomplete reports, cooldowns and actual failures', async t => {

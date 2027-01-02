@@ -1,3 +1,5 @@
+import privacy from './diagnosticPrivacy.cjs';
+
 export type ReliabilityCategory =
   | 'send_confirmation'
   | 'list_recovery'
@@ -119,6 +121,12 @@ export function classifySkips(run: {
   if (count('SKIPPED_SEND_STATE_UNCERTAIN') > 0) {
     return { category: 'uncertain_send', categoryLabel: 'Send state uncertain', needsReview: true };
   }
+  if (count('SKIPPED_DNC_SAVE_UNVERIFIED') > 0) {
+    return { category: 'dnc_save_unverified', categoryLabel: 'DNC save not confirmed · do not retry; check Statflo', needsReview: true };
+  }
+  if (count('SKIPPED_DNC_NOT_LOGGED') > 0) {
+    return { category: 'dnc_not_logged', categoryLabel: 'DNC activity not submitted · review in Statflo', needsReview: true };
+  }
   if (count('SKIPPED_DRAFT_CHANGED') > 0) {
     return { category: 'technical_skip', categoryLabel: 'Draft missing or changed', needsReview: true };
   }
@@ -131,6 +139,9 @@ export function classifySkips(run: {
   if (count('SKIPPED_DNC_UNVERIFIED') > 0) {
     return { category: 'unverified_dnc', categoryLabel: 'No usable SMS controls · line eligibility unverified', needsReview: true };
   }
+  if (count('SKIPPED_ALL_SMS_DISABLED') > 0) {
+    return { category: 'all_sms_disabled', categoryLabel: 'All SMS buttons disabled · text DNC inferred', needsReview: true };
+  }
   for (const [reason, categoryLabel] of Object.entries({
     SKIPPED_ACCOUNT_VIEW_UNAVAILABLE: 'Account view unavailable',
     SKIPPED_LINES_NOT_FULLY_ATTEMPTED: 'Not all phone lines could be checked',
@@ -140,17 +151,22 @@ export function classifySkips(run: {
     if (count(reason) > 0) return { category: 'technical_skip', categoryLabel, needsReview: true };
   }
 
-  // The historical counter is part of skipped_count. It does not attest
-  // that a full-account activity was saved or that all lines were checked.
-  if (run.dnc_count > 0) {
+  // Saved activities are already in both skipped_count and dnc_count. A
+  // historical DNC counter without the new save reason is not a receipt.
+  const saved = count('SKIPPED_DNC_SAVED');
+  if (run.dnc_count > saved) {
     return { category: 'unclear_skip', categoryLabel: 'Legacy restriction · account-wide status unverified', needsReview: true };
+  }
+  if (saved > 0 && (!Number.isSafeInteger(saved) || saved !== run.dnc_count || saved > run.skipped_count)) {
+    return { category: 'dnc_save_unverified', categoryLabel: 'Account update unverified · check Statflo', needsReview: true };
   }
   const cooldown = count('SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE') + count('SKIPPED_ALL_LINES_RECENTLY_MESSAGED');
   const dnc = count('SKIPPED_ALL_LINES_DNC');
+  const marked = count('SKIPPED_ALL_LINES_SMS_DNC');
   const mixed = count('SKIPPED_MIXED_LINE_BLOCKS');
   const matching = count('SKIPPED_MATCHING_MESSAGE');
   const total = Object.keys(reasons).reduce((sum, reason) => sum + count(reason), 0);
-  if (total !== run.skipped_count || cooldown + dnc + mixed + matching !== total) {
+  if (total !== run.skipped_count || cooldown + dnc + marked + mixed + matching + saved !== total) {
     return { category: 'unclear_skip', categoryLabel: 'Skip reason unclear', needsReview: true };
   }
   if (matching === total) return { category: 'matching_message', categoryLabel: 'Existing message matched', needsReview: false };
@@ -162,6 +178,9 @@ export function classifySkips(run: {
     return { category: 'cooldown', categoryLabel, needsReview: false };
   }
   if (dnc === total) return { category: 'dnc', categoryLabel: 'DNC on all checked lines · account-wide status unverified', needsReview: false };
+  if (marked === total) return { category: 'all_lines_sms_dnc', categoryLabel: 'Every listed line marked DNC for texts', needsReview: false };
+  if (saved === total) return { category: 'dnc_saved', categoryLabel: 'Full account DNC successfully logged', needsReview: false };
+  if (saved > 0) return { category: 'protected_skip', categoryLabel: 'Protected skips and confirmed DNC activities', needsReview: false };
   return { category: 'protected_skip', categoryLabel: 'Different restrictions on different lines · skipped', needsReview: false };
 }
 
@@ -200,6 +219,12 @@ const DIAGNOSTIC_LABELS: Record<string, string> = {
   cooldown_signal: 'Statflo showed a recent-message notice',
   dnc_signal: 'Line restriction observed',
   dnc_unverified: 'No usable SMS controls · eligibility unverified',
+  dnc_saved: 'Full account DNC successfully logged',
+  dnc_save_unknown: 'DNC save not confirmed · do not retry; check Statflo',
+  dnc_not_logged: 'DNC activity not submitted · review in Statflo',
+  dnc_identity_changed: 'Account changed before DNC submission',
+  dnc_form_unavailable: 'DNC activity form unavailable',
+  dnc_guard_blocked: 'DNC safety check blocked submission',
   profile_unavailable: 'Account view unavailable',
   line_not_opened: 'Line did not open',
   line_uncertain: 'Line state uncertain',
@@ -308,13 +333,150 @@ const EVIDENCE_LABELS = new Map(Object.entries({
   list_card_changed: 'Card changed or could not be verified', list_already_seen: 'All visible cards already handled',
 }));
 
+// The count of rendered controls is not necessarily the account total. A
+// disabled control, without an explicit badge, has no known reason yet.
+function profileInventory(input: unknown) {
+  const inventory = privacy.cleanLineInventory(input);
+  if (!inventory) return undefined;
+  const rows = inventory.rows.map(([client, observed, reported, dnc, candidates, disabled, callOnly, unspecified, coverage]:
+    [number, number, number, number, number, number, number, number, string]) => {
+    const details = [];
+    const lines = (n: number) => n === 1 ? 'line' : 'lines';
+    const unit = coverage === 'complete' ? lines(observed) : observed === 1 ? 'visible row' : 'visible rows';
+    if (!observed) details.push('No SMS controls visible');
+    else if (disabled) {
+      details.push(`${dnc + disabled} of ${observed} ${unit} blocked for texting`);
+      if (dnc) details.push(`${dnc} marked DNC for texts`);
+      details.push(coverage === 'complete'
+        ? `${disabled} text DNC inferred from disabled SMS`
+        : `${disabled} disabled SMS ${disabled === 1 ? 'button' : 'buttons'} without a confirmed text opt-out`);
+    } else details.push(`${dnc} of ${observed} ${unit} marked DNC for texts`);
+    if (coverage !== 'complete') {
+      details.push(reported ? `${reported} ${lines(reported)} reported` : 'account total unknown');
+      if (coverage === 'loading') details.push('still loading');
+      if (coverage === 'partial') details.push('partial view');
+      if (coverage === 'ambiguous') details.push('line identities unclear');
+      if (coverage === 'unknown' && reported) details.push('coverage unverified');
+    }
+    if (candidates) details.push(`${candidates} SMS ${candidates === 1 ? 'option' : 'options'} to check`);
+    const unknown = observed - dnc - candidates - disabled;
+    if (unknown) details.push(`${unknown} unverified`);
+    if (callOnly) details.push(`${callOnly} call-only DNC`);
+    if (unspecified) details.push(`${unspecified} DNC with channel unclear`);
+    return { client, label: details.join(' · ') };
+  });
+  return { rows, omitted: inventory.omitted };
+}
+
+const PAGE_STAGE_LABELS = new Map(Object.entries({
+  sms: 'SMS controls', profile: 'Account view', direct: 'Direct message view',
+  composer: 'Message box', send: 'Send check', activity: 'DNC activity',
+  list: 'Smart Lists', status: 'Status list',
+}));
+const PAGE_FIELD_LABELS = new Map(Object.entries({
+  busy: 'Loading indicator', dialog: 'Dialog', editor: 'Message box', alternative: 'Other editable field',
+  starter: 'Chat Starter', send: 'Send (label or title)', group: 'Labeled Send in editor group',
+  actions: 'Buttons in editor group', submit: 'Submit control', sms: 'SMS controls', rows: 'Phone row markers',
+  view: 'View Account', interaction: 'Interaction', outcome: 'Outcome', channel: 'Channel',
+  note: 'Note', save: 'Save', tab: 'Tab', panel: 'Results panel', filter: 'Filter',
+  cards: 'Results', empty: 'Empty-state marker', apply: 'Apply',
+  frame: 'Frame element', nav: 'Navigation', next: 'Next Action', selected: 'Selected Smart Lists tab',
+  options: 'Options in known dropdowns', native: 'Native dropdown', custom: 'Custom dropdown or listbox',
+  grid: 'Table, grid or list', altSms: 'Other SMS-labeled controls', rowActions: 'Buttons in phone rows',
+  rich: 'Editable region', chat: 'Chat container', form: 'Form or composer around editor',
+  icon: 'Icon buttons in editor group', modalActions: 'Dialog buttons',
+}));
+const PAGE_STATE_LABELS = new Map(Object.entries({
+  absent: 'not found', hidden: 'hidden', disabled: 'disabled', offscreen: 'offscreen',
+  covered: 'covered', visible: 'visible', present: 'present', multiple: 'multiple matches',
+  limited: 'check limited', unknown: 'unknown',
+}));
+
+// Describe only the branch that requested the sample. The page can change
+// between the failed condition and our observation; never infer a root cause
+// or a contact outcome from a later snapshot.
+const CHECK_CONDITIONS = new Map(Object.entries({
+  waitForClientListReady: 'The filtered list did not reach a verified populated or empty state in time.',
+  navigateToSmartList: 'Smart List navigation or filter selection could not be verified.',
+  clickNextActionApply: 'The Apply action was not confirmed.',
+  waitForStatusListReady: 'The status list did not settle with verified results or an explicit empty row.',
+  selectStatusWhenReady: 'The required status option was not ready.',
+  scanSmsControls: 'No usable SMS control was found and the profile could not be verified.',
+  clickViewAccount: 'No single usable View Account control was found in time.',
+  openSmsControl: 'The SMS control did not pass the final opening check.',
+  findDirectComposer: 'The direct message editor was not ready before the account fallback.',
+  waitForComposerAfterSmsLineClick: 'The SMS action was followed by a timeout waiting for the editor or a starter.',
+  waitForFirstAttemptMessageUiReady: 'No recognized first-attempt message interface appeared in time.',
+  finishDisabledProfile: 'An activity form check failed before submission. No save was confirmed.',
+  clickSend: 'Send did not pass the final check before timeout. This step did not click Send.',
+  runNextActionAttemptShared: 'Send was not ready after the direct editor was refreshed.',
+  handleNextActionMultiLineFallback: 'Send was not ready on the fallback line.',
+  runNextActionEveryoneMode: 'Send was unavailable with no verified restriction on this check.',
+  sendFirstContactPremadeInEveryoneMode: 'The first-contact Send check did not pass.',
+  completeChatStarter: 'Chat Starter ran out of steps without a ready Send control.',
+  runTopPremadeFlow: 'The premade message flow did not become ready.',
+}));
+
+type PageCheck = {
+  client: number; attempt: number; stage: string; label: string; checkpoint?: string;
+  condition?: string;
+  comparison?: { same: number; other: number };
+};
+
+// Only compare actual observations, not all runs. Missing diagnostics are
+// not successful checks. An SMS retry or repeated poll is not a new run.
+export function comparePageChecks(runs: {
+  id: string; platform: string | null; app_version: string | null; mode: string | null;
+  list_name: string | null; evidence: { structure?: { rows: PageCheck[] } } | null;
+}[]) {
+  const groups = new Map<string, { ids: Set<string>; byLayout: Map<string, Set<string>> }>();
+  const checks: { row: PageCheck; group: Set<string>; same: Set<string> }[] = [];
+  for (const run of runs) {
+    const { id, app_version, platform, mode, list_name } = run;
+    if (!id || !app_version || app_version === 'unknown' || !platform || platform === 'unknown' ||
+        !list_name || mode !== 'live') continue;
+    for (const row of run.evidence?.structure?.rows ?? []) {
+      if (!row.checkpoint) continue;
+      const key = JSON.stringify([app_version, platform, list_name, row.checkpoint]);
+      const group = groups.get(key) ?? { ids: new Set<string>(), byLayout: new Map<string, Set<string>>() };
+      groups.set(key, group);
+      group.ids.add(id);
+      const same = group.byLayout.get(row.label) ?? new Set<string>();
+      group.byLayout.set(row.label, same);
+      same.add(id);
+      checks.push({ row, group: group.ids, same });
+    }
+  }
+  for (const { row, group, same } of checks) {
+    if (group.size > 1) row.comparison = { same: same.size - 1, other: group.size - 1 };
+  }
+}
+
+function pageStructure(input: unknown) {
+  if (input == null) return undefined;
+  const structure = privacy.cleanPageStructure(input);
+  if (!structure) return undefined;
+  const checks: Readonly<Record<string, readonly string[]>> = privacy.PAGE_CHECKS;
+  const rows: PageCheck[] = [];
+  for (const [index, [client, attempt, stage, ...states]] of structure.rows.entries()) {
+    const stageLabel = PAGE_STAGE_LABELS.get(stage);
+    if (!stageLabel) return undefined;
+    const checkpoint = structure.points?.[index];
+    const details = checks[stage].map((field, position) =>
+      `${PAGE_FIELD_LABELS.get(field) ?? 'Control'}: ${PAGE_STATE_LABELS.get(states[position]) ?? 'unknown'}`);
+    rows.push({ client, attempt, stage: stageLabel, label: details.join(' · '),
+      ...(checkpoint && { checkpoint, condition: CHECK_CONDITIONS.get(checkpoint) }) });
+  }
+  return { rows, omitted: structure.omitted };
+}
+
 // Defensive projection: never pass through raw header values or renderer text.
 export function runEvidence(log: string | null) {
   const header = log?.match(/^\[INFO\] \[RUN_EVIDENCE\] ([^\r\n]{1,3000})$/m);
   if (!header) return null;
   const valid = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= 999999;
   try {
-    const { v, stop, events, omitted } = JSON.parse(header[1]);
+    const { v, stop, events, omitted, inventory, structure } = JSON.parse(header[1]);
     if (v !== 1 || !valid(omitted) || !Array.isArray(events) || events.length > 60 ||
         typeof stop !== 'string' || !/^(?:none|unknown|uncaught-exception|run-interrupted|statflo-(?:sign-in-required|transition-unresolved)|smartlist-(?:visible-already-processed|exhaustion-unverified)|(?:smart|status)list-recovery-failed-(?:after-outcome|before-exhaustion))$/.test(stop)) return null;
     const rows = [];
@@ -324,13 +486,20 @@ export function runEvidence(log: string | null) {
       if (!label) return null;
       rows.push({ client: tuple[0], attempt: tuple[1], label });
     }
-    return { stop, rows, omitted };
+    const profiles = profileInventory(inventory);
+    const pages = pageStructure(structure);
+    return { stop, rows, omitted, ...(profiles && { inventory: profiles }), ...(pages && { structure: pages }) };
   } catch { return null; }
 }
 
 // Only fixed labels and numeric run positions are exposed, not any
 // untrusted field from the header. Trace records clients, not SMS lines.
 const TRACE_LABELS = new Map(Object.entries({
+  V: DIAGNOSTIC_LABELS.dnc_saved,
+  Q: DIAGNOSTIC_LABELS.dnc_save_unknown,
+  N: DIAGNOSTIC_LABELS.dnc_not_logged,
+  P: 'Every listed line marked DNC for texts · no activity added',
+  L: 'SMS disabled on every listed line · text DNC inferred, no activity added',
   F: 'Client error', X: 'Send not confirmed', T: 'Message box timed out',
   H: 'Hold On · unconfirmed', M: 'Composer unavailable', A: 'Account unavailable',
   U: 'Eligibility unclear', B: 'Mixed restrictions', C: 'Normal skip: already messaged recently',
@@ -372,6 +541,7 @@ const SKIP_MARKERS = new Set([
   'FIRST_ATTEMPT_LINE1_FINAL_SKIP', 'DNC_MENU_NOT_FOUND', 'DNC_LOG_ACTIVITY_FAILED_NONFATAL',
   'UNCERTAIN_SEND_SKIP_CLIENT', 'SEND_NOT_CONFIRMED', 'SEND_BUTTON_NOT_FOUND',
   'DNC_WITHHELD_UNVERIFIED',
+  'DNC_SAVE_UNVERIFIED', 'DNC_NOT_LOGGED',
   'SEND_CONFIRMATION_TIMEOUT', 'SMS_SEND_BLOCKED_SELECTOR_UNCERTAIN',
 ]);
 
@@ -380,6 +550,7 @@ const SKIP_MARKERS = new Set([
 // are useful context but are not on their own a reason to flag a success.
 const REVIEW_SIGNALS = new Set([
   'line_uncertain', 'send_target_changed', 'send_ambiguous', 'composer_mismatch', 'identity_block', 'recovery_failed',
+  'dnc_save_unknown', 'dnc_not_logged', 'dnc_identity_changed', 'dnc_form_unavailable', 'dnc_guard_blocked',
 ]);
 
 export function needsLineReview(diagnostics: ReturnType<typeof runDiagnostics>, log: string | null) {
@@ -401,7 +572,10 @@ export function skipEventExcerpt(log: string | null) {
     const marker = line.match(/^\[(?:INFO|WARN|ERROR)\] \[([A-Z0-9_]+)\]/)?.[1];
     if (!marker) continue;
     let event = marker;
-    if (marker === 'SMS_LINE_COMPOSE_PROBE') {
+    if (marker === 'DNC_NOT_LOGGED') {
+      const step = line.match(/\bstep=(identity|blocked|open|interaction|outcome|channel|note|save)$/);
+      if (step) event += ' step=' + step[1];
+    } else if (marker === 'SMS_LINE_COMPOSE_PROBE') {
       const probe = line.match(/\btextArea=(true|false) premade=(true|false)\b/);
       if (!probe) continue;
       event += ` textArea=${probe[1]} premade=${probe[2]}`;

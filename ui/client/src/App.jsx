@@ -104,6 +104,9 @@ function AppInner() {
   const [everyoneMode, setEveryoneMode] = useState({ first: false, next: false });
   const [everyoneModeConfirm, setEveryoneModeConfirm] = useState({ show: false, mode: null });
   const [everyoneModeGuide, setEveryoneModeGuide] = useState(null);
+  // Separate from saved settings and Everyone Mode. The checkbox belongs
+  // only to the current signed-in user, attempt list and launch.
+  const dncConsentRef = useRef(null);
   const [updateReady, setUpdateReady] = useState(false);
   const [updateReadyVersion, setUpdateReadyVersion] = useState(null);
   const [updateOverlay, setUpdateOverlay] = useState(null); // { state, version?, percent? }
@@ -551,7 +554,7 @@ function AppInner() {
     return () => { cancelled = true; clearInterval(interval); };
   }, [runState]);
 
-  const startRun = useCallback(async () => {
+  const startRun = useCallback(async (consent) => {
     setStartBlockMessage(null);
 
     // Hard-block if the server-env is known and not embedded-ready.
@@ -579,13 +582,16 @@ function AppInner() {
       // Attach a fresh JWT so the server can verify access on every run.
       const token = await getAccessToken();
 
+      const logAllChannelsDnc = consent?.checked === true && !consent.disabled &&
+        consent === dncConsentRef.current && consent.value === config.list;
+      if (consent) consent.checked = false;
       const res = await fetch('/api/start', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ ...config, everyoneMode }),
+        body: JSON.stringify({ ...config, everyoneMode, logAllChannelsDnc }),
       });
 
       if (res.status === 403) {
@@ -621,6 +627,9 @@ function AppInner() {
   }, [config, everyoneMode, refreshAccount]);
 
   const handleStartRequest = useCallback(async () => {
+    // Bind the choice to the control present at Start, then recheck that
+    // same control at POST in case it changed during async preflight.
+    const consent = dncConsentRef.current?.checked ? dncConsentRef.current : null;
     // Mandatory release preflight. A run cannot begin until the signed updater
     // feed confirms this installation is current. If an update exists,
     // autoDownload is already active and the normal full-screen updater takes over.
@@ -694,14 +703,14 @@ function AppInner() {
       }
     }
     setMessageBlockError(null);
-    startRun();
+    startRun(consent);
   }, [config, hasAccess, isAdmin, backendDown, lockedStatfloIdentity, refreshAccount, startRun]);
 
   const handleIdentitySaved = useCallback((identityKey) => {
     setLockedStatfloIdentity(identityKey);
     localStorage.setItem('statfloIdentityKey', identityKey);
     setShowStatfloIdentityModal(false);
-    startRun();
+    startRun(dncConsentRef.current);
   }, [startRun]);
 
   const handleStop = useCallback(async () => {
@@ -938,6 +947,8 @@ function AppInner() {
               : 'lg:col-span-1 flex flex-col gap-6'
             }>
               <ControlCard
+                key={user.id}
+                dncConsentRef={dncConsentRef}
                 embeddedReady={serverEnvStatus === null || serverEnvStatus?._error ? null : !!serverEnvStatus.isDesktop}
                 config={config}
                 setConfig={setConfig}

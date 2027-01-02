@@ -6,6 +6,11 @@ const LABELS = {
   SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE: 'Normal skip: this line was already messaged recently',
   SKIPPED_ALL_LINES_RECENTLY_MESSAGED: 'Normal skip: all checked lines were already messaged recently',
   SKIPPED_ALL_LINES_DNC: 'DNC on all checked lines · account-wide status unverified',
+  SKIPPED_ALL_LINES_SMS_DNC: 'Every listed line marked DNC for texts · no activity added',
+  SKIPPED_ALL_SMS_DISABLED: 'SMS disabled on every listed line · text DNC inferred, no activity added',
+  SKIPPED_DNC_SAVED: 'Full account DNC successfully logged',
+  SKIPPED_DNC_SAVE_UNVERIFIED: 'DNC save not confirmed · do not retry; check Statflo',
+  SKIPPED_DNC_NOT_LOGGED: 'DNC activity not submitted · review in Statflo',
   SKIPPED_MIXED_LINE_BLOCKS: 'Different restrictions on different lines · skipped',
   SKIPPED_DNC_UNVERIFIED: 'No usable SMS controls · line eligibility unverified',
   SKIPPED_SEND_STATE_UNCERTAIN: 'Send not confirmed · check the conversation before retrying',
@@ -18,9 +23,13 @@ const LABELS = {
 
 const TECHNICAL_REASONS = new Set([
   'LEGACY_RESTRICTION',
+  'INCONSISTENT_RESTRICTION',
+  'SKIPPED_DNC_SAVE_UNVERIFIED',
+  'SKIPPED_DNC_NOT_LOGGED',
   'SKIPPED_HOLD_UNVERIFIED',
   'SKIPPED_COMPOSER_TIMEOUT',
   'SKIPPED_DNC_UNVERIFIED',
+  'SKIPPED_ALL_SMS_DISABLED',
   'SKIPPED_DRAFT_CHANGED',
   'SKIPPED_NO_ELIGIBLE_LINE',
   'SKIPPED_SEND_STATE_UNCERTAIN',
@@ -51,12 +60,19 @@ export function skippedTotal(run) {
 }
 
 export function skipBreakdown(run) {
-  const reasons = Object.entries(run?.skip_reasons || run?.skipReasons || {})
+  const counts = run?.skip_reasons || run?.skipReasons || {};
+  const dnc = Math.max(0, Number(run?.dnc_count ?? run?.dnc) || 0);
+  const saved = Math.max(0, Number(counts.SKIPPED_DNC_SAVED) || 0);
+  // New saves count in both the DNC counter and the reason map. A legacy
+  // counter alone, or a reason without its matching count, is not proof.
+  const inconsistent = saved > 0 && (!Number.isSafeInteger(saved) || saved > dnc || saved > skippedTotal(run));
+  const reasons = Object.entries(counts)
+    .filter(([reason]) => reason !== 'SKIPPED_DNC_SAVED' || !inconsistent)
     .map(([reason, count]) => ({ reason, label: skipReasonLabel(reason), count: Math.max(0, Number(count) || 0) }))
     .filter(item => item.count > 0)
     .sort((a, b) => b.count - a.count);
-  const dnc = Math.max(0, Number(run?.dnc_count ?? run?.dnc) || 0);
-  if (dnc > 0) reasons.push({ reason: 'LEGACY_RESTRICTION', label: 'Legacy restriction · account-wide status unverified', count: dnc });
+  if (inconsistent) reasons.push({ reason: 'INCONSISTENT_RESTRICTION', label: 'Account update unverified · check Statflo', count: saved });
+  else if (dnc > saved) reasons.push({ reason: 'LEGACY_RESTRICTION', label: 'Legacy restriction · account-wide status unverified', count: dnc - saved });
   return reasons;
 }
 
@@ -94,7 +110,7 @@ export function runNeedsReview(run) {
   // A zero-send run is normal only when every skip is accounted for.
   return !skipped || breakdown.some(({ reason }) =>
     reason !== 'SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE' && reason !== 'SKIPPED_ALL_LINES_RECENTLY_MESSAGED' &&
-    reason !== 'SKIPPED_MIXED_LINE_BLOCKS'
+    reason !== 'SKIPPED_MIXED_LINE_BLOCKS' && reason !== 'SKIPPED_ALL_LINES_SMS_DNC' && reason !== 'SKIPPED_DNC_SAVED'
   ) || breakdown.reduce((sum, item) => sum + item.count, 0) !== skipped;
 }
 
@@ -134,6 +150,12 @@ export function runGuidance(run) {
 
   const breakdown = skipBreakdown(run);
   const reasons = breakdown.map(item => item.reason);
+  if (reasons.includes('SKIPPED_DNC_SAVE_UNVERIFIED') || reasons.includes('INCONSISTENT_RESTRICTION')) {
+    return 'The account update could not be confirmed. Do not retry the save. Check the activity history in Statflo first.';
+  }
+  if (reasons.includes('SKIPPED_DNC_NOT_LOGGED')) {
+    return 'StatfloBot stopped before submitting the DNC activity. Review the account and its restrictions in Statflo.';
+  }
   if (reasons.length === 0 && Number(run?.dnc_count ?? run?.dnc ?? 0) === 0) {
     return 'This run sent no messages, but this older report did not save the skip breakdown. Confirm the contacts were not messaged in Statflo before rerunning.';
   }
@@ -148,6 +170,9 @@ export function runGuidance(run) {
   }
   if (reasons.includes('SKIPPED_DNC_UNVERIFIED')) {
     return 'The SMS controls were unavailable. That does not establish an opt-out. Check the contact’s lines in Statflo.';
+  }
+  if (reasons.includes('SKIPPED_ALL_SMS_DISABLED')) {
+    return 'Every listed text button stayed disabled. No text was sent to those contacts. Check the restrictions in Statflo before changing an account.';
   }
   if (reasons.includes('LEGACY_RESTRICTION')) {
     return 'This older record does not confirm an account-wide update. Check the account in Statflo.';

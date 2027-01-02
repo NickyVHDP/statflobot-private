@@ -22,7 +22,7 @@ export default function PrivacyPage() {
         <div className="mb-12">
           <p className="text-xs font-medium tracking-widest uppercase mb-3" style={{ color: '#4c1d95' }}>Legal</p>
           <h1 className="text-3xl font-bold text-white mb-2">Privacy Policy</h1>
-          <p className="text-sm" style={{ color: '#475569' }}>Last updated: May 2025</p>
+          <p className="text-sm" style={{ color: '#475569' }}>Last updated: January 2027</p>
         </div>
 
         <div
@@ -41,8 +41,9 @@ export default function PrivacyPage() {
           <Section title="Credentials & Login">
             <p>
               You sign into Statflo and Okta directly through the embedded browser inside the app —
-              the same way you normally would. StatfloBot does not collect, intercept, or store your
-              Statflo or Okta credentials.
+              the same way you normally would. Your Statflo and Okta passwords are not part of run
+              reports. To verify access, we associate your Statflo account identifier (such as your
+              username) with your StatfloBot license.
             </p>
           </Section>
 
@@ -54,12 +55,37 @@ export default function PrivacyPage() {
             </p>
           </Section>
 
-          <Section title="Support Reports & Logs">
+          <Section title="Automatic Run History & Diagnostics">
             <p>
-              The app includes built-in tools to generate run logs and support reports. These are only
-              sent if you choose to send them. Logs may contain operational details about the run — such as
-              timing, step results, or error messages — to help with debugging. Review the contents before
-              sending if you have concerns about what they contain.
+              StatfloBot automatically uploads a run summary and a sanitized diagnostic excerpt to your
+              StatfloBot account, even when you don’t send a support report. This lets you see your
+              history across devices. The StatfloBot owner can review the run alongside your account
+              name and email to investigate problems and compare performance across app versions.
+            </p>
+            <p>
+              Reports include the run time, app version, operating system, attempt list, run mode,
+              outcome counts, skip reasons and the sequence of steps the bot recorded. When a check
+              fails, the app may also record which step failed and whether controls such as the message
+              box or Send button were found, hidden, disabled or covered.
+            </p>
+            <p>
+              These page checks use predefined labels and positions in the run. They do not include
+              Statflo customer names, phone numbers, message text, screenshots, page source, URLs or
+              sign-in tokens. Cloud run history is scheduled for removal after 30 days.
+            </p>
+          </Section>
+
+          <Section title="Optional Support Reports & Feedback">
+            <p>
+              You choose whether to submit a support report or feedback about skipped contacts.
+              Submissions may include your contact details, your own explanation and sanitized
+              diagnostics from the run. They can be sent to support by email. Please leave customer
+              information, passwords and verification codes out of your notes.
+            </p>
+            <p>
+              Dashboard cleanup removes reports created more than 30 days ago once they are resolved
+              or closed. Open reports stay available for follow-up. This cleanup does not remove local
+              logs on your device or copies in email.
             </p>
           </Section>
 
@@ -73,7 +99,9 @@ export default function PrivacyPage() {
             <p>The following third-party services are used:</p>
             <ul className="list-disc list-inside space-y-1 pl-2">
               <li><strong className="text-slate-300">Stripe</strong> — payment processing</li>
-              <li><strong className="text-slate-300">Supabase</strong> — account and license data storage</li>
+              <li><strong className="text-slate-300">Supabase</strong> — accounts, licenses, run history and support reports</li>
+              <li><strong className="text-slate-300">Vercel</strong> — website and backend hosting</li>
+              <li><strong className="text-slate-300">Resend</strong> — support email delivery</li>
             </ul>
             <p className="mt-3">
               Each of these services has its own privacy policy governing their use of data.

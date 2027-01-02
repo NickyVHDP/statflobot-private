@@ -29,6 +29,16 @@ test('Mac release verifies the exact apps extracted from both update ZIPs', () =
   assert.match(step, /spctl --assess --type execute/);
 });
 
+test('release checks both installers against verified archives and includes diagnostic and activity modules', () => {
+  assert.match(workflow, /for ARCH in x64 arm64; do/);
+  assert.match(workflow, /diff -qr "\$RUNNER_TEMP\/statflobot-signature-verify\/\$ARCH\/StatfloBot.app" "\$APP"/);
+  for (const file of ['diagnostic-privacy.js', 'page-structure.js', 'dnc-activity.js']) {
+    for (const resources of ['$APP', '$RESOURCES']) {
+      assert.ok(workflow.includes('cmp src/' + file + ' "' + resources + '/src/' + file + '"'));
+    }
+  }
+});
+
 test('signature verification runs before release publication', () => {
   const macJob = workflow.indexOf('\n  release-mac:');
   const signatureGate = workflow.indexOf('Verify signed and notarized Mac update archives');

@@ -92,6 +92,24 @@ export function summarizeReliability(data, now = Date.now()) {
     const at = Date.parse(run.created_at ?? '');
     return Number.isFinite(at) && at >= sevenDayCutoff;
   }).map(run => run.actorEmail).filter(Boolean)).size;
+  // Operational health for one release, not SMS delivery. Don't combine
+  // old versions, count a user's Stop as a defect, or treat an empty run
+  // with no client outcomes as evidence that messaging worked.
+  const liveRuns = runs.filter(run => {
+    const started = Date.parse(run.created_at ?? '');
+    if (!data.publicAppVersion || run.app_version !== data.publicAppVersion ||
+        run.mode !== 'live' || run.status === 'stopped' || !(started >= sevenDayCutoff && started <= now)) return false;
+    return run.status !== 'completed' || run.sent_count !== 0 || run.skipped_count !== 0 ||
+      run.failed_count !== 0 || run.needsReview !== false;
+  });
+  const clean = liveRuns.filter(run =>
+    ['completed', 'completed_no_sends'].includes(run.status) &&
+    run.reportableFailure === false && run.needsReview === false && run.failed_count === 0 &&
+    (run.sent_count > 0 || run.skipped_count > 0) &&
+    (!run.skipped_count || ['cooldown', 'all_lines_sms_dnc', 'dnc_saved', 'matching_message', 'protected_skip']
+      .includes(run.skipCategory)) &&
+    !run.skip_reasons?.SKIPPED_ALL_LINES_DNC
+  ).length;
   const earliestAt = timestamps.length ? Math.min(...timestamps) : now;
   const observedDays = Math.min(
     retentionDays,
@@ -119,6 +137,9 @@ export function summarizeReliability(data, now = Date.now()) {
     runsLast24h: runsLast24h.length,
     sentLast24h: runsLast24h.reduce((sum, run) => sum + Number(run.sent_count || 0), 0),
     activeUsers7d,
+    cleanLiveRuns: liveRuns.length ? {
+      clean, total: liveRuns.length, percent: Math.floor(clean * 1000 / liveRuns.length) / 10,
+    } : null,
     truncated,
     observedDays,
     last24h,

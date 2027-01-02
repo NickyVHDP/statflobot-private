@@ -112,7 +112,7 @@ test('DNC is never logged when a detected line went untried', () => {
   assert.ok(guard !== -1, 'the incomplete-attempt guard is missing');
   assert.doesNotMatch(SRC, /await logDncActivity\(|safeClick\(page, SELECTORS\.activityConfirmButton/,
     'no SMS UI observation establishes consent for a new all-channel DNC');
-  assert.match(body, /if \(!initialTotalLines\) return unverifiedLinesSkip\(\)/);
+  assert.match(body, /if \(!initialTotalLines\) return noUsableLinesSkip\(scan\.inventory\)/);
 
   // The guard counts lines actually OPENED, not lines merely selected — a click
   // that threw on a stale handle used to count, which let two failed clicks

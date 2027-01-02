@@ -12,6 +12,18 @@ const app = fs.readFileSync(path.join(root, 'ui/client/src/App.jsx'), 'utf8');
 const account = fs.readFileSync(path.join(root, 'ui/client/src/screens/AccountScreen.jsx'), 'utf8');
 const desktopPackage = require('../desktop/package.json');
 
+test('1.5.93 explains automatic diagnostics separately from optional support reports', async () => {
+  const release = await import('../ui/client/src/lib/releaseNotes.js');
+  const disclosure = fs.readFileSync(path.join(root, 'monetization/web/app/privacy/page.tsx'), 'utf8');
+  const note = release.getReleaseNotes('1.5.93');
+  assert.match(note.intro, /automatic run history/i);
+  assert.match(note.intro, /support report is still optional/i);
+  assert.match(disclosure, /automatically uploads a run summary/);
+  assert.match(disclosure, /Optional Support Reports/);
+  assert.match(disclosure, /after 30 days/);
+  assert.doesNotMatch(disclosure, /only\s+sent if you choose/i);
+});
+
 test('1.5.92 shows only a short diagnostics notice, once for every account type', async t => {
   const release = await import('../ui/client/src/lib/releaseNotes.js');
   const previous = global.localStorage;

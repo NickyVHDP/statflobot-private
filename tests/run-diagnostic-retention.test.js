@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { sanitizeLog } = require('../src/run-reporter');
-const { redactDiagnosticLine, redactDiagnosticText } = require('../src/diagnostic-privacy');
+const { PAGE_CHECKS, PAGE_LIMIT, redactDiagnosticLine, redactDiagnosticText } = require('../src/diagnostic-privacy');
 
 function excerpt(t, entries) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statflobot-diagnostic-retention-'));
@@ -23,6 +23,227 @@ function excerpt(t, entries) {
 const successes = count => Array.from({ length: count }, (_, i) => ({
   level: 'info', msg: `[RUN_CLIENT_DONE] clientIdx=${i} result=messaged ${'x'.repeat(110)}`,
 }));
+
+const inventory = (observed, reported, dnc, candidates, disabled, callOnly, unspecified, coverage) =>
+  '[SMS_LINE_INVENTORY] observed=' + observed + ' reported=' + reported + ' dnc=' + dnc +
+  ' candidates=' + candidates + ' disabled=' + disabled + ' callOnly=' + callOnly +
+  ' unspecified=' + unspecified + ' coverage=' + coverage;
+
+const pageSample = (stage, overrides = {}) =>
+  [stage, ...PAGE_CHECKS[stage].map(field => overrides[field] ?? 'absent')];
+const pageEvent = (stage, overrides) => '[PAGE_STRUCTURE] ' + pageSample(stage, overrides).join(' ');
+
+test('page clues survive desktop copy, support truncation and owner export without changing the outcome', async t => {
+  const { runEvidence } = await import('../monetization/web/lib/reliability.ts');
+  const { sanitizeSupportDiagnosticText } = await import('../monetization/web/lib/supportReports.ts');
+  const { exportOwnerRun } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const text = excerpt(t, [
+    '[SMS_PROBE_START]', '[SMS_PROBE_START]', '[CONTROL_OBSERVATION] send_missing',
+    pageEvent('send', { busy: 'visible', send: 'covered' }),
+    '[RUN_CLIENT_DONE] processed=1/∞ result=skipped reason=SKIPPED_COMPOSER_TIMEOUT',
+    pageEvent('list'), '[RUN_RESULT] status=incomplete reason=smartlist-exhaustion-unverified',
+  ].map(msg => ({ level: 'info', msg: redactDiagnosticLine(msg), data: { text: 'PrivateFixture' } })));
+  const noisy = text + '\n[INFO] [RUN_LOOP] client=PrivateFixture\n'.repeat(500);
+  const original = runEvidence(text);
+  assert.equal(original.structure.omitted, 0);
+  assert.deepEqual(original.structure.rows.map(r => [r.client, r.attempt, r.stage]),
+    [[1, 2, 'Send check'], [0, 0, 'Smart Lists']]);
+  assert.match(original.structure.rows[0].label, /Loading indicator: visible/);
+  assert.match(original.structure.rows[0].label, /Send [^:]*: covered/);
+  assert.equal(original.stop, 'smartlist-exhaustion-unverified');
+  assert.equal(original.rows.length, 1);
+  for (const copy of [text, redactDiagnosticText(noisy), sanitizeSupportDiagnosticText(noisy, 2000)]) {
+    assert.doesNotMatch(copy, /PAGE_STRUCTURE|PrivateFixture/);
+    assert.match(copy, /"steps":"T"/);
+    const bundle = exportOwnerRun({ actorEmail: 'PrivateFixture@example.invalid', evidence: runEvidence(copy) });
+    assert.deepEqual(bundle.evidence, original);
+    assert.doesNotMatch(JSON.stringify(bundle), /PrivateFixture/);
+  }
+});
+
+test('page probes share the evidence budget without displacing the stop, SMS history or profile counts', async t => {
+  const { runEvidence } = await import('../monetization/web/lib/reliability.ts');
+  const { sanitizeSupportDiagnosticText } = await import('../monetization/web/lib/supportReports.ts');
+  const messages = Array.from({ length: 300 }, (_, i) => [
+    inventory(999, 999, 400, 300, 299, 300, 299, 'ambiguous'),
+    '[SMS_PROBE_START]', '[CONTROL_OBSERVATION] sms_identity_ambiguous',
+    pageEvent('send', { send: i ? 'offscreen' : 'disabled' }).replace(' send ',
+      i % 2 ? ' send clickSend ' : ' send handleNextActionMultiLineFallback '),
+    '[RUN_CLIENT_DONE] processed=' + (i + 1) + '/∞ result=skipped',
+  ]).flat();
+  messages.push('[RUN_RESULT] status=incomplete reason=smartlist-exhaustion-unverified');
+  const text = excerpt(t, messages.map(msg => ({ level: 'info', msg: redactDiagnosticLine(msg) })));
+  for (const copy of [text, redactDiagnosticText(text), sanitizeSupportDiagnosticText(text, 4000)]) {
+    const data = runEvidence(copy);
+    assert.doesNotMatch(copy, /PAGE_STRUCTURE/);
+    assert.equal(data.stop, 'smartlist-exhaustion-unverified');
+    assert.equal(data.rows.length, 60);
+    assert.equal(data.omitted, 240);
+    assert.ok(data.structure.rows.length <= PAGE_LIMIT);
+    for (const row of data.structure.rows) {
+      assert.equal(row.checkpoint, row.client % 2 ? 'handleNextActionMultiLineFallback' : 'clickSend');
+    }
+    for (const group of [data.structure, data.inventory]) {
+      assert.equal(group.rows.length + group.omitted, 300);
+      assert.equal(group.rows[0].client, 1);
+      assert.equal(group.rows.at(-1).client, 300);
+    }
+    assert.match(data.structure.rows[0].label, /disabled/);
+    assert.match(data.structure.rows.at(-1).label, /offscreen/);
+  }
+});
+
+test('page fields reject injected text and malformed historical data without erasing legacy evidence', async t => {
+  const web = require('../monetization/web/lib/diagnosticPrivacy.cjs');
+  const { runEvidence } = await import('../monetization/web/lib/reliability.ts');
+  const { sanitizeSupportDiagnosticText } = await import('../monetization/web/lib/supportReports.ts');
+  const good = pageEvent('send', { send: 'hidden' });
+  const bad = [
+    good + ' client=PrivateFixture', good + ' visible', good.split(' ').slice(0, -1).join(' '),
+    good.replace(' send ', ' constructor '), good.replace(' send ', ' PrivateFixture '),
+    pageEvent('send', { send: 'https://example.invalid/?code=PrivateFixture' }),
+    pageEvent('send', { busy: '<input value="PrivateFixture">' }),
+    pageEvent('send', { send: 'PrivateFixture@example.invalid' }),
+  ];
+  for (const redact of [redactDiagnosticLine, web.redactDiagnosticLine]) {
+    assert.equal(redact(good), good);
+    for (const msg of bad) assert.equal(redact(msg), '[REDACTED]');
+  }
+  const text = excerpt(t, [...bad, '[CONTROL_OBSERVATION] send_missing'].map(msg => ({ level: 'info', msg })));
+  assert.equal(runEvidence(text).structure, undefined);
+  assert.doesNotMatch(text, /PAGE_STRUCTURE|PrivateFixture|example\.invalid/);
+
+  const header = structure => '[INFO] [RUN_EVIDENCE] ' + JSON.stringify({
+    v: 1, stop: 'run-interrupted', events: [[1, 1, 'send_missing']], omitted: 0, structure,
+  });
+  const legacy = runEvidence(header());
+  assert.equal(legacy.stop, 'run-interrupted');
+  assert.equal(legacy.rows.length, 1);
+  assert.equal(legacy.structure, undefined);
+  const row = [1, 1, ...pageSample('send')];
+  const forgedRows = [
+    [0, 1, ...pageSample('send')], [1, 0, ...pageSample('list')], [0, 2, ...pageSample('status')],
+    [1, -1, ...pageSample('send')], ['PrivateFixture', 1, ...pageSample('send')],
+    [1, 1, 'constructor', ...row.slice(3)], [1, 1, ...pageSample('send', { send: 'PrivateFixture' })],
+    row.slice(0, -1), [...row, 'PrivateFixture'], [...row.slice(0, -1), ['visible']],
+  ];
+  for (const structure of [
+    ...forgedRows.map(invalid => ({ rows: [row, invalid], omitted: 0 })),
+    { rows: Array(PAGE_LIMIT + 1).fill(row), omitted: 0 }, { rows: [row], omitted: 'PrivateFixture' },
+  ]) {
+    const forged = header(structure);
+    assert.deepEqual(runEvidence(forged), legacy);
+    for (const copy of [redactDiagnosticText(forged), web.redactDiagnosticText(forged), sanitizeSupportDiagnosticText(forged)]) {
+      assert.doesNotMatch(copy, /PrivateFixture|"structure"/);
+      assert.deepEqual(runEvidence(copy), legacy);
+    }
+  }
+});
+
+test('profile snapshots survive noise and re-sanitization without turning a badge into an activity save', async t => {
+  const { runEvidence } = await import('../monetization/web/lib/reliability.ts');
+  const { sanitizeSupportDiagnosticText } = await import('../monetization/web/lib/supportReports.ts');
+  const { exportOwnerRun } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const mixed = inventory(4, 4, 2, 2, 0, 1, 1, 'complete');
+  const all = inventory(4, 4, 4, 0, 0, 0, 0, 'complete');
+  const text = excerpt(t, [
+    mixed, mixed, '[SEND_STARTED_FAST]',
+    '[RUN_CLIENT_DONE] processed=1/∞ result=messaged',
+    all, '[RUN_CLIENT_DONE] processed=2/∞ result=skipped reason=SKIPPED_ALL_LINES_SMS_DNC',
+    inventory(2, 4, 2, 0, 0, 0, 0, 'partial'), '[RUN_CLIENT_DONE] processed=3/∞ result=skipped',
+    inventory(2, 0, 0, 0, 1, 1, 0, 'unknown'), '[RUN_CLIENT_DONE] processed=4/∞ result=skipped',
+    inventory(0, 4, 0, 0, 0, 0, 0, 'loading'), '[RUN_CLIENT_DONE] processed=5/∞ result=skipped',
+    inventory(2, 2, 1, 1, 0, 0, 0, 'ambiguous'), '[RUN_CLIENT_DONE] processed=6/∞ result=skipped',
+    inventory(2, 2, 0, 0, 2, 0, 2, 'complete'), '[RUN_CLIENT_DONE] processed=7/∞ result=skipped reason=SKIPPED_DNC_UNVERIFIED',
+    '[RUN_RESULT] status=completed reason=none',
+  ].map(msg => ({level:'info', msg:redactDiagnosticLine(msg)})).concat(successes(400)));
+  assert.doesNotMatch(text, /SMS_LINE_INVENTORY/); // raw lines were outside the retained excerpt
+  for (const copy of [text, redactDiagnosticText(text), sanitizeSupportDiagnosticText(text, 2000)]) {
+    assert.match(copy, /"steps":"SPKKKKU"/);
+    const evidence = runEvidence(copy);
+    const snapshot = exportOwnerRun({ actorEmail:'fixture@example.invalid', evidence }).evidence.inventory;
+    assert.equal(snapshot.omitted, 0);
+    assert.deepEqual(snapshot.rows.map(r => r.client), [1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(snapshot.rows.map(r => r.label), [
+      '2 of 4 lines marked DNC for texts · 2 SMS options to check · 1 call-only DNC · 1 DNC with channel unclear',
+      '4 of 4 lines marked DNC for texts',
+      '2 of 2 visible rows marked DNC for texts · 4 lines reported · partial view',
+      '1 of 2 visible rows blocked for texting · 1 disabled SMS button without a confirmed text opt-out · account total unknown · 1 unverified · 1 call-only DNC',
+      'No SMS controls visible · 4 lines reported · still loading',
+      '1 of 2 visible rows marked DNC for texts · 2 lines reported · line identities unclear · 1 SMS option to check',
+      '2 of 2 lines blocked for texting · 2 text DNC inferred from disabled SMS · 2 DNC with channel unclear',
+    ]);
+    assert.doesNotMatch(JSON.stringify(evidence), /saved|logged|fixture|eligible/i);
+  }
+});
+
+test('DNC receipts, unconfirmed saves and withheld writes remain distinct after export and truncation', async t => {
+  const { runEvidence, runDiagnostics } = await import('../monetization/web/lib/reliability.ts');
+  const { sanitizeSupportDiagnosticText } = await import('../monetization/web/lib/supportReports.ts');
+  const signals = ['dnc_saved', 'dnc_save_unknown', 'dnc_form_unavailable', 'dnc_not_logged'];
+  const text = excerpt(t, [
+    '[CONTROL_OBSERVATION] dnc_saved', '[RUN_CLIENT_DONE] processed=1/3 result=dnc reason=SKIPPED_DNC_SAVED',
+    '[CONTROL_OBSERVATION] dnc_save_unknown', '[RUN_CLIENT_DONE] processed=2/3 result=skipped reason=SKIPPED_DNC_SAVE_UNVERIFIED',
+    '[CONTROL_OBSERVATION] dnc_form_unavailable', '[CONTROL_OBSERVATION] dnc_not_logged',
+    '[RUN_CLIENT_DONE] processed=3/3 result=skipped reason=SKIPPED_DNC_NOT_LOGGED',
+  ].map(msg => ({ level: 'info', msg: redactDiagnosticLine(msg) })).concat(successes(400)));
+  for (const copy of [text, redactDiagnosticText(text), sanitizeSupportDiagnosticText(text, 2000)]) {
+    assert.match(copy, /"steps":"VQN"/);
+    assert.deepEqual(runEvidence(copy).rows.map(row => row.client), [1,2,3,3]);
+    assert.deepEqual(runDiagnostics(copy).map(row => row.signal).sort(), signals.slice().sort());
+  }
+});
+
+test('invalid profile counts and forged labels cannot add data or erase valid evidence', async () => {
+  const web = require('../monetization/web/lib/diagnosticPrivacy.cjs');
+  const { runEvidence } = await import('../monetization/web/lib/reliability.ts');
+  const good = inventory(4, 4, 2, 2, 0, 1, 1, 'complete');
+  for (const redact of [redactDiagnosticLine, web.redactDiagnosticLine]) {
+    assert.equal(redact(good), good);
+    for (const bad of [
+      good + ' client=private', good.replace('dnc=2', 'dnc=3'),
+      good.replace('complete', 'private'), good.replace('reported=4', 'reported=3'),
+      inventory(0, 0, 0, 0, 0, 0, 0, 'complete'), inventory(1000, 0, 0, 0, 0, 0, 0, 'unknown'),
+      good.replace('callOnly=1', 'callOnly=2'), good.replace('unspecified=1', 'unspecified=private'),
+      good.replace(' callOnly=1 unspecified=1', ''),
+    ]) assert.equal(redact(bad), '[REDACTED]');
+  }
+  for (const row of [
+    [0, 4, 4, 2, 2, 0, 1, 1, 'complete'], [1, 3, 4, 2, 1, 0, 0, 0, 'complete'],
+    [1, 4, 4, 4, 2, 0, 0, 0, 'complete'], [1, 4, 4, 2, 2, 0, 1, 1, 'private'],
+    [1, 4, 4, 2, 2, 0, 0, 1, 'complete', 'private'], [1, 4, 4, 'private', 2, 0, 0, 0, 'complete'],
+    [1, 4, 4, 2, 2, 0, 1, 2, 'complete'], [1, 4, 4, 2, 2, 0, 'private', 0, 'complete'],
+  ]) {
+    const forged = '[INFO] [RUN_EVIDENCE] ' + JSON.stringify({
+      v: 1, stop: 'run-interrupted', events: [[1,1,'send_accepted']], omitted: 0,
+      inventory: {rows:[row], omitted:0},
+    });
+    for (const copy of [forged, redactDiagnosticText(forged), web.redactDiagnosticText(forged)]) {
+      const result = runEvidence(copy);
+      assert.equal(result.inventory, undefined);
+      assert.equal(result.stop, 'run-interrupted');
+      assert.equal(result.rows.length, 1);
+    }
+  }
+});
+
+test('bounded inventory preserves first and latest profiles without displacing terminal evidence', async t => {
+  const { runEvidence } = await import('../monetization/web/lib/reliability.ts');
+  const messages = Array.from({length:300}, (_,i) => [
+    inventory(999, 999, 400, 300, 299, 300, 299, 'ambiguous'), '[SMS_PROBE_START]',
+    '[CONTROL_OBSERVATION] sms_identity_ambiguous',
+    '[RUN_CLIENT_DONE] processed=' + (i + 1) + '/∞ result=skipped',
+  ]).flat();
+  messages.push('[RUN_RESULT] status=incomplete reason=smartlist-exhaustion-unverified');
+  const text = excerpt(t, messages.map(msg => ({level:'info', msg})));
+  const data = runEvidence(redactDiagnosticText(text));
+  assert.equal(data.stop, 'smartlist-exhaustion-unverified');
+  assert.equal(data.rows.length, 60);
+  assert.equal(data.omitted, 240);
+  assert.equal(data.inventory.rows.length + data.inventory.omitted, 300);
+  assert.equal(data.inventory.rows[0].client, 1);
+  assert.equal(data.inventory.rows.at(-1).client, 300);
+});
 
 test('two accepted sends keep separate ordered SMS checks and terminal evidence through historical reads and email caps', async t => {
   const { runEvidence, runPositions } = await import('../monetization/web/lib/reliability.ts');

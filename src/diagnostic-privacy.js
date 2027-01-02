@@ -37,15 +37,113 @@ const COUNTERS = new Set((
   'sms_detached sms_identity_changed sms_identity_ambiguous sms_unsettled sms_dispatched ' +
   'sms_no_composer sms_blocked sms_dnc sms_cooldown send_clicked send_accepted send_uncertain ' +
   'dnc_detected dnc_saved dnc_withheld profile_fallback list_populated list_empty ' +
+  'dnc_save_unknown dnc_not_logged dnc_identity_changed dnc_form_unavailable dnc_guard_blocked ' +
   'list_filter_mismatch list_filter_unverified list_missing_panel list_tab_inactive ' +
   'list_loading list_unreadable list_auth_transition list_stale list_unstable ' +
   'list_no_empty_proof list_conflict list_card_changed list_already_seen'
 ).split(' '));
 const STOP = /^(?:none|unknown|uncaught-exception|run-interrupted|statflo-(?:sign-in-required|transition-unresolved)|smartlist-(?:visible-already-processed|exhaustion-unverified)|(?:smart|status)list-recovery-failed-(?:after-outcome|before-exhaustion))$/;
 const STATUS = /^(?:completed|completed_no_sends|completed_with_errors|failed|stopped|browser_closed|incomplete|sign_in_required)$/;
-const SKIP = /^SKIPPED_(?:ACCOUNT_VIEW_UNAVAILABLE|ALL_LINES_DNC|ALL_LINES_RECENTLY_MESSAGED|COMPOSER_TIMEOUT|DNC_UNVERIFIED|DRAFT_CHANGED|HOLD_UNVERIFIED|LINES_NOT_FULLY_ATTEMPTED|MATCHING_MESSAGE|MIXED_LINE_BLOCKS|NO_ELIGIBLE_LINE|NO_TEXT_AREA_OR_PREMADE_AVAILABLE|RECENTLY_MESSAGED_SINGLE_LINE|SEND_STATE_UNCERTAIN|UNKNOWN_RESULT)$/;
+const SKIP = /^SKIPPED_(?:ACCOUNT_VIEW_UNAVAILABLE|ALL_LINES_DNC|ALL_LINES_RECENTLY_MESSAGED|ALL_LINES_SMS_DNC|ALL_SMS_DISABLED|COMPOSER_TIMEOUT|DNC_NOT_LOGGED|DNC_SAVED|DNC_SAVE_UNVERIFIED|DNC_UNVERIFIED|DRAFT_CHANGED|HOLD_UNVERIFIED|LINES_NOT_FULLY_ATTEMPTED|MATCHING_MESSAGE|MIXED_LINE_BLOCKS|NO_ELIGIBLE_LINE|NO_TEXT_AREA_OR_PREMADE_AVAILABLE|RECENTLY_MESSAGED_SINGLE_LINE|SEND_STATE_UNCERTAIN|UNKNOWN_RESULT)$/;
 const NUMBER_FIELD = /^(?:client|clientIdx|processed|iter|lines|line|displayLine|index|total|linesDetected|sent|skipped|skip|failed|fail|dnc|duplicateSkipped|dupSkip|consErr|consecutive|visible|cards|attempt|lineAttempts|recentlyMessaged|unavailable|attempted|uncertain|elapsedMs|timeoutMs|count|remaining)$/;
 const validCount = n => Number.isInteger(n) && n >= 0 && n <= 999999;
+
+// Numeric observations from the profile only, never phone numbers, line keys,
+// page labels, consent decisions or CRM save outcomes. Reported=0 is unknown.
+const INVENTORY_LIMIT = 96;
+const INVENTORY_LINE = /^\[SMS_LINE_INVENTORY\] observed=(\d{1,3}) reported=(\d{1,3}) dnc=(\d{1,3}) candidates=(\d{1,3}) disabled=(\d{1,3}) callOnly=(\d{1,3}) unspecified=(\d{1,3}) coverage=([a-z]+)$/;
+const COVERAGES = new Set(['complete', 'partial', 'unknown', 'ambiguous', 'loading']);
+function validInventoryFields(values) {
+  // dnc is SMS-specific. A call-only or unscoped badge annotates an
+  // existing row; it isn't an extra line or proof of an SMS opt-out.
+  const [observed, reported, dnc, candidates, disabled, callOnly, unspecified, coverage] = values;
+  return values.length === 8 && values.slice(0, 7).every(n => validCount(n) && n <= 999) &&
+    dnc + candidates + disabled <= observed && dnc + callOnly + unspecified <= observed &&
+    COVERAGES.has(coverage) &&
+    (coverage !== 'complete' || (observed > 0 && observed === reported));
+}
+function parseLineInventory(msg) {
+  const match = INVENTORY_LINE.exec(msg);
+  if (!match) return null;
+  const values = [...match.slice(1, -1).map(Number), match.at(-1)];
+  return validInventoryFields(values) ? values : null;
+}
+function cleanLineInventory(input) {
+  if (!Array.isArray(input?.rows) || !input.rows.length || input.rows.length > INVENTORY_LIMIT ||
+      !validCount(input.omitted)) return undefined;
+  let previous = 0;
+  for (const row of input.rows) {
+    if (!Array.isArray(row) || !validCount(row[0]) || row[0] <= previous ||
+        !validInventoryFields(row.slice(1))) return undefined;
+    previous = row[0];
+  }
+  return { rows: input.rows, omitted: input.omitted };
+}
+
+// A page sample is a closed vocabulary, never attributes, strings from the
+// page, selectors, coordinates or identifiers. Order also defines the wire format.
+const PAGE_LIMIT = 8;
+const PAGE_CHECKS = Object.freeze({
+  sms: ['busy', 'dialog', 'frame', 'sms', 'rows', 'altSms', 'rowActions', 'modalActions'],
+  profile: ['busy', 'dialog', 'frame', 'sms', 'rows', 'view', 'altSms', 'rowActions', 'chat', 'nav'],
+  direct: ['busy', 'dialog', 'frame', 'chat', 'editor', 'alternative', 'rich', 'starter', 'send', 'view', 'form'],
+  composer: ['busy', 'dialog', 'frame', 'chat', 'editor', 'alternative', 'rich', 'starter', 'send', 'form', 'modalActions'],
+  send: ['busy', 'dialog', 'frame', 'chat', 'editor', 'alternative', 'rich', 'form', 'send', 'group', 'actions', 'submit', 'icon'],
+  activity: ['busy', 'dialog', 'frame', 'interaction', 'outcome', 'channel', 'note', 'save', 'native', 'options', 'custom', 'modalActions'],
+  list: ['busy', 'dialog', 'frame', 'nav', 'tab', 'selected', 'panel', 'filter', 'next', 'cards', 'empty', 'custom', 'grid'],
+  status: ['busy', 'dialog', 'frame', 'nav', 'filter', 'apply', 'cards', 'empty', 'native', 'options', 'custom', 'grid'],
+});
+for (const fields of Object.values(PAGE_CHECKS)) Object.freeze(fields);
+const PAGE_STATES = new Set(['absent', 'hidden', 'disabled', 'offscreen', 'covered',
+  'visible', 'multiple', 'limited', 'unknown', 'present']);
+// Fixed bot call sites only. No runtime paths, stack traces or remote code.
+const PAGE_POINTS = Object.freeze({
+  waitForClientListReady: 'list', navigateToSmartList: 'list', clickNextActionApply: 'list',
+  waitForStatusListReady: 'status', selectStatusWhenReady: 'status',
+  scanSmsControls: 'profile', clickViewAccount: 'profile', openSmsControl: 'sms',
+  findDirectComposer: 'direct', waitForComposerAfterSmsLineClick: 'composer',
+  waitForFirstAttemptMessageUiReady: 'composer', finishDisabledProfile: 'activity',
+  clickSend: 'send', runNextActionAttemptShared: 'send', handleNextActionMultiLineFallback: 'send',
+  runNextActionEveryoneMode: 'send', sendFirstContactPremadeInEveryoneMode: 'send',
+  completeChatStarter: 'send', runTopPremadeFlow: 'send',
+});
+function validPoint(point, stage) {
+  return typeof point === 'string' && Object.hasOwn(PAGE_POINTS, point) && PAGE_POINTS[point] === stage;
+}
+function validPageSample(stage, states) {
+  return typeof stage === 'string' && Object.hasOwn(PAGE_CHECKS, stage) &&
+    Array.isArray(states) && states.length === PAGE_CHECKS[stage].length &&
+    Array.from(states).every(state => PAGE_STATES.has(state));
+}
+function parsePageStructure(msg) {
+  if (typeof msg !== 'string' || msg.length > 224 || !msg.startsWith('[PAGE_STRUCTURE] ')) return;
+  const [, stage, ...states] = msg.split(' ');
+  const point = validPoint(states[0], stage) ? states.shift() : null;
+  if (validPageSample(stage, states)) return { point, fields: [stage, ...states] };
+}
+// Numeric enum positions keep a long run's event history intact. Version
+// the mapping so a future selector change cannot relabel past snapshots.
+const PAGE_ENUM = [...PAGE_STATES];
+function packPageStructure({ rows, points, omitted }) {
+  return { v: 1, points, rows: rows.map(([client, attempt, stage, ...states]) =>
+    [client, attempt, stage, ...states.map(state => PAGE_ENUM.indexOf(state))]), omitted };
+}
+function cleanPageStructure(input) {
+  if (!Array.isArray(input?.rows) || !input.rows.length || input.rows.length > PAGE_LIMIT ||
+      !validCount(input.omitted) || (input.v !== undefined && input.v !== 1)) return;
+  const rows = [];
+  for (const row of input.rows) {
+    if (!Array.isArray(row) || row.length > 16) return;
+    const [client, attempt, stage, ...values] = row;
+    const states = input.v === 1 ? values.map(n => Number.isInteger(n) ? PAGE_ENUM[n] : undefined) : values;
+    if (!validCount(client) || !validCount(attempt) || !validPageSample(stage, states)) return;
+    if (stage === 'list' || stage === 'status' ? client !== 0 || attempt !== 0 : client === 0) return;
+    rows.push([client, attempt, stage, ...states]);
+  }
+  if (input.points !== undefined && (!Array.isArray(input.points) || input.points.length !== rows.length ||
+      !input.points.every((point, i) => point === null || validPoint(point, rows[i][2])))) return;
+  return { rows, points: input.points?.slice(), omitted: input.omitted };
+}
 
 function cleanHeader(event, payload) {
   if (payload.length > (event === 'RUN_EVIDENCE' ? 3000 : 2048)) return null;
@@ -58,14 +156,16 @@ function cleanHeader(event, payload) {
           !Array.isArray(events) || events.length > 60 || !events.every(row =>
             Array.isArray(row) && row.length === 3 && validCount(row[0]) &&
             validCount(row[1]) && COUNTERS.has(row[2]))) return null;
-      return JSON.stringify({ v: 1, stop, events, omitted });
+      const structure = cleanPageStructure(data.structure);
+      return JSON.stringify({ v: 1, stop, events, omitted, inventory: cleanLineInventory(data.inventory),
+        structure: structure && packPageStructure(structure) });
     }
     const counts = {};
     for (const [name, count] of Object.entries(data.counts ?? {})) {
       if (COUNTERS.has(name) && validCount(count) && count > 0) counts[name] = count;
     }
     const { steps, omitted } = data.outcomes ?? {};
-    const outcomes = typeof steps === 'string' && /^[FXTHMAUBCDRKSG]{1,512}$/.test(steps) &&
+    const outcomes = typeof steps === 'string' && /^[FXTHMAUBCDPLRKSGVQN]{1,512}$/.test(steps) &&
       validCount(omitted) && (!omitted || steps.length === 512) ? { steps, omitted } : undefined;
     return JSON.stringify({ v: 1, counts, outcomes });
   } catch { return null; }
@@ -117,6 +217,11 @@ function redactDiagnosticLine(input) {
   if (/^\[SMARTLIST_EXHAUSTION_UNVERIFIED\] condition=[a-z_]+$/.test(msg) && COUNTERS.has('list_' + msg.split('=')[1])) return line;
   if (/^(?:Navigating to smart list: (?:1st|2nd|3rd) Attempt|Loaded smart list: (?:1st|2nd|3rd) Attempt state=(?:rows|populated|empty)|Clicked (?:Conversations nav|Smart Lists tab|Filters button|Next Action filter button|View Account|SMS line button)|Send clicked|Waiting for client detail view to fully load|Client detail ready)$/.test(msg)) return line;
   const event = msg.match(EVENT)?.[1];
+  if (event === 'SMS_LINE_INVENTORY') return parseLineInventory(msg) ? line : '[REDACTED]';
+  if (event === 'PAGE_STRUCTURE') return parsePageStructure(msg) ? line : '[REDACTED]';
+  if (msg === '[DNC_ACTIVITY_SAVED] Full account DNC successfully logged.' ||
+      msg === '[DNC_SAVE_UNVERIFIED] Check Statflo before retrying.' ||
+      /^\[DNC_NOT_LOGGED\] step=(?:identity|blocked|open|interaction|outcome|channel|note|save)$/.test(msg)) return line;
   if (event === 'RUN_DIAGNOSTICS' || event === 'RUN_EVIDENCE') {
     const clean = cleanHeader(event, msg.slice(event.length + 3));
     return clean ? prefix + '[' + event + '] ' + clean : '[REDACTED]';
@@ -188,6 +293,8 @@ function redactDiagnosticField(key, value) {
 }
 
 module.exports = {
+  PAGE_CHECKS, PAGE_POINTS, PAGE_LIMIT, validPageSample, parsePageStructure, cleanPageStructure, packPageStructure,
+  INVENTORY_LIMIT, parseLineInventory, cleanLineInventory,
   isPrivateDiagnostic, redactDiagnosticLine, redactDiagnosticText, redactDiagnosticField,
   isEvidenceCode: code => COUNTERS.has(code),
   isStopReason: value => typeof value === 'string' && STOP.test(value),

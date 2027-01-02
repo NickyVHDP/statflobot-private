@@ -6,6 +6,12 @@ export function ownerSkipGuidance(run) {
       return 'Delivery is uncertain. Ask the user to check the conversation before any retry to avoid sending twice.';
     case 'unverified_dnc':
       return 'Unavailable SMS controls do not establish an opt-out. Check which lines are accessible in Statflo.';
+    case 'dnc_saved':
+      return 'Statflo confirmed the full account DNC activity. No further action is needed.';
+    case 'dnc_save_unverified':
+      return 'The DNC save may have gone through. Do not retry the save. Check the account’s activity history in Statflo.';
+    case 'dnc_not_logged':
+      return 'StatfloBot stopped before submitting the DNC activity. Review the account and the recorded form checks in Statflo.';
     case 'unclear_skip':
       return run.skip_reasons?.SKIPPED_HOLD_UNVERIFIED
         ? 'Statflo showed Hold On. This alone does not establish a recent message or opt-out. Compare the user’s observation with the page checks.'
@@ -26,6 +32,10 @@ export function ownerSkipGuidance(run) {
       return 'Restrictions differed across the checked lines. Respect each line’s own restrictions. This is not a failed send.';
     case 'dnc':
       return 'All checked lines on the skipped contacts showed an opt-out. No account-wide save was verified.';
+    case 'all_lines_sms_dnc':
+      return 'The line count matched and every line had an SMS-specific DNC label and a disabled SMS button. No activity was added.';
+    case 'all_sms_disabled':
+      return 'Every listed SMS button stayed disabled. Treat those lines as blocked for texting. This does not confirm an opt-out from calls or a saved activity.';
     default:
       return 'The recorded reasons do not fully explain these skips. Ask what the user saw; a missing control alone does not prove a waiting period.';
   }

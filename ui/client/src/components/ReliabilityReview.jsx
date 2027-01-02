@@ -22,6 +22,31 @@ function SkipObservation({ feedback }) {
   );
 }
 
+// Group only the selected run's fixed "Control: state" labels. Keep the
+// original ordered labels in the export and avoid duplicating every check
+// across the entire run history. Older label formats can render as-is.
+function PageCheckGroups({ label }) {
+  if (typeof label !== 'string') return null;
+  const groups = new Map();
+  for (const check of label.split(' · ')) {
+    const separator = check.lastIndexOf(': ');
+    if (separator < 1) return label;
+    const state = check.slice(separator + 2);
+    if (!groups.has(state)) groups.set(state, []);
+    groups.get(state).push(check.slice(0, separator));
+  }
+  return (
+    <dl className="mt-1 space-y-1">
+      {[...groups].map(([state, controls]) => (
+        <div key={state} className="flex gap-2">
+          <dt className="w-24 shrink-0 font-medium text-slate-400">{state.charAt(0).toUpperCase() + state.slice(1)}</dt>
+          <dd className="min-w-0 break-words">{controls.join(' · ')}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 function DiagnosticChecks({ run }) {
   if (!run.evidence && !run.positions && !run.diagnostics?.length && !run.raw_log_sanitized && !run.reportableFailure && !run.lineReview) return null;
   return (
@@ -44,7 +69,19 @@ function DiagnosticChecks({ run }) {
           {run.positions.omitted > 0 && <p>Another {run.positions.omitted} positions are outside the saved trace.</p>}
         </details>
       )}
-      {run.evidence && (
+      {!!run.evidence?.inventory?.rows?.length && (
+        <details>
+          <summary className="cursor-pointer text-white">Account line checks</summary>
+          <p className="my-1 text-slate-400">These are SMS observations, not save confirmations. Check client outcomes for any account changes.</p>
+          <ul className="space-y-1">
+            {run.evidence.inventory.rows.map(({ client, label }) => (
+              <li key={client}><span className="text-slate-400">Client {client} — </span>{label}</li>
+            ))}
+          </ul>
+          {run.evidence.inventory.omitted > 0 && <p>{run.evidence.inventory.omitted} other line checks omitted.</p>}
+        </details>
+      )}
+      {run.evidence && (!!run.evidence.rows.length || run.evidence.stop !== 'none') && (
         <details>
           <summary className="cursor-pointer text-white">Run sequence{run.evidence.stop !== 'none' && ' · ' + run.evidence.stop.replaceAll('-', ' ')}</summary>
           <p className="my-1 text-slate-400">SMS checks are attempts, not verified distinct numbers. Acceptance does not confirm delivery.</p>
@@ -56,6 +93,29 @@ function DiagnosticChecks({ run }) {
               </li>
             ))}
           </ol>
+        </details>
+      )}
+      {!!run.evidence?.structure?.rows?.length && (
+        <details>
+          <summary className="cursor-pointer text-white">Page structure</summary>
+          <p className="my-1 text-slate-400">These checks don’t prove the cause. Matches can be in other panels. “Present” doesn’t confirm visibility. “Not found” means no known match. Frame contents aren’t inspected.</p>
+          {run.evidence.structure.rows.some(row => row.comparison) && (
+            <p className="mb-1 text-slate-400">Comparisons use other loaded live runs with this check, app version, platform and attempt list. A repeated pattern can include a successful recovery.</p>
+          )}
+          <ol className="divide-y divide-slate-800 leading-relaxed">
+            {run.evidence.structure.rows.map(({ client, attempt, stage, checkpoint, condition, label, comparison }, i) => (
+              <li key={i} className="py-2">
+                <div className="font-medium text-white">
+                  {client ? 'Client ' + client : 'Run'}{attempt ? ' · SMS check ' + attempt : ''} · {stage}
+                </div>
+                {condition && <p>{condition}</p>}
+                {checkpoint && <div className="text-slate-400">Bot check: <code className="break-all text-slate-200">{checkpoint}</code></div>}
+                {comparison && <div className="text-indigo-300">Same pattern in {comparison.same} of {comparison.other} other comparable {comparison.other === 1 ? 'run' : 'runs'}</div>}
+                <PageCheckGroups label={label} />
+              </li>
+            ))}
+          </ol>
+          {run.evidence.structure.omitted > 0 && <p className="mt-1 text-slate-400">Other checks omitted: {run.evidence.structure.omitted}</p>}
         </details>
       )}
       {!!run.diagnostics?.length && (
@@ -226,6 +286,21 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0 }) {
                   </div>
                 </div>
               </div>
+              {health.cleanLiveRuns && (
+                <div className="mt-3 pt-3 border-t border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-300">Clean live runs · v{health.publicAppVersion} · 7 days</span>
+                    <span className="text-white tabular-nums">
+                      {health.cleanLiveRuns.clean} of {health.cleanLiveRuns.total} · {health.cleanLiveRuns.percent}%
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Completed without errors or unresolved checks. Confirmed opt-outs and cooldowns are normal.
+                    Excludes manual stops and empty lists. Not a delivery rate.
+                    {health.truncated && ' Only loaded runs are counted.'}
+                  </p>
+                </div>
+              )}
               {health.latestVersions.length > 0 && (
                 <div className="mt-3 pt-3" style={{ borderTop: '1px solid #1a1a27' }}>
                   <div className="text-[11px] mb-1.5" style={{ color: '#64748b' }}>

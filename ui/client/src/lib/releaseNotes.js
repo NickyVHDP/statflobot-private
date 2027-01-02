@@ -2,6 +2,12 @@
 // build can explain its own changes, even before the network is available.
 // Add an entry only when a release changes something a customer can see or use.
 export const RELEASE_NOTES = {
+  '1.5.93': {
+    customerFacing: true,
+    title: 'More precise run diagnostics',
+    intro: 'If a step fails, StatfloBot can now report whether a control was missing, hidden or blocked. These checks are included in automatic run history to help us make targeted fixes. They don’t capture customer details, messages or screenshots. Sending a support report is still optional.',
+    changes: [],
+  },
   '1.5.92': {
     customerFacing: true,
     title: 'Better diagnostics for more reliable runs',

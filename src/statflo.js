@@ -28,6 +28,14 @@ function observe(key) {
   logger.info('[CONTROL_OBSERVATION] ' + key);
 }
 
+// Only after a failed check, outside polling/dispatch. The result must never
+// authorize a click, a retry, a DNC action, or a change to a recorded outcome.
+async function recordPageStructure(page, checkpoint) {
+  try {
+    await require('./page-structure').recordStructure(page, checkpoint, logger, config.accountsUrl);
+  } catch { /* diagnostics unavailable: preserve the original control flow */ }
+}
+
 // ─── Safe JSON serialiser ────────────────────────────────────────────────────
 // Prevents "Converting circular structure to JSON" crashes when logging
 // objects that unexpectedly carry Playwright internal references.
@@ -281,6 +289,7 @@ async function waitForClientListReady(page, mode, listName = '1st Attempt', time
     lastReason = 'unstable';
     observe('list_unstable');
   }
+  if (timeout > 1800) await recordPageStructure(page, 'waitForClientListReady');
   return { state: 'unknown', reason: lastReason };
 }
 
@@ -530,6 +539,7 @@ async function selectStatusWhenReady(page, statusValue, timeout) {
   if (state !== 'ready') {
     await waitForSessionTransition(page);
     logger.warn('[STATUS_FILTER_NOT_READY] ' + state);
+    await recordPageStructure(page, 'selectStatusWhenReady');
     throw new Error('Status filter not ready: ' + state);
   }
   await page.selectOption(SELECTORS.statusDropdown, { value: statusValue });
@@ -613,6 +623,7 @@ async function clickNextActionApply(page, label) {
     await page.waitForTimeout(150);
   } while (Date.now() < until);
   observe('list_' + result.reason);
+  await recordPageStructure(page, 'clickNextActionApply');
   throw listVerificationError(result.reason);
 }
 /**
@@ -797,6 +808,7 @@ async function navigateToSmartList(page, listName) {
       }, { label, selectors: SELECTORS });
       if (!chosen) {
         observe('list_filter_unverified');
+        await recordPageStructure(page, 'navigateToSmartList');
         throw listVerificationError('filter_unverified');
       }
       logger.info(`Selected "${label}" in Next Action filter`);
@@ -812,6 +824,7 @@ async function navigateToSmartList(page, listName) {
     if (navMode !== 'nextActionFilter' || err.runReason || page.isClosed()) throw err;
     await waitForSessionTransition(page);
     observe('list_unreadable');
+    await recordPageStructure(page, 'navigateToSmartList');
     throw listVerificationError('unreadable');
   });
 
@@ -879,40 +892,161 @@ async function waitForStatusListReady(page, listName, timeoutMs = config.default
     previous = state;
     await page.waitForTimeout(200);
   } while (Date.now() < deadline);
+  if (timeoutMs > 800) await recordPageStructure(page, 'waitForStatusListReady');
   throw new Error('First Attempt list could not be verified after recovery');
 }
 
 // ─── Line / SMS inspection ───────────────────────────────────────────────────
 
+// Serialized into the page. Match the actual controls from this scan, rather
+// than searching the account body (which can contain other accounts or notes).
+// A number of buttons is never itself evidence of an account's line total.
+function readLineScope({ selector, tokens }, recheck = false) {
+  const controls = Array.from(document.querySelectorAll(selector));
+  const bindings = document[Symbol.for('statflobot.sms-lines')];
+  if (!controls.length || controls.length !== tokens.length ||
+      controls.some((el, i) => bindings?.get(el)?.token !== tokens[i])) return null;
+  const visible = el => el.getClientRects().length > 0 &&
+    !el.closest('[hidden], [aria-hidden="true"]') && getComputedStyle(el).visibility === 'visible' &&
+    el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false;
+  const root = controls[0].closest('[data-account-id], [data-contact-id]') ||
+    controls[0].closest('main, [role="main"], section');
+  if (!root || !controls.every(el => root.contains(el))) return null;
+  const busy = document.readyState === 'loading' || !!root.closest('[aria-busy="true"]') ||
+    Array.from(root.querySelectorAll('[aria-busy="true"], [role="progressbar"], [data-testid*="loading"]')).some(visible);
+  const totals = new Set();
+  // Recognize only explicit line counts, e.g. "4 lines", "Lines (4)",
+  // "Phone lines: 4". Do not collect text, identifiers or attributes.
+  for (const el of root.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"],legend,caption,[data-line-count],.line-count')) {
+    if (!visible(el) || el.closest('nav, aside, [role="log"], [role="menu"], [contenteditable], [data-testid="message-bubble"]')) continue;
+    const scope = el.closest('section, fieldset, table, [role="region"], [data-account-id], [data-contact-id]');
+    if (scope && !controls.every(btn => scope.contains(btn))) continue;
+    const label = (el.innerText || '').trim().replace(/\s+/g, ' ');
+    const count = label.match(/^([1-9]\d{0,2}) (?:phone )?lines?$/i) ||
+      label.match(/^(?:phone )?lines?\s*:?\s*\(([1-9]\d{0,2})\)$/i) ||
+      label.match(/^(?:phone )?lines?\s*:\s*([1-9]\d{0,2})$/i);
+    if (count) totals.add(Number(count[1]));
+  }
+  const extraRow = Array.from(root.querySelectorAll('[data-phone-row], [data-testid="phone-row"], .phone-row, .phone-number-row, a[href^="tel:"]'))
+    .some(el => visible(el) && !controls.some(btn => bindings.get(btn)?.row?.contains(el)));
+  const rows = controls.map(btn => bindings.get(btn).row);
+  // Retain only on the original node in the page. Recheck the same scope
+  // synchronously with the final button click, not via a second bridge call.
+  // A total on a nested contact is not the total on the parent account.
+  const accountScope = root.matches('[data-account-id]') &&
+    !root.querySelector('[data-account-id],[data-contact-id]') &&
+    !root.parentElement?.closest('[data-account-id]');
+  if (accountScope && !recheck && controls.every(btn => bindings.get(btn).checkOptOut)) {
+    bindings.get(controls[0]).checkScope = () => readLineScope({ selector, tokens }, true);
+  }
+  return { reported: totals.size === 1 ? [...totals][0] : 0, busy, accountScope,
+    conflict: totals.size > 1 || extraRow || rows.some(row => !row || !visible(row)) ||
+      new Set(rows).size !== controls.length };
+}
+
+// Observation only. A potentially clickable row still has to pass every
+// existing click, recipient, messaging and duplicate check before Send.
+async function profileLineInventory(page, snapshots, enabled, context) {
+  const rows = snapshots.filter(s => s.state !== 'hidden' && s.state !== 'detached');
+  const counts = {
+    observed: rows.length, reported: 0,
+    dnc: rows.filter(s => s.markedDnc).length, candidates: enabled.length,
+    // Count a disabled SMS control, never a covered button, a disabled
+    // parent during loading, or the state of the neighboring call button.
+    disabled: rows.filter(s => !s.markedDnc && s.smsDisabled).length,
+    callOnly: rows.filter(s => s.channel === 'call').length,
+    unspecified: rows.filter(s => s.channel === 'unspecified').length,
+  };
+  if (!rows.length || snapshots.length > 999) return { ...counts, coverage: 'unknown' };
+  let scope;
+  try {
+    scope = await page.evaluate(readLineScope, {
+      selector: SELECTORS.smsButton, tokens: snapshots.map(s => s.token),
+    });
+  } catch { /* An unavailable heading cannot break the existing line walk. */ }
+  counts.reported = scope?.reported || 0;
+  const unique = rows.every(s => s.key && s.singleRow) && new Set(rows.map(s => s.key)).size === rows.length;
+  const bound = unique && bindSmsProfile(rows, context.intent, context.cardTarget);
+  let coverage = 'unknown';
+  if (scope?.busy || rows.some(s => s.state === 'unsettled')) coverage = 'loading';
+  else if (counts.reported > rows.length) coverage = 'partial';
+  else if (!bound || !scope || scope.conflict || rows.length !== snapshots.length ||
+      (counts.reported && counts.reported < rows.length) || rows.some(s => s.markedDnc && !s.smsDisabled))
+    coverage = 'ambiguous';
+  else if (counts.reported === rows.length) coverage = 'complete';
+  return { ...counts, coverage, accountScope: scope?.accountScope === true };
+}
+
+// A summary or a replayed log is never a write capability. Keep the ephemeral
+// bindings out of telemetry, serialized run state and customer-facing logs.
+const dncProofs = new WeakMap();
+const dncAttempts = new WeakMap();
+
 // Recheck one time if the profile arrives before its controls become usable.
 // Do not delay a normal, already actionable account.
-async function scanSmsControls(page, timeout) {
+async function scanSmsControls(page, timeout, context) {
+  let prior;
   for (let pass = 0; pass < 2; pass++) {
     await page.waitForSelector(SELECTORS.smsButton, { state: 'attached', timeout }).catch(() => {});
     const all = await page.$$(SELECTORS.smsButton);
-    const enabled = [];
+    const snapshots = [];
     const states = new Set();
     for (const btn of all) {
-      const { state } = await captureSmsControl(btn, page);
-      // A scroll or a short transition can make these actionable. They still
-      // have to pass the final hit test; scanning alone never authorizes a click.
-      if (['ready', 'covered', 'offscreen', 'unsettled'].includes(state)) enabled.push(btn);
+      const snapshot = await captureSmsControl(btn, page);
+      snapshots.push(snapshot);
+      const { state } = snapshot;
       if (!['covered', 'offscreen', 'unsettled'].includes(state)) states.add(state);
     }
+    const restricted = new Set(snapshots.filter(s => s.markedDnc && s.key).map(s => s.key));
+    const enabled = all.filter((btn, index) => {
+      // A scroll or a short transition can make these actionable. They still
+      // have to pass the final hit test; scanning alone never authorizes a click.
+      const { state, key } = snapshots[index];
+      return !restricted.has(key) && ['ready', 'covered', 'offscreen', 'unsettled'].includes(state);
+    });
     if (!all.length) states.add('missing');
     for (const state of states) observe('sms_' + state);
+    const inventory = context && await profileLineInventory(page, snapshots, enabled, context);
     if (enabled.length || pass || (!all.length && timeout === 8000)) {
       if (pass && enabled.length) observe('sms_recovered');
       logger.info(`[SMS_LINE_SCAN_RESULT] total=${all.length} enabled=${enabled.length}`);
-      return { total: all.length, enabled };
+      if (inventory) {
+        // Never promote a single transient all-gray view to an account verdict.
+        if (inventory.coverage === 'complete' && inventory.dnc + inventory.disabled === inventory.observed &&
+            (!prior || prior.inventory.coverage !== 'complete' || prior.rows.length !== snapshots.length ||
+              !snapshots.every(s => prior.rows.some(p => p.key === s.key && p.smsDisabled &&
+                p.channel === s.channel && sameSmsProfile(p.profile, s.profile))))) {
+          inventory.coverage = 'ambiguous';
+        }
+        const { observed, reported, dnc, candidates, disabled, callOnly, unspecified, coverage } = inventory;
+        if (pass && coverage === 'complete' && observed && dnc === observed && !candidates &&
+            inventory.accountScope && prior.inventory.accountScope &&
+            [...prior.rows, ...snapshots].every(s => s.smsDisabled && s.explicitStatus && !s.alreadySuppressed)) {
+          const { profile } = snapshots[0];
+          const account = profile.account;
+          // Require an independent pre-navigation target, not a URL read
+          // after loading a possibly stale profile. Never infer it from a name.
+          if (account && sameSmsContact(context.intent, profile) &&
+              (context.intent?.account || smsRouteAccount(context.intent?.url)) === account &&
+              (!context.cardTarget || sameSmsContact(context.cardTarget, profile))) {
+            dncProofs.set(inventory, { account, tokens: snapshots.map(s => s.token) });
+          }
+        }
+        logger.info(`[SMS_LINE_INVENTORY] observed=${observed} reported=${reported} dnc=${dnc} candidates=${candidates} disabled=${disabled} callOnly=${callOnly} unspecified=${unspecified} coverage=${coverage}`);
+      }
+      if (context && !enabled.length && (!all.length || inventory?.coverage !== 'complete')) {
+        await recordPageStructure(page, 'scanSmsControls');
+      }
+      return { total: all.length, enabled, inventory };
     }
+    prior = { rows: snapshots, inventory };
     await page.waitForTimeout(1000);
   }
 }
 
-async function inspectLines(page) {
-  const { total, enabled } = await scanSmsControls(page, 8000);
-  if (total) return { hasActiveSms: enabled.length > 0, profileReady: true };
+async function inspectLines(page, intent) {
+  const { total, enabled, inventory } = await scanSmsControls(page, 8000, { intent });
+  if (total) return { hasActiveSms: enabled.length > 0, profileReady: true, inventory };
 
   // Distinguish missing account content from a rendered profile without SMS.
   let profileReady = false;
@@ -949,7 +1083,8 @@ function inspectSms(el, request = {}) {
   if (!el || el.isConnected === false) return { state: 'detached' };
   const doc = el.ownerDocument;
   const attr = name => el.getAttribute?.(name);
-  let row = el.closest('li, tr, [role="row"], [role="listitem"], [data-phone-row], .phone-row, .phone-number-row');
+  const rowSelector = 'li, tr, [role="row"], [role="listitem"], [data-phone-row], [data-testid="phone-row"], .phone-row, .phone-number-row';
+  let row = el.closest(rowSelector);
   // Some profiles use plain div wrappers. Accept a local tel: link or an
   // explicitly labelled number only inside a single-action container.
   let parent = el.parentElement;
@@ -970,7 +1105,11 @@ function inspectSms(el, request = {}) {
   ];
   // Never borrow another row's number or treat a test id, account id, extension
   // or the last ten digits of a concatenation as a unique phone number.
-  if (row && !(row.querySelectorAll?.(request.selector)?.length > 1)) {
+  const actionsInRow = row?.querySelectorAll?.(request.selector)?.length;
+  const singleRow = actionsInRow === 1;
+  // Keep the existing identity fallback for handles with row text only.
+  // A DNC badge, unlike a number, needs a verified one-action row.
+  if (row && !(actionsInRow > 1)) {
     evidence.push(row.innerText ?? row.textContent);
     for (const a of row.querySelectorAll?.('a[href^="tel:"]') || []) evidence.push(a.getAttribute('href'));
     for (const label of row.querySelectorAll?.('[data-phone-number]') || []) evidence.push(label.getAttribute('data-phone-number'));
@@ -985,7 +1124,44 @@ function inspectSms(el, request = {}) {
   }
   const [number] = numbers;
   const key = numbers.size === 1 && number !== 'conflict' ? 'tel:' + number : null;
-  const signature = JSON.stringify([profile, evidence, attr('data-testid'), attr('data-line-id')]);
+  // A gray button, red color, activity history or a "DNC" menu action is
+  // not an opt-out. Only a visible, standalone status on this row counts.
+  // Re-evaluate before dispatch, including changes to CSS-only visibility.
+  // DNC by phone does not determine SMS eligibility. Do not infer a channel
+  // from proximity to an icon; a plain DNC badge is diagnostic context only.
+  const channelOf = text => {
+    const value = (text || '').trim().toLowerCase().replace(/[:()–—-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (/^(?:do not text|do not send (?:texts|sms|text messages)|(?:sms|texts?|text messaging) (?:dnc|opted out|do not contact)|(?:dnc|do not contact|opted out of) (?:via |by )?(?:sms|texts?|text messaging)|(?:dnc|do not contact) all channels)$/.test(value)) return 'sms';
+    if (/^(?:do not call|(?:phone|calls?|voice) (?:dnc|opted out)|(?:dnc|do not contact) (?:via |by )?(?:phone|calls?|voice))$/.test(value)) return 'call';
+    return /^(?:dnc|do not contact)$/.test(value) ? 'unspecified' : '';
+  };
+  let channel = '', alreadySuppressed = false, explicitStatus = false;
+  if (singleRow) for (const label of row.querySelectorAll(
+    'span, small, strong, b, div, td, [role="status"], .badge, .label'
+  )) {
+    if (!channelOf(label.textContent) ||
+        label.closest('button, a, select, label, [role="button"], [role="menu"], [role="menuitem"], [role="log"], [contenteditable], [data-testid="message-bubble"], [hidden], [aria-hidden="true"]') ||
+        label.querySelector('button, a, select, input, [role="button"], [role="menuitem"]') ||
+        (label.closest(rowSelector) || row) !== row) continue;
+    const css = doc.defaultView.getComputedStyle(label);
+    if (!label.getClientRects().length || css.visibility !== 'visible' || css.opacity === '0' ||
+        label.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue;
+    const kind = channelOf(label.innerText);
+    if (kind === 'sms') {
+      channel = kind;
+      if (/\ball[\s:()–—-]+channels\b/i.test(label.innerText)) alreadySuppressed = true;
+      // Conservative send blocking is broader than evidence for a write.
+      // Ignore a fragment of free text such as "Not <span>SMS DNC</span>".
+      if (label.matches('[role="status"],.badge,.label') &&
+          !label.closest('aside, [role="note"], .note, .notes, del, s, [data-testid*="note"]') &&
+          !Array.from(label.parentNode.childNodes).some(n =>
+            n.nodeType === 3 && /\b(?:not|no|formerly|previously|removed|cleared|inactive)\b/i.test(n.textContent))) {
+        explicitStatus = true;
+      }
+    } else if (channel !== 'sms' && (kind === 'call' || !channel)) channel = kind;
+  }
+  const markedDnc = channel === 'sms';
+  const signature = JSON.stringify([profile, evidence, attr('data-testid'), attr('data-line-id'), markedDnc]);
   const bindings = Symbol.for('statflobot.sms-lines');
   if (doc) doc[bindings] ??= new WeakMap();
   if (request.bind) {
@@ -996,7 +1172,7 @@ function inspectSms(el, request = {}) {
         binding.signature !== signature || binding.dispatched) return { state: 'identity_changed' };
   }
 
-  const snapshot = { profile, key };
+  const snapshot = { profile, key, markedDnc, alreadySuppressed, explicitStatus, channel, singleRow: !!singleRow };
   if (!el.getBoundingClientRect || !doc) return { ...snapshot, state: 'detached' };
   const view = doc.defaultView;
   const style = view.getComputedStyle(el);
@@ -1005,9 +1181,19 @@ function inspectSms(el, request = {}) {
       style.opacity === '0' || el.closest('[hidden], [aria-hidden="true"]') ||
       el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false)
     return { ...snapshot, state: 'hidden' };
-  if (el.disabled || el.readOnly || el.matches(':disabled, .disabled') ||
+  if (el.disabled || el.matches('.disabled, [aria-disabled="true"]')) {
+    if (request.bind && markedDnc && explicitStatus && singleRow && key && !alreadySuppressed) {
+      doc[bindings].get(el).checkOptOut = () => {
+        const now = inspectSms(el, { selector: request.selector, token: request.bind });
+        return now.smsDisabled && now.explicitStatus && !now.alreadySuppressed && now.key === key;
+      };
+    }
+    return { ...snapshot, state: 'disabled', smsDisabled: true };
+  }
+  if (el.readOnly || el.matches(':disabled') ||
       el.closest('[inert], [aria-disabled="true"]') || style.pointerEvents === 'none')
     return { ...snapshot, state: 'disabled' };
+  if (markedDnc) return { ...snapshot, state: 'dnc' };
   const x = rect.left + rect.width / 2;
   const y = rect.top + rect.height / 2;
   let state = 'ready';
@@ -1096,6 +1282,7 @@ async function openSmsControl(page, handle, requireFreshComposer = false) {
   }
   if (state === 'ready') state = 'unsettled';
   if (!seen.has(state)) observe('sms_' + state);
+  if (state !== 'blocked' && state !== 'identity_changed') await recordPageStructure(page, 'openSmsControl');
   throw new Error('SMS control unavailable: ' + state);
 }
 
@@ -1165,6 +1352,11 @@ const SKIP_REASONS = {
   RECENTLY_MESSAGED_SINGLE_LINE:      'SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE',
   ALL_LINES_RECENTLY_MESSAGED:        'SKIPPED_ALL_LINES_RECENTLY_MESSAGED',
   ALL_LINES_DNC:                      'SKIPPED_ALL_LINES_DNC',
+  ALL_LINES_SMS_DNC:                  'SKIPPED_ALL_LINES_SMS_DNC',
+  ALL_SMS_DISABLED:                   'SKIPPED_ALL_SMS_DISABLED',
+  DNC_SAVED:                          'SKIPPED_DNC_SAVED',
+  DNC_NOT_LOGGED:                     'SKIPPED_DNC_NOT_LOGGED',
+  DNC_SAVE_UNVERIFIED:                'SKIPPED_DNC_SAVE_UNVERIFIED',
   MIXED_LINE_BLOCKS:                  'SKIPPED_MIXED_LINE_BLOCKS',
   DNC_UNVERIFIED:                     'SKIPPED_DNC_UNVERIFIED',
   SEND_STATE_UNCERTAIN:               'SKIPPED_SEND_STATE_UNCERTAIN',
@@ -1180,10 +1372,56 @@ function matchingMessageSkip() {
   return { result: 'skipped', reason: SKIP_REASONS.MATCHING_MESSAGE };
 }
 
-// The current adapter cannot prove account-wide opt-outs from SMS controls.
-function unverifiedLinesSkip() {
+// Both checks must cover the same complete profile. Disabled SMS is a
+// line-level block, not evidence of a call opt-out or a successful save.
+function noUsableLinesSkip(inventory) {
+  if (inventory?.coverage === 'complete' && inventory.observed > 0 &&
+      inventory.reported === inventory.observed && inventory.dnc + inventory.disabled === inventory.observed) {
+    const reason = inventory.disabled ? SKIP_REASONS.ALL_SMS_DISABLED : SKIP_REASONS.ALL_LINES_SMS_DNC;
+    logger.info(`[SMS_ALL_DISABLED] lines=${inventory.observed} reason=${reason} dncLogged=false`);
+    return { result: 'skipped', reason };
+  }
   logger.warn('[DNC_WITHHELD_UNVERIFIED] No usable SMS controls; cannot verify every line opted out');
   return { result: 'skipped', reason: SKIP_REASONS.DNC_UNVERIFIED };
+}
+
+// Only an initial, fully bound profile can enter this path. Never reach it
+// from a line walk, composer failure after typing, or an uncertain send.
+async function finishDisabledProfile(page, inventory, runConfig) {
+  if (runConfig?.mode !== 'live' || runConfig.logAllChannelsDnc !== true ||
+      inventory?.coverage !== 'complete' || !inventory.observed ||
+      inventory.dnc !== inventory.reported || inventory.dnc !== inventory.observed ||
+      inventory.candidates || inventory.disabled) return noUsableLinesSkip(inventory);
+
+  const proof = dncProofs.get(inventory);
+  const attempts = dncAttempts.get(runConfig) || new Set();
+  let state = 'identity';
+  if (proof && !attempts.has(proof.account)) {
+    dncProofs.delete(inventory);
+    attempts.add(proof.account);
+    dncAttempts.set(runConfig, attempts);
+    state = 'blocked';
+    if (await smsNoticeKind(page, 'unreadable') === '') {
+      const { submitActivity } = require('./dnc-activity');
+      state = await submitActivity(page, SELECTORS, proof);
+    }
+  }
+  if (state === 'saved') {
+    observe('dnc_saved');
+    logger.success('[DNC_ACTIVITY_SAVED] Full account DNC successfully logged.');
+    return { result: 'dnc', reason: SKIP_REASONS.DNC_SAVED };
+  }
+  if (state === 'unknown') {
+    observe('dnc_save_unknown');
+    logger.warn('[DNC_SAVE_UNVERIFIED] Check Statflo before retrying.');
+    return { result: 'skipped', reason: SKIP_REASONS.DNC_SAVE_UNVERIFIED };
+  }
+  observe(state === 'identity' ? 'dnc_identity_changed' :
+    state === 'blocked' ? 'dnc_guard_blocked' : 'dnc_form_unavailable');
+  observe('dnc_not_logged');
+  logger.warn('[DNC_NOT_LOGGED] step=' + state);
+  if (state !== 'identity' && state !== 'blocked') await recordPageStructure(page, 'finishDisabledProfile');
+  return { result: 'skipped', reason: SKIP_REASONS.DNC_NOT_LOGGED };
 }
 
 /**
@@ -1268,15 +1506,16 @@ const COMPOSER_SELECTORS = [
 
 async function probeComposer(page, selectors = COMPOSER_SELECTORS) {
   let state = 'missing';
+  let unreadable = false;
   for (const selector of selectors) {
-    const handles = await page.$$(selector).catch(() => []);
+    const handles = await page.$$(selector).catch(() => { unreadable = true; return []; });
     for (const handle of handles) {
       const result = await readState(handle, 'composer');
       if (result === 'ready') return { handle, selector, state: result };
       if (result === 'disabled' || state === 'missing') state = result;
     }
   }
-  return { state };
+  return { state, unreadable };
 }
 
 // Bind the new conversation to the selected line wherever Statflo exposes
@@ -1321,8 +1560,8 @@ async function verifySmsReply(page, element, target) {
 
 // Notices are an explicit stop signal, not a successful composer open. Do not
 // classify historic message text, labels on other SMS rows or the account body.
-async function smsNoticeKind(page) {
-  return page.evaluate(inspectSend, 'notice').catch(() => '');
+async function smsNoticeKind(page, fallback = '') {
+  return page.evaluate(inspectSend, 'notice').catch(() => fallback);
 }
 
 async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000, target) {
@@ -1384,6 +1623,7 @@ async function waitForComposerAfterSmsLineClick(page, timeoutMs = 13000, target)
   observe('composer_timeout');
   observe('sms_no_composer');
   logger.warn('[SMS_LINE_COMPOSER_TIMEOUT] dispatched without a composer or restriction');
+  await recordPageStructure(page, 'waitForComposerAfterSmsLineClick');
   return { found: false, reason: 'timeout', blockedByRecentContact: false, blockKind: 'none' };
 }
 
@@ -1632,6 +1872,7 @@ async function waitForFirstAttemptMessageUiReady(page) {
 
   // Hard timeout
   observe('composer_timeout');
+  await recordPageStructure(page, 'waitForFirstAttemptMessageUiReady');
   const totalMs = STAGE_A_MS + STAGE_B_MS + STAGE_C_MS;
   throw new Error(
     `1st Attempt message UI did not load after ${totalMs} ms — ` +
@@ -1842,6 +2083,7 @@ async function runTopPremadeFlow(page) {
   }
 
   logger.warn('[PREMADE_FLOW_FAILED] premade content never inserted and Send never enabled after all retry strategies');
+  await recordPageStructure(page, 'runTopPremadeFlow');
   return false;
 }
 
@@ -1939,6 +2181,7 @@ async function completeChatStarter(page, chatStarter, scope) {
 
   // ── Path D: all paths exhausted ───────────────────────────────────────────
   logger.warn('Bottom Chat Starter: all paths exhausted — Send never became enabled');
+  await recordPageStructure(page, 'completeChatStarter');
   return false;
 }
 
@@ -1985,6 +2228,7 @@ async function sendFirstContactPremadeInEveryoneMode(page, clientNum, lineDispla
 
   const sendReady = await pollSendEnabled(page, 5000, 150, premadeTarget);
   if (!sendReady) {
+    await recordPageStructure(page, 'sendFirstContactPremadeInEveryoneMode');
     logger.warn(`[EVERYONE_FIRST_CONTACT_SEND_FAILED] client=${clientNum} line=${lineDisplay} reason=send-not-enabled`);
     return false;
   }
@@ -2306,6 +2550,7 @@ async function clickSend(page, expectedText, premadeTarget, destination) {
   } while (Date.now() < deadline);
   observe('send_' + state);
   observe('send_lookup_timeout');
+  await recordPageStructure(page, 'clickSend');
   throw new Error('[SEND_BUTTON_NOT_FOUND] No unique, visible and enabled Send button');
 }
 
@@ -3119,12 +3364,13 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
  * Tries direct composer first, then sends to ALL SMS lines via View Account.
  * Returns 'messaged' if any send succeeded, 'skipped' otherwise.
  */
-async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, delayProfile, listName, cardTarget) {
+async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, delayProfile, listName, cardTarget, runConfig) {
   logger.info(`[EVERYONE_MODE_ON] mode=next client=${clientNum}`);
   logger.info(`[EVERYONE_NEXTACTION_START] client=${clientNum} list="${listName}"`);
 
   let anySent             = false;
   let primaryHandled = false;
+  let directMissing = false;
   const primary = { cardTarget };
   let directCooldown = false;
   const directSkip = () => directCooldown
@@ -3134,6 +3380,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
   let cooldownBlockedCount = 0;    // lines skipped due to recent-contact cooldown
   let dncBlockedCount      = 0;    // lines skipped because that line is truly DNC
   let detectedLines = 0;
+  let inventory;
   let profileOpened = false;
   let missingComposerCount = 0;
   let timeoutCount = 0;
@@ -3151,6 +3398,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       anySent = true;
     }
   } catch (directErr) {
+    directMissing = directErr.isDncFallback && directErr.directMissing === true;
     if (directErr.isUncertainSend || directErr.isDraftChanged) throw directErr;
     if (directErr.kind === 'dnc' && directErr.isLineRestriction) return { result: 'skipped', reason: directErr.message };
     if (directErr.isRecentMessage) {
@@ -3184,7 +3432,13 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
     // the line up by key means the right number is always clicked, and a line
     // that vanished is reported as skipped instead of silently shifting a
     // different number into its slot.
-    let enabledLines   = await keySmsLineHandles(await querySmsLinesGlobally(page));
+    const scan = await scanSmsControls(page, 4000, { intent: accountIntent, cardTarget });
+    inventory = scan.inventory;
+    if (!scan.enabled.length && !primaryHandled && !anySent && directMissing &&
+        cardTarget?.account && runConfig?.logAllChannelsDnc === true) {
+      return finishDisabledProfile(page, inventory, runConfig);
+    }
+    let enabledLines = await keySmsLineHandles(scan.enabled);
     const smsBinding = bindSmsProfile(enabledLines, accountIntent, cardTarget);
     if (enabledLines.length && !smsBinding) {
       return anySent ? 'messaged' : { result: 'skipped', reason: SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
@@ -3353,6 +3607,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         if (!cooldown.blocked) {
           unclearSendCount++;
           observe('line_uncertain');
+          await recordPageStructure(page, 'runNextActionEveryoneMode');
         }
         const reason = cooldown.blocked ? cooldown.kind : 'disabled';
         logger.warn(`[SMS_LINE_ATTEMPT_RESULT] line=${lineIdx + 1} result=${reason} mode=everyone`);
@@ -3409,7 +3664,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
   if (!anySent && matchingMessage) return matchingMessageSkip();
   if (!anySent && directCooldown && !detectedLines) return directSkip();
   if (!anySent && !profileOpened) return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
-  if (!anySent && !detectedLines) return unverifiedLinesSkip();
+  if (!anySent && !detectedLines) return noUsableLinesSkip(inventory);
   if (!anySent && unclearSendCount) return { result: 'skipped', reason: SKIP_REASONS.SEND_STATE_UNCERTAIN };
   if (!anySent) {
     const reason = resolveSkipReason({
@@ -3441,7 +3696,7 @@ async function processClient(page, rowIndex, runConfig) {
   let clientKey  = ''; // populated in the statusFilter branch; '' for nextActionFilter
 
   try {
-    let clientHref = '', selectedCard;
+    let clientHref = '', selectedCard, selectedAccount = '';
 
     if (navMode === 'nextActionFilter') {
       // 2nd / 3rd Attempt: clients are in the Conversations Smart Lists view.
@@ -3474,6 +3729,18 @@ async function processClient(page, rowIndex, runConfig) {
       clientHref = await clientLinks.nth(rowIndex)
         .getAttribute('href').then(h => h?.trim() || '').catch(() => '');
       clientKey  = clientHref || normalizeClientName(clientName);
+      // Resolve before navigation. A fragment, renderer error or fallback
+      // to the post-click URL cannot independently identify the selected row.
+      if (runConfig.logAllChannelsDnc === true && clientHref && !clientHref.startsWith('#')) {
+        try {
+          const selected = new URL(clientHref, config.accountsUrl);
+          if (!selected.hash && selected.origin === new URL(config.accountsUrl).origin &&
+              (/^\/accounts\/[a-z0-9_-]+\/?$/i.test(selected.pathname) && !selected.search ||
+                selected.pathname === '/accounts' && selected.searchParams.size === 1 && selected.searchParams.has('client'))) {
+            selectedAccount = smsRouteAccount(selected.href);
+          }
+        } catch { /* No independent identity; continue the read-only checks. */ }
+      }
 
       // Duplicate-client guard
       if (runConfig.processedClients?.has(clientKey)) {
@@ -3591,7 +3858,12 @@ async function processClient(page, rowIndex, runConfig) {
     }
 
     // ── 1st Attempt (statusFilter): SMS line detection → Chat Starter / DNC ────
-    const { hasActiveSms, profileReady } = await inspectLines(page);
+    let clientProfileUrl = page.url();
+    if (clientHref) {
+      try { clientProfileUrl = new URL(clientHref, page.url()).href; }
+      catch { logger.warn('[CLIENT_PROFILE_URL_FALLBACK] invalid row href'); }
+    }
+    const { hasActiveSms, profileReady, inventory } = await inspectLines(page, { url: clientProfileUrl });
 
     if (!profileReady) {
       logger.warn(`[CLIENT_PROFILE_UNAVAILABLE_NO_DNC] client=${rowIndex + 1} — account content did not load`);
@@ -3603,11 +3875,13 @@ async function processClient(page, rowIndex, runConfig) {
     }
 
     if (!hasActiveSms) {
-      // A profile with zero active SMS controls is not proof of consent status.
-      // Mark it handled in this run, but never change the customer's record.
+      // Only the selected row's href, never the URL after navigation,
+      // can independently identify the original account for a write.
       if (clientKey) runConfig.processedClients?.add(clientKey);
+      const authorized = selectedAccount && selectedAccount === dncProofs.get(inventory)?.account;
+      const outcome = await finishDisabledProfile(page, inventory, authorized ? runConfig : null);
       await returnToSmartListsDirect(page, list).catch(e => logger.warn('[RETURNTOLIST_AFTER_SKIP_WARN] ' + e.message));
-      return unverifiedLinesSkip();
+      return outcome;
     }
 
     // Statflo opens account detail as SPA state while page.url() can remain the
@@ -3616,11 +3890,6 @@ async function processClient(page, rowIndex, runConfig) {
     // remaining line disappear. The row href carries the stable account id and
     // is the only safe reload target; fall back to page.url() only when Statflo
     // did not provide one.
-    let clientProfileUrl = page.url();
-    if (clientHref) {
-      try { clientProfileUrl = new URL(clientHref, page.url()).href; }
-      catch (hrefErr) { logger.warn(`[CLIENT_PROFILE_URL_FALLBACK] invalid row href — ${hrefErr.message}`); }
-    }
     const flowCtx = { listConfig, mode, delayProfile, clientName, clientProfileUrl, list };
     const flowOutcome = runConfig.everyoneMode === 'first'
       ? await runFirstAttemptEveryoneMode(page, flowCtx)
@@ -3900,6 +4169,7 @@ async function clickViewAccount(page) {
     }
     await page.waitForTimeout(200);
   } while (Date.now() < deadline);
+  await recordPageStructure(page, 'clickViewAccount');
   throw new Error('No unique, usable View Account control');
 }
 
@@ -3945,7 +4215,7 @@ async function dismissOneSignalOverlay(page) {
   } catch { /* non-fatal — page may not support evaluate */ }
 }
 
-async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mode, delayProfile, listName, cardTarget) {
+async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mode, delayProfile, listName, cardTarget, dncConfig) {
   logger.info(`[NEXT_ACTION_SHARED_FALLBACK_START] listName="${listName}" client=${clientNum}`);
   logger.info('Direct-message flow blocked — opening View Account');
   await dismissOneSignalOverlay(page);
@@ -3978,13 +4248,15 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
 
   // ── Initial SMS line scan ─────────────────────────────────────────────────
   logger.info('[NEXT_ACTION_SHARED_SMS_SCAN] scanning SMS lines after View Account');
-  let enabledLines        = await keySmsLineHandles(await querySmsLinesGlobally(page));
-  const smsBinding = bindSmsProfile(enabledLines, accountIntent, cardTarget);
-  if (enabledLines.length && !smsBinding) {
+  const scan = await scanSmsControls(page, 4000, { intent: accountIntent, cardTarget });
+  const initialLines = await keySmsLineHandles(scan.enabled);
+  const smsBinding = bindSmsProfile(initialLines, accountIntent, cardTarget);
+  if (initialLines.length && !smsBinding) {
     return { result: 'skipped', reason: SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
   }
-  const initialTotalLines = enabledLines.length;
-  const initialKeys = new Set(enabledLines.map(line => line.key));
+  let enabledLines = initialLines;
+  const initialTotalLines = initialLines.length;
+  const initialKeys = new Set(initialLines.map(line => line.key));
   // Lines we have SELECTED — prevents re-picking the same line and looping.
   const attemptedKeys     = new Set();
   // Require evidence of a composer or line restriction before counting a
@@ -3998,7 +4270,12 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
 
   if (initialTotalLines === 0) {
     resultReason = 'no-enabled-lines';
-    logger.warn('[NEXT_ACTION_SHARED_SMS_SCAN] no usable SMS controls — account unchanged');
+    logger.warn('[NEXT_ACTION_SHARED_SMS_SCAN] no usable SMS controls');
+    if (cardTarget?.account && dncConfig?.logAllChannelsDnc === true) {
+      const outcome = await finishDisabledProfile(page, scan.inventory, dncConfig);
+      await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
+      return outcome;
+    }
   } else {
     logger.info(`[NEXT_ACTION_SHARED_SMS_SCAN] ${initialTotalLines} enabled SMS line(s) found`);
   }
@@ -4173,6 +4450,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
       const premadeSendReady = await pollSendEnabled(page, config.sendConfirmTimeoutMs ?? 6000, 150, premadeTarget);
 
       if (!premadeSendReady) {
+        await recordPageStructure(page, 'handleNextActionMultiLineFallback');
         logger.warn(`[SMS_LINE_PREMADE_SEND_READY] line=${lineNum} sendReady=false`);
         logger.warn(`[SMS_SEND_READY_FALSE_AFTER_SETTLE] line=${lineNum} client=${clientNum}`);
         if (attemptedKeys.size === initialTotalLines || target.ambiguous) break;
@@ -4287,6 +4565,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
         logger.info(`[SMS_SEND_BLOCKED_COOLDOWN_DETECTED] line=${lineNum}`);
       } else {
         uncertainBlockedCount++;
+        await recordPageStructure(page, 'handleNextActionMultiLineFallback');
         logger.warn(`[SMS_SEND_BLOCKED_SELECTOR_UNCERTAIN] line=${lineNum} — Send not enabled but no cooldown block detected`);
         logger.warn(`[SMS_LINE_UNCERTAIN_SKIP_NO_DNC] line=${lineNum} client=${clientNum} uncertainCount=${uncertainBlockedCount}`);
       }
@@ -4424,7 +4703,7 @@ async function handleNextActionMultiLineFallback(page, clientNum, listConfig, mo
 
   // Neither an empty scan nor a failed premade flow establishes opt-out.
   await returnToList(page, listName).catch(e => logger.warn('[RETURNTOLIST_AFTER_FALLBACK_WARN] ' + e.message));
-  if (!initialTotalLines) return unverifiedLinesSkip();
+  if (!initialTotalLines) return noUsableLinesSkip(scan.inventory);
   logger.warn('[SMS_LINE_NO_USABLE_COMPOSER] No verified send path; account left unchanged');
   return { result: 'skipped', reason: SKIP_REASONS.NO_TEXT_AREA_OR_PREMADE_AVAILABLE };
 }
@@ -4434,7 +4713,11 @@ const handleNextActionDncFallback = handleNextActionMultiLineFallback;
 
 // Sentinel error class — caught by runNextActionList to trigger DNC fallback.
 class DncFallbackNeeded extends Error {
-  constructor() { super('DNC_FALLBACK'); this.isDncFallback = true; }
+  constructor(directMissing = false) {
+    super('DNC_FALLBACK');
+    this.isDncFallback = true;
+    this.directMissing = directMissing;
+  }
 }
 
 class DraftChangedError extends Error {
@@ -4500,6 +4783,7 @@ class BrowserClosedError extends Error {
 async function findDirectComposer(page, timeoutMs = 10000, cardTarget) {
   const start = Date.now();
   let field, wrongRecipient = false;
+  let consistentlyAbsent = true;
   do {
     field = await probeComposer(page);
     if (field.handle) {
@@ -4521,7 +4805,8 @@ async function findDirectComposer(page, timeoutMs = 10000, cardTarget) {
     // A restriction can replace the entire editor. Check during the wait,
     // before a toast can disappear. Never assign the prior conversation's
     // notice to a different card while the selected thread is still loading.
-    const kind = await smsNoticeKind(page);
+    const kind = await smsNoticeKind(page, 'unreadable');
+    if (field.unreadable || field.state !== 'missing' || kind !== '') consistentlyAbsent = false;
     if (kind === 'cooldown' || kind === 'dnc') {
       if (!cardTarget?.account && !cardTarget?.contact) throw new LineRestrictionError(kind);
       const owner = await findReadyControl(page, [
@@ -4538,7 +4823,8 @@ async function findDirectComposer(page, timeoutMs = 10000, cardTarget) {
   observe('composer_' + field.state);
   const elapsed = Date.now() - start;
   logger.warn(`[DIRECT_MESSAGE_COMPOSER_NOT_FOUND_AFTER_STRONG_WAIT] waited ${elapsed}ms — falling back to View Account`);
-  throw new DncFallbackNeeded();
+  await recordPageStructure(page, 'findDirectComposer');
+  throw new DncFallbackNeeded(consistentlyAbsent);
 }
 
 async function runNextActionAttemptShared(page, clientNum, listConfig, mode, delayProfile, primary) {
@@ -4567,6 +4853,7 @@ async function runNextActionAttemptShared(page, clientNum, listConfig, mode, del
   if (!sendReady) {
     stopRestrictedLine(await smsNoticeKind(page));
     logger.warn('Send unavailable after typing — checking the account for eligible lines');
+    await recordPageStructure(page, 'runNextActionAttemptShared');
     throw new DncFallbackNeeded();
   }
 
@@ -4865,7 +5152,7 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         // ── Primary: direct-message flow (or Everyone Mode) ───────────────
         logger.info(`[NEXT_ACTION_SHARED_FLOW_START] client=${stats.processed + 1} list="${runConfig.list}" prevOutcome=${lastOutcome ?? 'none'}`);
         if (runConfig.everyoneMode === 'next') {
-          outcome = await runNextActionEveryoneMode(page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list, clicked.target);
+          outcome = await runNextActionEveryoneMode(page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list, clicked.target, clicked.checkThread ? undefined : runConfig);
         } else {
           outcome = await runNextActionAttemptShared(page, stats.processed + 1, listConfig, mode, delayProfile, { cardTarget: clicked.target }) ?? 'messaged';
         }
@@ -4880,7 +5167,8 @@ async function runNextActionList(page, runConfig, liveStats = null) {
         } else if (innerErr.isDncFallback) {
           // ── Fallback: View Account → inspect lines → DNC decision ────────
           outcome = await handleNextActionMultiLineFallback(
-            page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list, clicked.target
+            page, stats.processed + 1, listConfig, mode, delayProfile, runConfig.list, clicked.target,
+            innerErr.directMissing === true && !clicked.checkThread ? runConfig : undefined
           );
         } else {
           throw innerErr; // genuine error — re-throw to outer catch
@@ -4907,7 +5195,14 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       lastOutcome = reportOutcome;
       stats.processed++;
       if (reportOutcome === 'messaged') stats.messaged++;
-      else if (reportOutcome === 'dnc') stats.dnc++;
+      else if (reportOutcome === 'dnc') {
+        stats.dnc++;
+        if (outcomeReason === SKIP_REASONS.DNC_SAVED) {
+          stats.skipReasons ??= {};
+          stats.skipReasons[outcomeReason] = (stats.skipReasons[outcomeReason] ?? 0) + 1;
+          logger.info(`[RUN_SKIP_REASON] reason=${outcomeReason} total=${stats.skipReasons[outcomeReason]}`);
+        }
+      }
       else {
         stats.skipped++;
         stats.skipReasons = stats.skipReasons ?? {};

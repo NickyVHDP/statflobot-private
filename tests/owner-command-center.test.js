@@ -185,6 +185,23 @@ test('reliability trend is null rather than infinite when there is no prior hist
   assert.equal(summary.trendRatio, null);
 });
 
+test('clean rate compares current live runs, including protected skips but not unresolved or failed runs', async () => {
+  const { summarizeReliability } = await attention();
+  const good = { created_at: iso(1), status: 'completed', sent_count: 2, skipped_count: 0,
+    failed_count: 0, mode: 'live', app_version: '1.5.92', reportableFailure: false, needsReview: false };
+  const blocked = { ...good, status: 'completed_no_sends', sent_count: 0, skipped_count: 1 };
+  const runs = [good, { ...blocked, skipCategory: 'cooldown' }, { ...blocked, skipCategory: 'dnc_saved' },
+    { ...blocked, skipCategory: 'dnc_save_unverified', needsReview: true },
+    { ...good, status: 'incomplete' }, { ...good, status: 'failed', sent_count: 0 },
+    { ...good, failed_count: 1 }, { ...good, needsReview: true },
+    { ...good, mode: 'dry' }, { ...good, app_version: '1.5.91' }, { ...good, created_at: iso(170) },
+    { ...good, status: 'stopped' }, { ...good, sent_count: 0 }];
+  assert.deepEqual(summarizeReliability({ publicAppVersion: '1.5.92', runs }, NOW).cleanLiveRuns,
+    { clean: 3, total: 8, percent: 37.5 });
+  assert.equal(summarizeReliability({ runs }, NOW).cleanLiveRuns, null);
+  assert.equal(summarizeReliability({ runs: [], publicAppVersion: '1.5.92' }, NOW).cleanLiveRuns, null);
+});
+
 test('truncated reliability history never claims a failure spike', async () => {
   const { summarizeReliability, buildAttentionItems } = await attention();
   const reliability = summarizeReliability({

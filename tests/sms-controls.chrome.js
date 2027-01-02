@@ -39,10 +39,13 @@ function fixture(dom) {
   page.waitForTimeout = async ms => { f.now += ms; await f.tick?.(); };
   const bot = load('statflo.js', {
     dns: {}, './config': { defaultTimeout: 500, sendReadySettleMs: 100, spaSettleWait: 0,
-      accountsUrl: 'https://offline.invalid/accounts' },
+      lists: { '1st Attempt': { navMode: 'statusFilter' } }, accountsUrl: 'https://offline.invalid/accounts' },
+    './dnc-activity': require('../src/dnc-activity'),
+    './page-structure': require('../src/page-structure'),
     './selectors': selectors, './control-readiness': require('../src/control-readiness'),
   });
   bot.returnToList = async () => {};
+  bot.returnToSmartListsDirect = async () => {};
   f.bot = bot;
   f.page = page;
   f.scan = () => bot.getEnabledSmsLines(page);
@@ -61,6 +64,47 @@ const profile = content => '<main data-account-id="fixture-account">' + content 
 const composer = '<form><textarea id="message-input"></textarea>' +
   '<button type="button" onclick="this.disabled=true;window.sent++">Send</button></form>';
 
+test('embedded adapter: failures capture only structural states; retries and dispatch stay in the bot', async t => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ offline: true });
+  const local = 'https://offline.invalid/accounts';
+  await context.route('**/*', route => route.request().url() === local
+    ? route.fulfill({ contentType: 'text/html', body: '<main></main>' }) : route.abort());
+  const dom = await context.newPage();
+  await dom.goto(local);
+  const marks = f => f.logs.filter(row => row.startsWith('[PAGE_STRUCTURE]'));
+  const sample = message => require('../src/diagnostic-privacy').parsePageStructure(message);
+  const draft = 'offline-only marker';
+  await dom.setContent('<form><textarea id="message-input">' + draft +
+    '</textarea><button type="button" disabled aria-label="Send">Send</button></form>');
+  await dom.evaluate(() => { window.clicks = 0; document.onclick = () => window.clicks++; });
+  const f = fixture(dom);
+  await assert.rejects(f.bot.clickSend(f.page, draft), /SEND_BUTTON_NOT_FOUND/);
+  assert.equal(marks(f).length, 1);
+  const { point, fields } = sample(marks(f)[0]);
+  assert.equal(point, 'clickSend');
+  assert.equal(fields[0], 'send');
+  assert.ok(fields.includes('disabled'));
+  assert.doesNotMatch(marks(f)[0], /marker/);
+  assert.equal(await dom.evaluate(() => window.clicks), 0);
+  await dom.evaluate(() => { document.querySelector('button').disabled = false; });
+  const success = fixture(dom);
+  assert.equal(await success.bot.pollSendEnabled(success.page), true);
+  await success.bot.clickSend(success.page, draft);
+  assert.equal(await dom.evaluate(() => window.clicks), 1);
+  assert.deepEqual(marks(success), []);
+  await dom.setContent('<main></main>');
+  const empty = fixture(dom);
+  assert.equal((await empty.wait(undefined)).reason, 'timeout');
+  assert.equal(sample(marks(empty)[0]).point, 'waitForComposerAfterSmsLineClick');
+  assert.ok(empty.observed('sms_no_composer'));
+  await dom.setContent('<div role="alert">Hold on! You have to wait before sending another message.</div>');
+  const blocked = fixture(dom);
+  assert.equal((await blocked.wait(undefined)).reason, 'cooldown');
+  assert.deepEqual(marks(blocked), []);
+});
+
 test('offline SMS adapter: account, line, hit testing and reply evidence', async t => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   t.after(() => browser.close());
@@ -78,6 +122,285 @@ test('offline SMS adapter: account, line, hit testing and reply evidence', async
     return fixture(dom);
   }
   const counts = () => dom.evaluate(() => [window.opened, window.sent]);
+  const lineRow = (n, label = '', attributes = 'disabled') =>
+    '<li>' + sms('202555010' + n, attributes) + label + '</li>';
+  const dncBadge = '<span class="badge">SMS DNC</span>';
+  const inventory = f => f.logs.filter(row => row.startsWith('[SMS_LINE_INVENTORY]'));
+  const account = rows => '<button>View Account</button><h3>Phone lines (4)</h3><ul>' + rows + '</ul>';
+
+  await t.test('a generic badge can refer to calls: inspect the SMS control on that row, not the call button', async () => {
+    for (const everyone of [false, true]) {
+      const badge = '<span class="badge">DNC</span>';
+      const f = await setup(account(
+        lineRow(1, badge, 'aria-disabled="true"') +
+        lineRow(2, badge + badge, 'disabled') +
+        lineRow(3, badge + '<button disabled>Call</button>', '') +
+        lineRow(4, '<span>Do not call</span>', '')));
+      const targets = await f.scan();
+      assert.deepEqual(Array.from(targets, t => t.key), ['tel:2025550103', 'tel:2025550104']);
+      const result = await f.bot.inspectLines(f.page);
+      assert.equal(result.hasActiveSms, true);
+      assert.deepEqual(inventory(f), [
+        '[SMS_LINE_INVENTORY] observed=4 reported=4 dnc=0 candidates=2 disabled=2 callOnly=1 unspecified=3 coverage=complete',
+      ]);
+      assert.deepEqual(await counts(), [0, 0]);
+      await dom.locator('main').evaluate((el, html) => {
+        const original = el.innerHTML;
+        window.selectedRows = [];
+        window.restoreFixture = () => { el.innerHTML = original; };
+        el.onclick = e => {
+          if (!e.target.matches('.row-icon-sms')) return;
+          window.selectedRows.push(e.target.dataset.phone);
+          el.innerHTML = html;
+        };
+      }, composer);
+      f.page.goBack = () => dom.evaluate(() => window.restoreFixture());
+      const outcome = everyone
+        ? await f.bot.runNextActionEveryoneMode(f.page, 1, { text: 'fixture draft' }, 'test', 'test')
+        : await f.run();
+      assert.equal(outcome, 'messaged');
+      assert.deepEqual(await counts(), everyone ? [2, 2] : [1, 1]);
+      assert.deepEqual(await dom.evaluate(() => window.selectedRows),
+        everyone ? ['2025550103', '2025550104'] : ['2025550103']);
+    }
+  });
+
+  await t.test('two badges among four lines: normal mode checks an unmarked line and stops on acceptance', async () => {
+    const f = await setup(account(lineRow(1, dncBadge) + lineRow(2, dncBadge) +
+      lineRow(3, '', '') + lineRow(4, '', '')));
+    await dom.locator('main').evaluate((el, html) => {
+      for (const btn of el.querySelectorAll('.row-icon-sms')) {
+        btn.onclick = () => { window.selected = btn.dataset.phone; el.innerHTML = html; };
+      }
+    }, composer);
+    assert.equal(await f.run(), 'messaged');
+    assert.equal(await dom.evaluate(() => window.selected), '2025550103');
+    assert.deepEqual(await counts(), [1, 1]);
+    assert.deepEqual(inventory(f), [
+      '[SMS_LINE_INVENTORY] observed=4 reported=4 dnc=2 candidates=2 disabled=0 callOnly=0 unspecified=0 coverage=complete',
+    ]);
+    assert.doesNotMatch(f.logs.join(' '), /202555|fixture-account|ALL_LINES_SMS_DNC/);
+  });
+
+  await t.test('all four lines explicitly marked and disabled: one observation, no account activity in either mode', async () => {
+    for (const everyone of [false, true]) {
+      const f = await setup(account([1,2,3,4].map(n => lineRow(n, dncBadge)).join('')) +
+        '<button onclick="window.written=true">Log an Activity</button>');
+      const result = everyone
+        ? await f.bot.runNextActionEveryoneMode(f.page, 1, { text: 'fixture draft' }, 'test', 'test')
+        : await f.run();
+      assert.equal(result.reason, 'SKIPPED_ALL_LINES_SMS_DNC');
+      assert.deepEqual(await counts(), [0, 0]);
+      assert.ok(!await dom.evaluate(() => window.written));
+      assert.deepEqual(inventory(f), [
+        '[SMS_LINE_INVENTORY] observed=4 reported=4 dnc=4 candidates=0 disabled=0 callOnly=0 unspecified=0 coverage=complete',
+      ]);
+      assert.doesNotMatch(f.logs.join(' '), /dncLogged=true|dnc_saved/);
+    }
+  });
+
+  await t.test('all gray SMS buttons block the account for texting; unrelated labels cannot verify an opt-out', async () => {
+    const f = await setup(account(lineRow(1, '<button><span>DNC</span></button>') +
+      lineRow(2, '<span hidden>DNC</span>') + lineRow(3, '<div role="log"><b>DNC</b></div>') +
+      lineRow(4, '<span style="color:red">Not DNC</span>')));
+    assert.equal((await f.run()).reason, 'SKIPPED_ALL_SMS_DISABLED');
+    assert.deepEqual(inventory(f), [
+      '[SMS_LINE_INVENTORY] observed=4 reported=4 dnc=0 candidates=0 disabled=4 callOnly=0 unspecified=0 coverage=complete',
+    ]);
+    assert.deepEqual(await counts(), [0, 0]);
+  });
+
+  await t.test('incomplete, unstable or ambiguous profiles never establish a full-account restriction', async () => {
+    const all = [1, 2, 3, 4].map(n => lineRow(n, dncBadge)).join('');
+    for (const [html, coverage, change] of [
+      [account(lineRow(1, dncBadge) + lineRow(2, dncBadge)), 'partial'],
+      [account(all).replace('Phone lines (4)', 'Activities (4)'), 'unknown'],
+      [account(all) + '<h4>5 lines</h4>', 'ambiguous'],
+      [account(all) + '<div role="progressbar">Busy</div>', 'loading'],
+      [account(all.replace('2025550102', '2025550101')), 'ambiguous'],
+      [account(all.replace('2025550102', '')), 'ambiguous'],
+      [account(all) + '<li class="phone-row">No SMS</li>', 'ambiguous'],
+      [account(all) + '<div data-testid="phone-row">No SMS</div>', 'ambiguous'],
+      [account(all.replace('disabled', '')), 'ambiguous'],
+      [account(all), 'ambiguous', el => { el.dataset.accountId = 'different'; }],
+      [account(all), 'ambiguous', el => { el.querySelector('.row-icon-sms').dataset.phone = '2025550199'; }],
+    ]) {
+      const f = await setup(html);
+      if (change) f.tick = async () => { if (f.now === 1600) await dom.locator('main').evaluate(change); };
+      assert.equal((await f.run()).reason, 'SKIPPED_DNC_UNVERIFIED', coverage);
+      assert.equal(inventory(f).length, 1);
+      assert.ok(inventory(f)[0].endsWith('coverage=' + coverage), inventory(f)[0]);
+      assert.deepEqual(await counts(), [0, 0]);
+    }
+  });
+
+  // Offline, detached page: these use real selector IDs, not real accounts.
+  // The receipt is deliberately synthetic. A different UI must stay unverified.
+  const confirmedRows = [1,2,3,4].map(n => lineRow(n, dncBadge)).join('');
+  async function activity(scenario, rows = confirmedRows) {
+    const f = await setup('<a class="crm-list-account-name" href="https://offline.invalid/accounts/fixture-account" onclick="return false">Fixture</a>' +
+      account(rows) + '<button id="open">Log an Activity</button><button>Call</button>');
+    const id = selector => selector.split('#')[1].replaceAll('\\', '');
+    await dom.evaluate(({ scenario, outcome, radio }) => {
+      window.actions = { opened: 0, saved: 0, call: 0 };
+      const main = document.querySelector('main');
+      const success = '<div role="status">DNC activity successfully saved</div>';
+      if (scenario === 'stale') main.insertAdjacentHTML('beforeend', success);
+      if (scenario === 'alert') main.insertAdjacentHTML('beforeend', '<div role="alert">Hold on!</div>');
+      main.lastElementChild.onclick = () => window.actions.call++;
+      document.querySelector('#open').onclick = () => {
+        window.actions.opened++;
+        const form = document.createElement('form');
+        form.innerHTML = '<select id="conversationSelectType"><option value="">Choose</option></select>' +
+          '<select id="' + outcome + '"><option value="">Choose</option><option value="DNC">DNC</option></select>' +
+          '<label>All Channels<input type="radio" id="' + radio + '"></label><textarea id="phoneMessage"></textarea>' +
+          '<button type="button" class="stfloCallWidget__button stfloCallWidget__button--save">Save</button>';
+        main.appendChild(form);
+        const input = form.querySelector('select');
+        const choice = form.querySelector('input');
+        if (scenario === 'missing') input.remove();
+        if (scenario === 'radio') choice.disabled = true;
+        if (scenario === 'ambiguous') form.append(input.cloneNode(true));
+        if (scenario === 'note') form.querySelector('textarea').value = 'Existing draft';
+        if (scenario === 'delayed') window.releaseOptions = () => input.add(new Option('SMS', '4'));
+        else input.add(new Option(scenario === 'wrong' ? 'Voice' : 'SMS', '4'));
+        choice.onchange = () => {
+          if (scenario === 'switch') main.dataset.accountId = 'other';
+          if (scenario === 'enabled') main.querySelector('.row-icon-sms').disabled = false;
+          if (scenario === 'added') main.querySelector('h3').innerText = '5 lines';
+          if (scenario === 'changed') main.querySelector('.badge').textContent = 'DNC';
+          if (scenario === 'reset') input.value = '';
+        };
+        form.querySelector('button').onclick = () => {
+          window.actions.saved++;
+          window.actions.values = [input.value, document.getElementById(outcome).value, choice.checked,
+            form.querySelector('textarea').value];
+          form.remove();
+          if (scenario === 'generic') main.insertAdjacentHTML('beforeend', '<div role="status">Saved</div>');
+          if (scenario === 'unrelated') document.body.insertAdjacentHTML('beforeend', success);
+          if (['ok', 'delayed', 'lost'].includes(scenario)) main.insertAdjacentHTML('beforeend', success);
+        };
+      };
+    }, { scenario, outcome: id(selectors.outcomeDropdown), radio: id(selectors.dncAllChannelsRadio) });
+    const opts = { mode: 'live', logAllChannelsDnc: true, list: '1st Attempt', processedClients: new Set() };
+    f.actions = () => dom.evaluate(() => window.actions);
+    f.execute = (kind, run = opts) => {
+      if (kind === 'first') return f.bot.processClient(f.page, 0, run);
+      const target = { account: 'fixture-account' };
+      const args = [f.page, 1, { text: 'fixture draft' }, 'live', 'safe', '3rd Attempt', target, run];
+      return kind === 'everyone' ? f.bot.runNextActionEveryoneMode(...args)
+        : f.bot.handleNextActionMultiLineFallback(...args);
+    };
+    if (scenario === 'delayed') f.tick = () => dom.evaluate(() => {
+      if (window.releaseOptions && (window.delayedTicks = (window.delayedTicks || 0) + 1) >= 3) {
+        window.releaseOptions();
+        delete window.releaseOptions;
+      }
+    });
+    if (scenario === 'lost') {
+      const evaluate = f.page.evaluate.bind(f.page);
+      f.page.evaluate = async (fn, ...args) => {
+        const result = await evaluate(fn, ...args);
+        if (result === 'submitted') throw new Error('lost response');
+        return result;
+      };
+    }
+    return f;
+  }
+
+  await t.test('first, normal and Everyone: all four text opt-outs and authorized, fully loaded form, one verified save', async () => {
+    for (const kind of ['first', 'normal', 'everyone']) {
+      const f = await activity(kind === 'first' ? 'delayed' : 'ok');
+      const outcome = await f.execute(kind);
+      assert.equal(outcome.reason, 'SKIPPED_DNC_SAVED', f.logs.slice(-10).join(' '));
+      assert.equal(outcome.result, 'dnc');
+      assert.ok(f.observed('dnc_saved'));
+      const { opened, saved, call, values } = await f.actions();
+      assert.deepEqual([opened, saved, call], [1,1,0]);
+      assert.deepEqual(values.slice(0, 3), ['4', 'DNC', true]);
+      assert.match(values[3], /Calls not checked/);
+      assert.deepEqual(await counts(), [0,0]);
+      await f.execute(kind);
+      assert.equal((await f.actions()).saved, 1);
+    }
+  });
+
+  await t.test('ambiguous line evidence, alerts and lack of authorization cannot even open the DNC dropdown', async () => {
+    for (const [scenario, rows, run] of [
+      ['ok', confirmedRows, { mode: 'live' }], ['ok', confirmedRows, { mode: 'dry', logAllChannelsDnc: true }],
+      ['ok', confirmedRows.replaceAll('SMS DNC','DNC')], ['ok', confirmedRows.replace('SMS DNC', 'Do not call')],
+      ['ok', confirmedRows.replace('SMS DNC', 'DNC all channels')],
+      ['ok', lineRow(1, dncBadge)], ['alert', confirmedRows],
+      ['ok', confirmedRows.replace('disabled', '')],
+    ]) {
+      const f = await activity(scenario, rows);
+      await f.execute('normal', run);
+      assert.deepEqual(await f.actions(), { opened:0, saved:0, call:0 });
+    }
+  });
+
+  await t.test('no Save on a changed account or line, an invalid field, or an incomplete activity form', async () => {
+    for (const scenario of ['missing','radio','changed','ambiguous','wrong','switch','enabled','added','note','reset']) {
+      const f = await activity(scenario);
+      const outcome = await f.execute('normal');
+      assert.equal(outcome.reason, 'SKIPPED_DNC_NOT_LOGGED', scenario);
+      assert.deepEqual(await f.actions(), { opened:1, saved:0, call:0 }, scenario);
+    }
+  });
+
+  await t.test('a nested contact total, notes, or a changed status label cannot authorize the account action', async () => {
+    for (const rows of [
+      confirmedRows.replace(dncBadge, '<span>SMS DNC</span>'),
+      confirmedRows.replace(dncBadge, 'Not ' + dncBadge),
+      confirmedRows.replace(dncBadge, '<div role="note">' + dncBadge + '</div>'),
+      confirmedRows.replace('SMS DNC', 'DNC — All-Channels'),
+    ]) {
+      const f = await activity('ok', rows);
+      await f.execute('normal');
+      assert.equal((await f.actions()).opened, 0);
+    }
+    const nested = await activity('ok', lineRow(1, dncBadge));
+    await dom.locator('ul').evaluate(el => {
+      el.dataset.contactId = 'subprofile';
+      el.insertAdjacentHTML('afterbegin', '<h4>1 line</h4>');
+    });
+    await nested.execute('normal');
+    assert.equal((await nested.actions()).opened, 0);
+  });
+
+  await t.test('a missing, stale or malformed first-attempt link cannot authorize a profile from the current URL', async () => {
+    for (const href of ['#', '', 'https://[', '/accounts/not-the-selected-profile']) {
+      const f = await activity('ok');
+      f.page.url = () => 'https://offline.invalid/accounts/fixture-account';
+      await dom.locator('a').evaluate((el, value) => el.setAttribute('href', value), href);
+      await f.execute('first');
+      assert.equal((await f.actions()).opened, 0);
+    }
+  });
+
+  await t.test('a missing, generic, stale or unrelated receipt or a bridge error is not success or permission to retry', async () => {
+    for (const scenario of ['missing-receipt','stale','generic','unrelated','lost']) {
+      const f = await activity(scenario);
+      assert.equal((await f.execute('normal')).reason, 'SKIPPED_DNC_SAVE_UNVERIFIED', scenario);
+      assert.ok(f.observed('dnc_save_unknown'));
+      assert.ok(!f.observed('dnc_saved'));
+      await f.execute('normal');
+      assert.equal((await f.actions()).saved, 1);
+      assert.doesNotMatch(f.logs.join(' '), /202555|fixture-account/);
+    }
+  });
+
+  await t.test('DNC supersedes a duplicate active number and a badge appearing during scroll blocks dispatch', async () => {
+    const f = await setup(lineRow(1, dncBadge) + lineRow(1, '', '') + lineRow(2, '', ''));
+    const lines = await f.scan();
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].key, 'tel:2025550102');
+    f.tick = async () => { if (f.now === 120) await dom.locator('li').last().evaluate(el => {
+      el.insertAdjacentHTML('beforeend', '<b>SMS DNC</b>');
+    }); };
+    await assert.rejects(f.open(lines[0]), /identity_changed/);
+    assert.deepEqual(await counts(), [0, 0]);
+  });
 
   await t.test('a visible dialog tied to sending another message blocks readiness and dispatch; no repeat clicks', async () => {
     const f = await setup(composer + '<div role="dialog"><h3>Hold on!</h3><p>You have to wait before sending another message.</p></div>');

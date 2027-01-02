@@ -13,6 +13,7 @@
  *   --max=1|3|5|10|all
  *   --delay=safe|normal|fast
  *   --mode=doctor
+ *   --log-all-channels-dnc   authorize account-wide DNC on verified SMS opt-outs for this run
  */
 
 'use strict';
@@ -67,7 +68,7 @@ process.on('unhandledRejection', (err) => {
 
 const argv = minimist(process.argv.slice(2), {
   string:  ['list', 'mode', 'max', 'delay', 'everyone-mode'],
-  boolean: ['skip-confirm'],
+  boolean: ['skip-confirm', 'log-all-channels-dnc'],
   default: {},
 });
 
@@ -309,6 +310,8 @@ async function main() {
     delayProfile: argv.delay || answers.delayProfile || config.defaults.delayProfile,
     processedClients,
     everyoneMode: argv['everyone-mode'] || null,
+    logAllChannelsDnc: argv.mode === 'live' && argv['log-all-channels-dnc'] === true &&
+      process.argv.slice(2).includes('--log-all-channels-dnc'),
   };
 
   // ── Print startup summary ────────────────────────────────────────────────
@@ -618,6 +621,10 @@ async function main() {
           break;
         case 'dnc':
           stats.dnc++;
+          if (outcome.reason === 'SKIPPED_DNC_SAVED') {
+            stats.skipReasons[outcome.reason] = (stats.skipReasons[outcome.reason] ?? 0) + 1;
+            logger.info(`[RUN_SKIP_REASON] reason=${outcome.reason} total=${stats.skipReasons[outcome.reason]}`);
+          }
           consecutiveErrors = 0;
           break;
         // 'cooldown-skipped' previously matched no case at all: nothing was

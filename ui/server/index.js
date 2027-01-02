@@ -851,12 +851,18 @@ app.post('/api/start', async (req, res) => {
   }
   // ── End verification ─────────────────────────────────────────────────────
 
+  // Another request can finish its access check while this one awaits the
+  // cloud. Do not start a second worker or replace the first launch token.
+  if (state.runState === 'running' || state.runState === 'login_required') {
+    return res.status(409).json({ error: 'A run is already in progress' });
+  }
+
   // Register / update this device in the cloud (fire-and-forget — never blocks the run)
   if (access.allowed === true) {
     registerDeviceAsync(token).then(r => { if (r) state.lastDeviceReg = { ...r, registeredAt: new Date().toISOString() }; }).catch(() => {});
   }
 
-  const { list, mode, delay, everyoneMode } = req.body;
+  const { list, mode, delay, everyoneMode, logAllChannelsDnc } = req.body;
 
   if (!list || !mode) {
     return res.status(400).json({ error: 'list and mode are required' });
@@ -882,6 +888,9 @@ app.post('/api/start', async (req, res) => {
 
   // Always process all clients
   args.push('--max=all');
+
+  // Account-wide suppression requires its own explicit, per-run authorization.
+  if (logAllChannelsDnc === true) args.push('--log-all-channels-dnc');
 
   // Everyone Mode — pass flag when enabled for the selected list type
   if (everyoneMode) {

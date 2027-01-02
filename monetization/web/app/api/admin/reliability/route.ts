@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
 import { isAdminEmail, isOwnerEmail } from '@/lib/admin';
-import { classifyReliabilityLog, classifySkips, isReportableFailure, needsLineReview, runDiagnostics, runPositions, runEvidence, skipEventExcerpt } from '@/lib/reliability';
+import { classifyReliabilityLog, classifySkips, comparePageChecks, isReportableFailure, needsLineReview, runDiagnostics, runPositions, runEvidence, skipEventExcerpt } from '@/lib/reliability';
 import { compareVersions, getPublicAppVersion, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
 import { loadOwnerSkipFeedback } from '@/lib/ownerSkipFeedback';
 import { runInterruption } from '@/lib/runInterruption';
@@ -88,7 +88,10 @@ export async function GET(req: NextRequest) {
     const lineReview = needsLineReview(diagnostics, run.raw_log_sanitized);
     const interruption = runInterruption(run);
     const normalSkips = ['completed', 'completed_no_sends'].includes(run.status) &&
-      (skip?.category === 'cooldown' || (skip?.category === 'protected_skip' && run.skip_reasons?.SKIPPED_MIXED_LINE_BLOCKS > 0));
+      (skip?.category === 'cooldown' || skip?.category === 'all_lines_sms_dnc' || skip?.category === 'dnc_saved' ||
+        (skip?.category === 'protected_skip' && (run.skip_reasons?.SKIPPED_MIXED_LINE_BLOCKS > 0 ||
+          ((run.skip_reasons?.SKIPPED_ALL_LINES_SMS_DNC > 0 || run.skip_reasons?.SKIPPED_DNC_SAVED > 0) &&
+            !run.skip_reasons?.SKIPPED_ALL_LINES_DNC && !run.skip_reasons?.SKIPPED_MATCHING_MESSAGE))));
     const needsReview = !!interruption || reportableFailure || (allSkipped && !normalSkips) || !!skip?.needsReview || lineReview;
     const classification = interruption
       ? { ...interruption, markers: classifyReliabilityLog(run.raw_log_sanitized).markers }
@@ -119,6 +122,7 @@ export async function GET(req: NextRequest) {
       raw_log_sanitized: excerpt || null,
     };
   });
+  comparePageChecks(runs);
   const failureRuns = runs.filter((run) => run.reportableFailure);
   const reviewRuns = runs.filter((run) => run.needsReview);
 

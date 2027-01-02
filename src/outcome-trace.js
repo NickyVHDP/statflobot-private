@@ -3,7 +3,8 @@
 // Never retain the log text, customer keys, free-form reasons or phone numbers.
 // Positions are the bot's processed counter, not row indexes or SMS lines.
 const LIMIT = 512;
-const { isEvidenceCode, isStopReason } = require('./diagnostic-privacy');
+const { isEvidenceCode, isStopReason, INVENTORY_LIMIT, parseLineInventory,
+  PAGE_LIMIT, parsePageStructure, packPageStructure } = require('./diagnostic-privacy');
 const EVENTS = new Map(Object.entries({
   NEXT_ACTION_SHARED_FALLBACK_START: 'profile_fallback',
   SEND_BUTTON_CLICKED: 'send_clicked',
@@ -18,6 +19,10 @@ const EVENTS = new Map(Object.entries({
   RUN_ABORT_NAVIGATION_RECOVERY_FAILED: 'recovery_failed',
 }));
 const SKIP_CODES = new Map([
+  ['SKIPPED_DNC_NOT_LOGGED', 'N'],
+  ['SKIPPED_DNC_SAVE_UNVERIFIED', 'Q'],
+  ['SKIPPED_ALL_LINES_SMS_DNC', 'P'],
+  ['SKIPPED_ALL_SMS_DISABLED', 'L'],
   ['SKIPPED_ALL_LINES_DNC', 'D'],
   ['SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE', 'C'],
   ['SKIPPED_ALL_LINES_RECENTLY_MESSAGED', 'C'],
@@ -40,11 +45,41 @@ class OutcomeTrace {
   #line = 0;
   #events = [];
   #omitted = 0;
+  #inventory = [];
+  #inventoryOmitted = 0;
+  #structure = [];
+  #structureOmitted = 0;
   #stop;
 
   // The second number is the ordinal probe, never a phone/line identifier.
   // Position zero denotes a list/session action between customer outcomes.
   #event(msg) {
+    if (msg.startsWith('[PAGE_STRUCTURE] ')) {
+      const sample = parsePageStructure(msg);
+      if (!sample) return;
+      const [stage] = sample.fields;
+      const list = stage === 'list' || stage === 'status';
+      if (this.#structure.length >= PAGE_LIMIT) {
+        this.#structure.splice(2, 1);
+        this.#structureOmitted = Math.min(999999, this.#structureOmitted + 1);
+      }
+      this.#structure.push({ point: sample.point,
+        row: [list ? 0 : Math.min(999999, this.#last + 1), list ? 0 : this.#line, ...sample.fields] });
+      return;
+    }
+    if (msg.startsWith('[SMS_LINE_INVENTORY] ')) {
+      const fields = parseLineInventory(msg);
+      const client = this.#last + 1;
+      // Only the initial profile view is a snapshot. Restores/re-probes
+      // must never inflate totals or be counted as different accounts.
+      if (!fields || client > 999999 || this.#inventory.at(-1)?.[0] === client) return;
+      if (this.#inventory.length >= INVENTORY_LIMIT) {
+        this.#inventory.splice(4, 1);
+        this.#inventoryOmitted++;
+      }
+      this.#inventory.push([client, ...fields]);
+      return;
+    }
     if (msg === '[SMS_PROBE_START]') {
       this.#line = Math.min(999999, this.#line + 1);
       return;
@@ -71,8 +106,29 @@ class OutcomeTrace {
   }
 
   evidence() {
-    if (!this.#events.length && !this.#stop) return undefined;
-    return { v: 1, stop: this.#stop || 'unknown', events: this.#events.slice(), omitted: this.#omitted };
+    if (!this.#events.length && !this.#stop && !this.#inventory.length && !this.#structure.length) return undefined;
+    const base = { v: 1, stop: this.#stop || 'unknown', events: this.#events.slice(), omitted: this.#omitted };
+    if (!this.#inventory.length && !this.#structure.length) return base;
+    // The optional snapshots share the existing 3,000-character budget.
+    // Sacrifice middle snapshots first, never the event trace or stop.
+    const result = { ...base };
+    if (this.#inventory.length) result.inventory = { rows: this.#inventory.slice(), omitted: this.#inventoryOmitted };
+    if (this.#structure.length) result.structure = packPageStructure({
+      rows: this.#structure.map(item => item.row),
+      points: this.#structure.some(item => item.point) ? this.#structure.map(item => item.point) : undefined,
+      omitted: this.#structureOmitted,
+    });
+    while ((result.inventory || result.structure) && JSON.stringify(result).length > 3000) {
+      const key = (result.inventory?.rows.length || 0) >= (result.structure?.rows.length || 0)
+        ? 'inventory' : 'structure';
+      const group = result[key];
+      const index = Math.min(4, Math.floor(group.rows.length / 2));
+      group.rows.splice(index, 1);
+      group.points?.splice(index, 1);
+      group.omitted = Math.min(999999, group.omitted + 1);
+      if (!group.rows.length) delete result[key];
+    }
+    return result;
   }
 
   record(msg) {
@@ -92,7 +148,7 @@ class OutcomeTrace {
     let code;
     switch (results[0]) {
       case ' result=messaged': code = 'S'; break;
-      case ' result=dnc': code = 'D'; break;
+      case ' result=dnc': code = / reason=SKIPPED_DNC_SAVED(?: |$)/.test(msg) ? 'V' : 'D'; break;
       case ' result=failed': code = 'F'; break;
       case ' result=cooldown-skipped': code = 'C'; break;
       case ' result=skipped':

@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { Play, Square } from 'lucide-react';
 import { motion } from 'framer-motion';
 
@@ -46,7 +45,7 @@ function FieldLabel({ children }) {
   );
 }
 
-export default function ControlCard({ config, setConfig, runState, onStart, onStop, isLifetime, everyoneMode, onEveryoneModeToggle, onEveryoneModeHelp, embeddedReady }) {
+export default function ControlCard({ config, setConfig, runState, onStart, onStop, isLifetime, everyoneMode, onEveryoneModeToggle, onEveryoneModeHelp, embeddedReady, dncConsentRef }) {
   const isRunning    = runState === 'running';
   const isIdle       = runState === 'idle';
   const startBlocked = !isRunning && embeddedReady === false;
@@ -114,6 +113,27 @@ export default function ControlCard({ config, setConfig, runState, onStart, onSt
             </button>
           )}
         </div>
+      </div>
+
+      <div className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3 text-xs">
+        <label className="flex items-start gap-2 font-medium text-amber-200">
+          <input
+            key={config.list + runState}
+            ref={dncConsentRef}
+            type="checkbox"
+            autoComplete="off"
+            defaultChecked={false}
+            value={config.list}
+            disabled={isRunning || runState === 'login_required'}
+            aria-describedby="dnc-run-scope"
+            className="mt-0.5 accent-amber-400"
+          />
+          I’m authorized to log All Channels DNC for this run
+        </label>
+        <p id="dnc-run-scope" className="mt-1.5 leading-relaxed text-slate-300">
+          Only when every line has a verified text opt-out and a disabled SMS button.
+          This blocks the entire account, including calls. The bot doesn’t check call preferences.
+        </p>
       </div>
 
       {/* Action buttons */}
