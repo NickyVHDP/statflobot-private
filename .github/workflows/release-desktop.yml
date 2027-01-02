@@ -1,11 +1,12 @@
-name: Release Desktop App
+name: Verify v1.5.93 installers and publish
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - 'ci/verify-1.5.93-installers'
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -19,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: ad5e5be0fdc49b91dd35033d74b9697338256e86
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -37,114 +40,37 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Ensure a DRAFT GitHub Release exists
+      - name: Require the original tag, existing draft and stopped original job
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          # Created as a draft on purpose. The old workflow created a public
-          # "latest" release before anything was built, then published artifacts
-          # and only afterwards ran the metadata guards — so a build that failed
-          # the guards had already exposed installed apps to bad metadata, with
-          # nothing to retract it. Drafts are invisible to electron-updater; the
-          # publish-release job flips this to public once every guard has passed.
-          if gh release view "$TAG" --repo NickyVHDP/statflobot-private > /dev/null 2>&1; then
-            IS_DRAFT=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json isDraft --jq '.isDraft')
-            if [ "$IS_DRAFT" != "true" ]; then
-              echo "FATAL: release $TAG already exists and is PUBLIC."
-              echo "electron-builder is configured with releaseType: draft and will refuse to upload to it,"
-              echo "and republishing over a live release would expose installed apps to partial metadata."
-              echo "Delete or re-draft the release, or tag a new version."
-              exit 1
-            fi
-            echo "Draft release $TAG already exists ✓"
-          else
-            echo "Release $TAG not found — creating it as a draft"
-            gh release create "$TAG" \
-              --repo NickyVHDP/statflobot-private \
-              --title "StatfloBot $TAG" \
-              --notes "StatfloBot $TAG" \
-              --draft
-            echo "Draft release $TAG created ✓"
-          fi
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ad5e5be0fdc49b91dd35033d74b9697338256e86"
+          test "$(gh api repos/NickyVHDP/statflobot-private/commits/v1.5.93 --jq .sha)" = "ad5e5be0fdc49b91dd35033d74b9697338256e86"
+          test "$(gh run view 53221664838 --json status --jq .status)" = completed
+          test "$(gh release view v1.5.93 --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')" = 507058413
+          test "$(gh release view --json tagName --jq .tagName)" = v1.5.92
 
   # ── macOS: arm64 (Apple Silicon) + x64 (Intel) ─────────────────────────────
   release-mac:
     needs: prepare
-    # Retain the previous release's available runner pool for this rollout.
-    # The same invocation must still produce both native architectures.
-    runs-on: ${{ github.ref_name == 'v1.5.93' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: ad5e5be0fdc49b91dd35033d74b9697338256e86
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Import Code Signing Certificate
-        uses: apple-actions/import-codesign-certs@v2
-        with:
-          p12-file-base64: ${{ secrets.CSC_LINK }}
-          p12-password: ${{ secrets.CSC_KEY_PASSWORD }}
-
-      - name: Write client env file
-        env:
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-        run: |
-          {
-            echo "VITE_SUPABASE_URL=$VITE_SUPABASE_URL"
-            echo "VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY"
-            echo "VITE_CLOUD_API_URL=https://statflobot.store"
-          } > ui/client/.env
-
-      - name: Write server env file
-        run: echo "CLOUD_API_URL=https://statflobot.store" > ui/server/.env
-
-      - name: Install root bot deps
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
-        run: npm ci --omit=dev
-
-      - name: Verify root node_modules
-        run: |
-          echo "=== minimist ==="
-          ls node_modules/minimist/package.json
-          echo "=== playwright ==="
-          ls node_modules/playwright/package.json
-          echo "=== dotenv ==="
-          ls node_modules/dotenv/package.json
-
-      - name: Install UI client deps
-        working-directory: ui/client
-        run: npm install
-
-      - name: Build UI client
-        working-directory: ui/client
-        run: npm run build
-
-      - name: Install server deps
-        working-directory: ui/server
-        run: npm ci --omit=dev
-
-      - name: Verify server node_modules
-        run: |
-          echo "=== ui/server/node_modules/express ==="
-          ls ui/server/node_modules/express/package.json
-          echo "=== ui/server/node_modules/socket.io ==="
-          ls ui/server/node_modules/socket.io/package.json
-
-      - name: Install desktop deps
-        working-directory: desktop
-        run: npm install
-
       - name: Verify version matches tag
         run: |
           PACKAGE_VERSION=$(node -p "require('./desktop/package.json').version")
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.93"
           EXPECTED_TAG="v${PACKAGE_VERSION}"
           if [ "$TAG" != "$EXPECTED_TAG" ]; then
             echo "ERROR: git tag '$TAG' does not match desktop/package.json v${PACKAGE_VERSION} (expected tag '${EXPECTED_TAG}')"
@@ -153,25 +79,26 @@ jobs:
           fi
           echo "Version check passed: $TAG == v${PACKAGE_VERSION} ✓"
 
-      # Both architectures MUST be built in ONE electron-builder invocation.
-      # As two separate commands the second overwrote latest-mac.yml, so the
-      # published metadata described only the last architecture built (x64) and
-      # Apple Silicon users auto-updated to the Intel build. A single
-      # invocation emits one latest-mac.yml listing both zips, so each machine
-      # downloads its native build.
-      - name: Build and publish Mac arm64 + x64 (single invocation)
-        working-directory: desktop
+      # Use the immutable, notarized update ZIPs from the tag build; do not re-sign.
+
+      - name: Require exact v1.5.93 archives, installers, blockmaps and combined manifest
         env:
           GH_TOKEN: ${{ github.token }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx electron-builder --mac --arm64 --x64 --publish always '--config.dmg.title=Install StatfloBot${arch}'
+        run: |
+          set -euo pipefail
+          gh release download v1.5.93 --pattern '*mac*' --dir desktop/dist
+          cd desktop/dist
+          grep -Fx 'version: 1.5.93' latest-mac.yml
+          echo "65ffc4df7c7d80fe3684d7cc885fdbb2b410fb8da9f19c195fa9db2a05ca0de9  StatfloBot-1.5.93-arm64-mac.zip" | shasum -a 256 -c -
+          echo "b6babc893b9127f552b19a780d940d1000ab5b85a707c28cab68a094c7cfb24c  StatfloBot-1.5.93-arm64-mac.zip.blockmap" | shasum -a 256 -c -
+          echo "391fbf177008118a878c57f7487b05c7acaf3a86b468cad5caef4c6bd5224d0e  StatfloBot-1.5.93-mac.zip" | shasum -a 256 -c -
+          echo "6f3e9d938a892b3b011605aaf66d9f08a6e79f3d1b2bbe248a75558312948601  StatfloBot-1.5.93-mac.zip.blockmap" | shasum -a 256 -c -
+          echo "812b70b498f624d39f374448453bacd829368e7a9215afa2a3d5178a8bf16329  StatfloBot-mac-x64.dmg" | shasum -a 256 -c -
+          echo "45ff48af1384cc0669ec2854d0027a9301203a7c944480aecd4e5479fa5e724f  StatfloBot-mac-x64.dmg.blockmap" | shasum -a 256 -c -
+          echo "b58366d34cf2ad4fe06aed83f580d9ccf1917a3b37d817f5f78691e4912689e7  StatfloBot-mac-arm64.dmg" | shasum -a 256 -c -
+          echo "2f98371fcefd3ada1e21fd03aa4a362eb5ffc4113a261b77a8e9ca7bab2fe290  StatfloBot-mac-arm64.dmg.blockmap" | shasum -a 256 -c -
+          echo "d77bdf7589aa694e07139bf395c12476bab165c82a43bcffaa2d14c5bd092a15  latest-mac.yml" | shasum -a 256 -c -
 
-      # Verify the exact apps customers receive from the update ZIPs, not only
-      # the mutable build directories. A locally-built 1.5.51 artifact exposed
-      # that valid-looking Team IDs and updater hashes do not prove the Mach-O
-      # signatures are intact. The release stays a draft if any check fails.
       - name: Verify signed and notarized Mac update archives
         env:
           EXPECTED_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -211,21 +138,41 @@ jobs:
 
           echo "Both shipped Mac update archives have valid signatures, notarization tickets, and Gatekeeper approval ✓"
 
-      - name: Verify Mac installers match both validated update archives
+      - name: Verify each installer contains exactly the corresponding signed app
         run: |
           set -euo pipefail
-          VERSION=$(node -p "require('./desktop/package.json').version")
           for ARCH in x64 arm64; do
             MOUNT_DIR="$RUNNER_TEMP/installer-$ARCH"
             hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT_DIR" "desktop/dist/StatfloBot-mac-$ARCH.dmg"
             trap 'hdiutil detach "$MOUNT_DIR"' EXIT
             APP="$MOUNT_DIR/StatfloBot.app"
-            test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION"
+            test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = 1.5.93
             EXPECTED="$ARCH"
             if [ "$ARCH" = x64 ]; then EXPECTED=x86_64; fi
             test "$(lipo -archs "$APP/Contents/MacOS/StatfloBot")" = "$EXPECTED"
             codesign --verify --deep --strict "$APP"
-            diff -qr "$RUNNER_TEMP/statflobot-signature-verify/$ARCH/StatfloBot.app" "$APP"
+            test "$(readlink "$MOUNT_DIR/Applications")" = /Applications
+            node -e '
+            const fs = require("node:fs"), assert = require("node:assert/strict");
+            let files = 0, links = 0;
+            function compare(a,b) {
+              const s = fs.lstatSync(a), t = fs.lstatSync(b);
+              assert.equal(s.mode & 0o170111, t.mode & 0o170111, a);
+              if (s.isSymbolicLink()) {
+                assert.equal(fs.readlinkSync(a), fs.readlinkSync(b), a);
+                links++;
+              } else if (s.isDirectory()) {
+                const names = fs.readdirSync(a).sort();
+                assert.deepEqual(names, fs.readdirSync(b).sort(), a);
+                for(const entry of names) compare(a+"/"+entry,b+"/"+entry);
+              } else {
+                assert(s.isFile() && t.isFile() && s.size === t.size && fs.readFileSync(a).equals(fs.readFileSync(b)), a);
+                files++;
+              }
+            }
+            compare(process.argv[1], process.argv[2]);
+            console.log(files, "files and", links, "symlinks match");
+            ' "$RUNNER_TEMP/statflobot-signature-verify/$ARCH/StatfloBot.app" "$APP"
             hdiutil detach "$MOUNT_DIR"
             trap - EXIT
           done
@@ -234,13 +181,15 @@ jobs:
         run: |
           for APPDIR in "$RUNNER_TEMP/statflobot-signature-verify/arm64" "$RUNNER_TEMP/statflobot-signature-verify/x64"; do
             APP="$APPDIR/StatfloBot.app/Contents/Resources"
+            echo "=== $APPDIR ==="
             cmp src/statflo.js "$APP/src/statflo.js"
             cmp src/smartlist-state.js "$APP/src/smartlist-state.js"
             cmp src/control-readiness.js "$APP/src/control-readiness.js"
-            cmp src/page-structure.js "$APP/src/page-structure.js"
-            cmp src/diagnostic-privacy.js "$APP/src/diagnostic-privacy.js"
             cmp src/dnc-activity.js "$APP/src/dnc-activity.js"
-            echo "=== $APPDIR ==="
+            cmp src/diagnostic-privacy.js "$APP/src/diagnostic-privacy.js"
+            cmp src/page-structure.js "$APP/src/page-structure.js"
+            cmp src/main.js "$APP/src/main.js"
+            grep -Fq 'More precise run diagnostics' "$APP"/ui/client/dist/assets/*.js
             ls "$APP/node_modules/minimist/package.json"
             ls "$APP/node_modules/playwright/package.json"
             ls "$APP/node_modules/dotenv/package.json"
@@ -264,7 +213,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.93"
+          test "$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json databaseId,isDraft,isPrerelease --jq 'select(.isDraft and (.isPrerelease|not)) | .databaseId')" = 507058413
+          test "$(gh run view 53221664838 --repo NickyVHDP/statflobot-private --json status --jq .status)" = completed
           arm64_dmg=$(ls desktop/dist/StatfloBot-mac-arm64.dmg 2>/dev/null | head -1)
           x64_dmg=$(ls desktop/dist/StatfloBot-mac-x64.dmg 2>/dev/null | head -1)
 
@@ -277,13 +228,13 @@ jobs:
           gh release upload "$TAG" \
             desktop/dist/StatfloBot-mac-apple-silicon.dmg \
             desktop/dist/StatfloBot-mac-intel.dmg \
-            --clobber --repo NickyVHDP/statflobot-private
+            --repo NickyVHDP/statflobot-private
 
       - name: Verify Mac release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.93"
           ASSETS=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets --jq '[.assets[].name]|join("\n")')
           echo "Release assets:"
           echo "$ASSETS"
@@ -294,135 +245,26 @@ jobs:
   # ── Windows: x64 ────────────────────────────────────────────────────────────
   release-win:
     needs: prepare
-    runs-on: windows-latest
-
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
         with:
-          node-version: 22
+          ref: ad5e5be0fdc49b91dd35033d74b9697338256e86
 
-      - name: Write client env file
-        env:
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-        shell: bash
-        run: |
-          {
-            echo "VITE_SUPABASE_URL=$VITE_SUPABASE_URL"
-            echo "VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY"
-            echo "VITE_CLOUD_API_URL=https://statflobot.store"
-          } > ui/client/.env
-
-      - name: Write server env file
-        shell: bash
-        run: echo "CLOUD_API_URL=https://statflobot.store" > ui/server/.env
-
-      - name: Install root bot deps
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
-        run: npm ci --omit=dev
-
-      - name: Verify root node_modules
-        shell: bash
-        run: |
-          echo "=== minimist ==="
-          ls node_modules/minimist/package.json
-          echo "=== playwright ==="
-          ls node_modules/playwright/package.json
-          echo "=== dotenv ==="
-          ls node_modules/dotenv/package.json
-
-      - name: Install UI client deps
-        working-directory: ui/client
-        run: npm install
-
-      - name: Build UI client
-        working-directory: ui/client
-        run: npm run build
-
-      - name: Install server deps
-        working-directory: ui/server
-        run: npm ci --omit=dev
-
-      - name: Install desktop deps
-        working-directory: desktop
-        run: npm install
-
-      - name: Verify version matches tag
-        shell: bash
-        run: |
-          PACKAGE_VERSION=$(node -p "require('./desktop/package.json').version")
-          TAG="${GITHUB_REF_NAME}"
-          EXPECTED_TAG="v${PACKAGE_VERSION}"
-          if [ "$TAG" != "$EXPECTED_TAG" ]; then
-            echo "ERROR: git tag '$TAG' does not match desktop/package.json v${PACKAGE_VERSION} (expected tag '${EXPECTED_TAG}')"
-            echo "Bump desktop/package.json version to match the tag before pushing."
-            exit 1
-          fi
-          echo "Version check passed: $TAG == v${PACKAGE_VERSION} ✓"
-
-      - name: Build and publish Windows x64
-        working-directory: desktop
+      - name: Reverify the original successful Windows build without overwriting it
         env:
           GH_TOKEN: ${{ github.token }}
-        run: npx electron-builder --win --x64 --publish always
-
-      - name: Verify packaged bot resources (Windows)
-        shell: bash
         run: |
-          RESOURCES="desktop/dist/win-unpacked/resources"
-          cmp src/statflo.js "$RESOURCES/src/statflo.js"
-          cmp src/smartlist-state.js "$RESOURCES/src/smartlist-state.js"
-          cmp src/control-readiness.js "$RESOURCES/src/control-readiness.js"
-          cmp src/page-structure.js "$RESOURCES/src/page-structure.js"
-          cmp src/diagnostic-privacy.js "$RESOURCES/src/diagnostic-privacy.js"
-          cmp src/dnc-activity.js "$RESOURCES/src/dnc-activity.js"
-          echo "=== src/main.js in packaged app ==="
-          ls "$RESOURCES/src/main.js" || { echo "FATAL: src/main.js missing from packaged app"; exit 1; }
-          echo "=== minimist in packaged node_modules ==="
-          ls "$RESOURCES/node_modules/minimist/package.json" || { echo "FATAL: minimist missing — root npm ci must run before packaging"; exit 1; }
-          echo "=== playwright in packaged node_modules ==="
-          ls "$RESOURCES/node_modules/playwright/package.json" || { echo "FATAL: playwright missing from packaged node_modules"; exit 1; }
-          echo "=== dotenv in packaged node_modules ==="
-          ls "$RESOURCES/node_modules/dotenv/package.json" || { echo "FATAL: dotenv missing from packaged node_modules"; exit 1; }
-          if find "desktop/dist/win-unpacked" \( -name '.env' -o -name '.env.*' \) | grep -q .; then
-            echo "FATAL: an env file was packaged into the Windows build"
-            exit 1
-          fi
-          echo "All Windows bot resources verified ✓ (no env files)"
+          set -euo pipefail
+          test "$(gh api repos/NickyVHDP/statflobot-private/actions/jobs/164813622748 --jq 'select(.name=="release-win" and .conclusion=="success")|.head_sha')" = "ad5e5be0fdc49b91dd35033d74b9697338256e86"
+          gh release download v1.5.93 --pattern latest.yml --pattern StatfloBot-windows.exe --pattern StatfloBot-windows.exe.blockmap --dir windows
+          echo "f59d07999e46dc9c7c0a43cfac95845ada9eb63439b66de91b938d7627d639fd  windows/latest.yml" | sha256sum -c -
+          echo "41e6c4d09de78571f167753af8d12cf4271ed0ca77498d368846f1b1006c6bde  windows/StatfloBot-windows.exe" | sha256sum -c -
+          echo "273ef413f91febd06abbf2395adde28ff8a2b866b5fb6d99352756bc63305c47  windows/StatfloBot-windows.exe.blockmap" | sha256sum -c -
+          tr -d '\r' < windows/latest.yml | grep -Fx 'version: 1.5.93'
+          node scripts/verify-update-metadata.js windows/latest.yml --platform win
 
-      - name: Verify latest.yml (hashes and sizes)
-        shell: bash
-        run: node scripts/verify-update-metadata.js desktop/dist/latest.yml --platform win
-
-      - name: Verify Windows release asset
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          ASSETS=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets --jq '[.assets[].name]|join("\n")')
-          echo "Release assets:"
-          echo "$ASSETS"
-          echo "$ASSETS" | grep -q 'StatfloBot-windows\.exe' || { echo "MISSING: StatfloBot-windows.exe"; exit 1; }
-          echo "Windows asset verified ✓"
-          # A corrected draft may already contain files. Verify the remote
-          # bytes, not just their names, before publishing to either platform.
-          for FILE in latest.yml StatfloBot-windows.exe StatfloBot-windows.exe.blockmap; do
-            LOCAL=$(sha256sum "desktop/dist/$FILE" | cut -d' ' -f1)
-            REMOTE=$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets --jq ".assets[] | select(.name==\"$FILE\") | .digest")
-            test "$REMOTE" = "sha256:$LOCAL"
-          done
-
-  # ── Publish: flip the verified draft to the public "latest" release ─────────
-  # Runs only when BOTH platform jobs succeeded, so no installed app can ever
-  # see a release whose metadata failed a guard or whose second architecture
-  # never finished uploading. Until this job runs, the release is a draft and is
-  # invisible to electron-updater.
   publish-release:
     needs: [release-mac, release-win]
     runs-on: ubuntu-latest
@@ -432,7 +274,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.93"
 
           # The release must still be the draft this run created. If something
           # already made it public, the exposure this whole design prevents has
@@ -475,7 +317,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v1.5.93"
+          set -euo pipefail
+          test "$(gh release view --repo NickyVHDP/statflobot-private --json tagName --jq .tagName)" = v1.5.92
+          test "$(gh api repos/NickyVHDP/statflobot-private/commits/v1.5.93 --jq .sha)" = "ad5e5be0fdc49b91dd35033d74b9697338256e86"
+          test "$(gh release view "$TAG" --repo NickyVHDP/statflobot-private --json databaseId,isDraft,isPrerelease --jq 'select(.isDraft and (.isPrerelease|not)) | .databaseId')" = 507058413
+          test "$(gh run view 53221664838 --repo NickyVHDP/statflobot-private --json status --jq .status)" = completed
+          gh release view "$TAG" --repo NickyVHDP/statflobot-private --json assets | node -e '
+            const {assets} = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const expected = {
+              "latest.yml": "f59d07999e46dc9c7c0a43cfac95845ada9eb63439b66de91b938d7627d639fd",
+              "StatfloBot-1.5.93-arm64-mac.zip": "65ffc4df7c7d80fe3684d7cc885fdbb2b410fb8da9f19c195fa9db2a05ca0de9",
+              "StatfloBot-1.5.93-arm64-mac.zip.blockmap": "b6babc893b9127f552b19a780d940d1000ab5b85a707c28cab68a094c7cfb24c",
+              "StatfloBot-1.5.93-mac.zip": "391fbf177008118a878c57f7487b05c7acaf3a86b468cad5caef4c6bd5224d0e",
+              "StatfloBot-1.5.93-mac.zip.blockmap": "6f3e9d938a892b3b011605aaf66d9f08a6e79f3d1b2bbe248a75558312948601",
+              "StatfloBot-windows.exe": "41e6c4d09de78571f167753af8d12cf4271ed0ca77498d368846f1b1006c6bde",
+              "StatfloBot-windows.exe.blockmap": "273ef413f91febd06abbf2395adde28ff8a2b866b5fb6d99352756bc63305c47",
+              "StatfloBot-mac-arm64.dmg": "b58366d34cf2ad4fe06aed83f580d9ccf1917a3b37d817f5f78691e4912689e7",
+              "StatfloBot-mac-arm64.dmg.blockmap": "2f98371fcefd3ada1e21fd03aa4a362eb5ffc4113a261b77a8e9ca7bab2fe290",
+              "StatfloBot-mac-x64.dmg": "812b70b498f624d39f374448453bacd829368e7a9215afa2a3d5178a8bf16329",
+              "StatfloBot-mac-x64.dmg.blockmap": "45ff48af1384cc0669ec2854d0027a9301203a7c944480aecd4e5479fa5e724f",
+              "latest-mac.yml": "d77bdf7589aa694e07139bf395c12476bab165c82a43bcffaa2d14c5bd092a15",
+              "StatfloBot-mac-apple-silicon.dmg": "b58366d34cf2ad4fe06aed83f580d9ccf1917a3b37d817f5f78691e4912689e7",
+              "StatfloBot-mac-intel.dmg": "812b70b498f624d39f374448453bacd829368e7a9215afa2a3d5178a8bf16329"
+            };
+            if (assets.length !== Object.keys(expected).length) throw Error("Unexpected asset count");
+            for (const [name,sha] of Object.entries(expected)) {
+              const file = assets.find(a => a.name === name);
+              if (!file || file.state !== "uploaded" || file.digest !== "sha256:"+sha) throw Error("Unverified asset: "+name);
+            }
+            console.log("All 14 tagged artifact digests verified");
+          '
           gh release edit "$TAG" \
             --repo NickyVHDP/statflobot-private \
             --draft=false \
