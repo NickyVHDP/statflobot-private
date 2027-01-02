@@ -147,14 +147,14 @@ test('no customer diagnostic prompt; owner-only inspection binds to the selected
   const inspector = page.getByRole('dialog', {name:'Selector Inspector'});
   const assertNoPrompt = async () => {
     assert.doesNotMatch(await page.locator('#app').innerText(),
-      /Save extra details|Support details|Review saved details|Selector Inspector|Download support file|Inspect controls/i);
+      /Save extra details|Support details|Review saved details|Selector Inspector|Download support file|Inspect controls|Run history automatically includes|button and layout checks/i);
     assert.equal((await getCalls('/api/selector-inspector')).length, 0);
     assert.equal((await getCalls(route)).length, 0);
     assert.equal((await getCalls(evidenceUrl(runId))).length, 0);
   };
   await start.waitFor();
-  await page.getByText(/Run history automatically includes/).waitFor();
-  assert.equal(await page.getByRole('link',{name:'Privacy'}).getAttribute('href'),'https://statflobot.store/privacy');
+  await page.getByRole('heading',{name:'Run Configuration'}).waitFor();
+  assert.equal(await page.getByRole('link',{name:/Privacy/}).count(), 0);
   await assertNoPrompt();
   await start.click();
   await page.waitForFunction(() => window.calls.some(c=>c.path === '/api/start'));

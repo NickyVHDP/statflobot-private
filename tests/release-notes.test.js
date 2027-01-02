@@ -26,7 +26,11 @@ test('1.5.97 explains safe skips, saved DNCs and failed runs once for everyone',
     assert.match(entry.changes[0].description, /messaged recently/);
     assert.match(entry.changes[1].description, /every line.*confirmed text opt-out.*confirms.*saved/);
     assert.match(entry.changes[2].description, /before retrying/);
-    assert.match(entry.action, /automatic checks/);
+    for (const version of ['1.5.97', '1.5.98']) {
+      const notice = release.getReleaseNotes(version, context);
+      assert.match(notice.action, /needs review/);
+      assert.doesNotMatch(JSON.stringify(notice), /automatic checks|diagnostic|selector|button and layout|login|credentials|access to your Statflo/i);
+    }
   }
   release.markReleaseNotesSeen('1.5.97');
   assert.equal(release.shouldShowReleaseNotes('1.5.97'), false);

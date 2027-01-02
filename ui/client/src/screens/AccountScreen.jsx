@@ -535,6 +535,14 @@ export default function AccountScreen({ user, account, backendDown, onSignOut, o
                   </button>
                 )
               )}
+              <a className="block w-fit text-xs text-slate-400 hover:text-slate-200 underline"
+                href="https://statflobot.store/privacy" target="_blank" rel="noopener noreferrer"
+                onClick={event => {
+                  if (window.electron?.openExternal) {
+                    event.preventDefault();
+                    window.electron.openExternal(event.currentTarget.href);
+                  }
+                }}>Privacy policy</a>
             </div>
           ) : (
             <div className="space-y-2">

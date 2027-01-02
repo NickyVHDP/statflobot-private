@@ -20,7 +20,7 @@ export const RELEASE_NOTES = {
         description: 'A problem prevented the run from finishing or every contact attempt failed. Check the summary before retrying, since some messages may already have been sent.',
       },
     ],
-    action: 'Run history now includes automatic checks for missing or blocked controls. These help me pinpoint problems and improve reliability without needing access to your Statflo account.',
+    action: 'If a result needs review, check the contact’s conversation or activity in Statflo before trying again.',
   },
   '1.5.93': {
     customerFacing: true,
