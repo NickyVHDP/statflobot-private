@@ -388,7 +388,7 @@ test('a confirmed DNC counts once, and an older DNC counter never proves a save'
   for (const item of [...runs, { dnc: 1, skipped: 0, skipReasons: { SKIPPED_DNC_SAVED: 1 } }]) {
     assert.equal(skipBreakdown(item).reduce((sum, row) => sum + row.count, 0), skippedTotal(item));
   }
-  assert.deepEqual(skipBreakdown(runs[2]).map(row => [row.reason, row.count]), [['SKIPPED_DNC_SAVED', 1], ['LEGACY_RESTRICTION', 1]]);
+  assert.deepEqual(skipBreakdown(runs[2]).map(row => [row.reason, row.count]), [['INCONSISTENT_RESTRICTION', 1], ['LEGACY_RESTRICTION', 1]]);
   for (const item of [runs[3], runs[4]]) assert.doesNotMatch(JSON.stringify(skipBreakdown(item)), /successfully logged/);
 });
 
@@ -440,7 +440,7 @@ test('mixed runs separate missing controls, incomplete reports, cooldowns and ac
     'cooldown', 'dnc', 'protected_skip', 'matching_message', 'technical_skip', 'uncertain_send',
     'unverified_dnc', 'unclear_skip', 'unclear_skip', 'unclear_skip', 'line_navigation',
   ]);
-  assert.deepEqual(data.runs.filter(r => !r.needsReview).map(r => r.id), ['cooldown', 'dnc', 'mixed', 'matching']);
+  assert.deepEqual(data.runs.filter(r => !r.needsReview).map(r => r.id), ['cooldown', 'mixed', 'matching']);
   assert.equal(data.runs[1].categoryLabel, 'DNC on all checked lines · account-wide status unverified');
   assert.doesNotMatch(data.runs[2].categoryLabel, /DNC|failed/i);
   assert.match(data.runs[6].categoryLabel, /No usable SMS controls/);
@@ -448,6 +448,41 @@ test('mixed runs separate missing controls, incomplete reports, cooldowns and ac
   assert.deepEqual(data.categories, { line_navigation: 1 });
   assert.deepEqual(data.versions, { '1.5.89': 1 });
   assert.doesNotMatch(JSON.stringify(data), /Private Person/);
+});
+
+test('owner separates protected and saved outcomes, unresolved skips, empty work and stopped runs', async t => {
+  const { filterOwnerRuns, ownerRunResult } = await import('../ui/client/src/lib/ownerRunReview.js');
+  const { summarizeReliability } = await import('../ui/client/src/lib/ownerAttention.js');
+  const empty = { ...example, mode: 'live', sent_count: 0, skipped_count: 0, skip_reasons: {} };
+  const safe = { ...empty, status: 'completed_no_sends', skipped_count: 3, dnc_count: 1,
+    skip_reasons: { SKIPPED_DNC_SAVED: 1, SKIPPED_ALL_LINES_RECENTLY_MESSAGED: 1, SKIPPED_MATCHING_MESSAGE: 1 } };
+  setup(t, [
+    { ...safe, id: 'safe' },
+    { ...safe, id: 'some-unknown', skipped_count: 4 },
+    { ...safe, id: 'stopped', status: 'stopped' },
+    { ...empty, id: 'no-work' },
+    { ...empty, id: 'draft', status: 'completed_no_sends', skipped_count: 1, skip_reasons: { SKIPPED_MATCHING_MESSAGE: 1 } },
+    { ...empty, id: 'contradiction', skip_reasons: { SKIPPED_DNC_SAVED: 1 } },
+    { ...empty, id: 'browser', status: 'browser_closed' },
+    { ...empty, id: 'failed', status: 'failed' },
+  ]);
+  const data = await (await get()).json();
+  const [good, partial, stopped, noWork, , conflict, browser, failed] = data.runs;
+  assert.deepEqual(filterOwnerRuns(data.runs, 'successful').map(r => r.id), ['safe', 'draft']);
+  assert.deepEqual(filterOwnerRuns(data.runs, 'review').map(r => r.id), ['some-unknown', 'contradiction', 'browser', 'failed']);
+  assert.deepEqual(data.runs.filter(r => r.needsReview).map(r => r.id), ['some-unknown', 'contradiction', 'browser', 'failed']);
+  assert.equal(data.failureCount, 1);
+  assert.equal(ownerRunResult(stopped).label, 'Stopped');
+  assert.equal(ownerRunResult(noWork).empty, true);
+  assert.equal(ownerRunResult(browser).label, 'Browser closed');
+  assert.equal(ownerRunResult(failed).counts.failed, 0);
+  assert.equal(ownerRunResult(conflict).counts.dncSaved, 0);
+  assert.equal(ownerRunResult(good).counts.safeSkips, 2);
+  assert.equal(ownerRunResult(good).counts.dncSaved, 1);
+  const counts = ownerRunResult(partial).counts;
+  assert.equal(counts.reviewSkips, 1);
+  assert.equal(counts.safeSkips + counts.dncSaved + counts.reviewSkips, partial.skipped_count);
+  assert.deepEqual(summarizeReliability(data).cleanLiveRuns, { clean: 2, total: 6, percent: 33.3 });
 });
 
 test('diagnostic headers only surface fixed counters; skip excerpts rebuild allowlisted events', async t => {
@@ -464,7 +499,7 @@ test('diagnostic headers only surface fixed counters; skip excerpts rebuild allo
   setup(t, [
     { ...example, id: 'partial', raw_log_sanitized },
     { ...example, id: 'legacy', sent_count: 0, raw_log_sanitized: raw_log_sanitized.split('\n').slice(2).join('\n') },
-    { ...example, id: 'protected', skip_reasons: { SKIPPED_ALL_LINES_DNC: 1 }, raw_log_sanitized },
+    { ...example, id: 'protected', skip_reasons: { SKIPPED_ALL_LINES_SMS_DNC: 1 }, raw_log_sanitized },
     { ...example, id: 'clean', skipped_count: 0, skip_reasons: {}, raw_log_sanitized },
     { ...example, id: 'failure', failed_count: 1, raw_log_sanitized: raw_log_sanitized.split('\n').slice(0, 5).join('\n') },
   ]);

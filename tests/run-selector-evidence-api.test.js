@@ -147,6 +147,26 @@ test('owner cannot load an unrelated, mismatched, expired or invalid attachment'
   assert.equal((await db.get()).status,404);
 });
 
+test('customer history preserves a partial-line warning without returning private evidence', async t => {
+  const db = await setup(t);
+  const base = { status:'completed', sent_count:1, skipped_count:0, failed_count:0, unexpected:'PRIVATE_field' };
+  db.runs.push({ ...base, raw_log_sanitized:'[INFO] [RUN_DIAGNOSTICS] {"v":1,"counts":{"line_uncertain":1}}' },
+    { ...base, raw_log_sanitized:'[INFO] [RUN_DIAGNOSTICS] {"v":1,"counts":{"sms_hidden":1}}' });
+  const result = await (await db.history()).json();
+  assert.equal(result.diagnosticsVisible, false);
+  assert.deepEqual(result.runs.map(row => [row.sent_count, row.lineReview]), [[1,true],[1,false]]);
+  assert.doesNotMatch(JSON.stringify(result), /raw_log|PRIVATE|RUN_DIAGNOSTICS|line_uncertain/);
+});
+
+test('history reports an engine mismatch without exposing the worker log', async t => {
+  const db = await setup(t);
+  db.runs.push({ status:'completed', sent_count:1, skipped_count:0, failed_count:0,
+    raw_log_sanitized:'[INFO] [RUN_ACCOUNTING] sent=1 safeSkips=0 dncSaved=0 reviewSkips=0 failed=0 duplicateSkipped=0 inconsistent=true lineReview=false assessment=review' });
+  const result = await (await db.history()).json();
+  assert.equal(result.runs[0].accountingMismatch, true);
+  assert.doesNotMatch(JSON.stringify(result), /raw_log|RUN_ACCOUNTING/);
+});
+
 test('legacy uploads, malformed evidence and failed history saves do not create attachments', async t => {
   const db = await setup(t);
   for (const payload of [undefined, { ...evidence, schema:'invalid' }, 'PRIVATE_bad']) {

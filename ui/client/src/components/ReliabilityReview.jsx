@@ -3,12 +3,36 @@ import { Activity, AlertTriangle, CheckCircle2, Download, Loader2, RefreshCw, Tr
 import { cleanExpiredDashboardHistory, fetchReliabilityReview } from '../lib/cloudApi.js';
 import { summarizeReliability } from '../lib/ownerAttention.js';
 import { incompleteSummary, runIncomplete, skipBreakdown } from '../lib/runGuidance.js';
-import { exportOwnerRun, filterOwnerRuns, ownerSkipGuidance } from '../lib/ownerRunReview.js';
+import { exportOwnerRun, filterOwnerRuns, ownerRunResult, ownerSkipGuidance } from '../lib/ownerRunReview.js';
 import RunFollowupThread from './RunFollowupThread.jsx';
 import SelectorInspector from './SelectorInspector.jsx';
 
 function formatDate(value) {
   return value ? new Date(value).toLocaleString() : 'Unknown date';
+}
+
+function RunTotals({ run, result, compact = false }) {
+  const { counts, clean, review, label } = result;
+  const items = [incompleteSummary(run) || `${counts.sent} sent`];
+  // Cloud skipped_count already includes saved DNCs. Split it, don't add to it.
+  if (counts.inconsistent) items.push('Counts disagree — review original record');
+  else {
+    if (!compact || counts.safeSkips) items.push(`${counts.safeSkips} safe skips`);
+    if (!compact || counts.dncSaved) items.push(`${counts.dncSaved} DNCs saved`);
+    if (!compact || counts.reviewSkips) items.push(`${counts.reviewSkips} skips to review`);
+  }
+  items.push(`${counts.failed} failed clients`);
+  if (counts.duplicates) items.push(`${counts.duplicates} duplicate rows`);
+  const tone = review ? '#fbbf24' : clean ? '#86efac' : '#94a3b8';
+  return (
+    <div className="text-[11px] mt-1 leading-relaxed">
+      <div className="flex items-center gap-1 font-medium" style={{ color: tone }}>
+        {review ? <AlertTriangle size={11} /> : clean ? <CheckCircle2 size={11} /> : null}
+        {label}
+      </div>
+      <div className="text-slate-400 tabular-nums">{items.join(' · ')}</div>
+    </div>
+  );
 }
 
 function SkipObservation({ feedback }) {
@@ -218,6 +242,7 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0, canInspe
 
   const runs = useMemo(() => filterOwnerRuns(data?.runs || [], filter), [data, filter]);
   const selected = runs.find(run => run.id === selectedId);
+  const result = selected && ownerRunResult(selected);
   const breakdown = skipBreakdown(selected);
   const health = useMemo(() => summarizeReliability(data), [data]);
 
@@ -276,7 +301,7 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0, canInspe
                   <div className="text-[10px]" style={{ color: '#475569' }}>Across recorded runs</div>
                 </div>
                 <div>
-                  <div className="text-[11px]" style={{ color: '#64748b' }}>Failures · last 24h</div>
+                  <div className="text-[11px]" style={{ color: '#64748b' }}>Runs with errors · 24h</div>
                   <div className="text-lg font-semibold" style={{ color: health.trendRatio > 1.5 ? '#f87171' : '#e2e8f0' }}>
                     {health.last24h}
                   </div>
@@ -330,9 +355,9 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0, canInspe
           <div className="flex flex-wrap gap-2 mb-3">
             {[
               ['all', `All runs (${data?.runs?.length ?? 0})`],
-              ['successful', 'Completed'],
-              ['review', `Needs review (${data?.needsReviewCount ?? data?.failureCount ?? 0})`],
-              ['skipped', `With skips (${filterOwnerRuns(data?.runs || [], 'skipped').length})`],
+              ['successful', 'Completed cleanly'],
+              ['review', `Needs review (${filterOwnerRuns(data?.runs || [], 'review').length})`],
+              ['skipped', `Skips or DNC (${filterOwnerRuns(data?.runs || [], 'skipped').length})`],
               ...(data?.feedbackAvailable ? [['feedback', `With feedback (${filterOwnerRuns(data.runs, 'feedback').length})`]] : []),
             ].map(([value, label]) => (
               <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)} className="rounded-lg px-3 py-1.5 text-xs" style={{ color: filter === value ? '#ddd6fe' : '#94a3b8', background: filter === value ? 'rgba(124,58,237,0.14)' : '#0e0e14', border: '1px solid #222233' }}>{label}</button>
@@ -352,10 +377,7 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0, canInspe
                     <span className="text-[10px] whitespace-nowrap" style={{ color: '#64748b' }}>{formatDate(run.created_at)}</span>
                   </div>
                   {run.actorName && <div className="text-[10px] truncate" style={{ color: '#64748b' }}>{run.actorEmail}</div>}
-                  <div className="text-[11px] mt-1 flex items-center gap-1" style={{ color: run.needsReview ? '#fbbf24' : '#86efac' }}>
-                    {run.needsReview ? <AlertTriangle size={11} /> : <CheckCircle2 size={11} />}
-                    {run.categoryLabel || 'Completed'} · {incompleteSummary(run) || `${run.sent_count} sent`} · {run.skipped_count} skipped · {run.failed_count} failed clients
-                  </div>
+                  <RunTotals run={run} result={ownerRunResult(run)} compact />
                   {run.skipFeedback && <div className="mt-1 text-[11px]" style={{ color: '#c4b5fd' }}>Skip feedback received</div>}
                 </button>
               ))}
@@ -371,27 +393,27 @@ export default function ReliabilityReview({ onLoaded, refreshToken = 0, canInspe
                   <div>
                     <div className="text-sm font-medium text-white">{selected.actorName || selected.actorEmail}</div>
                     {selected.actorName && <div className="text-[11px]" style={{ color: '#64748b' }}>{selected.actorEmail}</div>}
-                    <div className="text-[11px] mt-1 break-words" style={{ color: '#cbd5e1' }}>{selected.list_name || 'Unknown list'} · {selected.mode || 'Unknown mode'} · {selected.categoryLabel}</div>
+                    <div className="text-[11px] mt-1 break-words" style={{ color: '#cbd5e1' }}>
+                      {selected.list_name || 'Unknown list'} · {selected.mode || 'Unknown mode'}
+                      {selected.categoryLabel && selected.categoryLabel !== result.label && selected.category !== 'successful' && ` · ${selected.categoryLabel}`}
+                    </div>
                     <div className="text-[11px] mt-1" style={{ color: '#64748b' }}>{formatDate(selected.created_at)} · Runtime app {selected.app_version || 'unknown'} · {selected.platform || 'unknown platform'}</div>
-                    <div className="text-[11px] mt-1" style={{ color: '#94a3b8' }}>{incompleteSummary(selected) || `${selected.sent_count} sent`} · {selected.skipped_count} skipped · {selected.failed_count} failed clients</div>
+                    <RunTotals run={selected} result={result} />
                   </div>
                   {canInspect && <SelectorInspector runId={selected.id} />}
                   {selected.skipped_count > 0 && data.feedbackAvailable && <SkipObservation feedback={selected.skipFeedback} />}
                   {selected.skipped_count > 0 && (
                     <div className="rounded-lg p-3" style={{ background: 'rgba(245,158,11,0.07)', border: '1px solid rgba(245,158,11,0.18)' }}>
-                      <div className="text-[11px] font-semibold mb-2" style={{ color: '#fbbf24' }}>Skip breakdown</div>
+                      <div className="text-[11px] font-semibold mb-2" style={{ color: result.review ? '#fbbf24' : '#cbd5e1' }}>Skip breakdown · includes DNC</div>
                       {breakdown.length > 0 ? breakdown.map(item => (
                         <div key={item.reason} className="flex justify-between gap-3 text-[11px] mb-1">
-                          <span style={{ color: '#cbd5e1' }}>{item.label}</span><span style={{ color: '#fbbf24' }}>{item.count}</span>
+                          <span style={{ color: '#cbd5e1' }}>{item.label}</span><span className="tabular-nums text-slate-200">{item.count}</span>
                         </div>
                       )) : <div className="text-[11px]" style={{ color: '#94a3b8' }}>No breakdown saved for this run.</div>}
-                      {!runIncomplete(selected) && <p className="text-[11px] mt-2 pt-2" style={{ color: '#cbd5e1', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.5 }}>{ownerSkipGuidance(selected)}</p>}
+                      {!runIncomplete(selected) && !result.counts.inconsistent && <p className="text-[11px] mt-2 pt-2" style={{ color: '#cbd5e1', borderTop: '1px solid rgba(245,158,11,0.14)', lineHeight: 1.5 }}>{ownerSkipGuidance(selected)}</p>}
                     </div>
                   )}
                   <DiagnosticChecks run={selected} />
-                  {!selected.reportableFailure && !selected.needsReview && (
-                    <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2" style={{ color: '#86efac', background: 'rgba(34,197,94,0.08)' }}><CheckCircle2 size={14} /> This run completed without a reportable automation failure.</div>
-                  )}
                   <RunFollowupThread run={selected} owner />
                 </div>
               )}

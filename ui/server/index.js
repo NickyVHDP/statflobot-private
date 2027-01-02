@@ -676,6 +676,10 @@ function parseStats(line, stats = state.stats) {
     ].includes(result[2])) stats._runError = result[2];
     return true;
   }
+  if (text === '[CONTROL_OBSERVATION] line_uncertain') {
+    stats.lineReview = true;
+    return true;
+  }
   const reasonMatch = text.match(/^\[RUN_SKIP_REASON\]\s+reason=(SKIPPED_[A-Z0-9_]{1,80})\s+total=(\d+)$/);
   if (reasonMatch) {
     stats.skipReasons ??= {};

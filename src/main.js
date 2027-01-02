@@ -637,10 +637,10 @@ async function main() {
         case 'cooldown-skipped':
         case 'skipped':
           stats.skipped++;
-          if (outcome.reason) {
-            stats.skipReasons[outcome.reason] = (stats.skipReasons[outcome.reason] ?? 0) + 1;
-            logger.info(`[RUN_SKIP_REASON] reason=${outcome.reason} total=${stats.skipReasons[outcome.reason]}`);
-          }
+          // A bare skip is a review item, never proof of a cooldown.
+          if (!outcome.reason) outcome.reason = 'SKIPPED_UNKNOWN_RESULT';
+          stats.skipReasons[outcome.reason] = (stats.skipReasons[outcome.reason] ?? 0) + 1;
+          logger.info(`[RUN_SKIP_REASON] reason=${outcome.reason} total=${stats.skipReasons[outcome.reason]}`);
           consecutiveErrors = 0;
           clientIndex++;
           break;

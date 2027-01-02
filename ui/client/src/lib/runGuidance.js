@@ -1,3 +1,6 @@
+import { outcomeBreakdown } from '../../../../monetization/web/lib/runOutcomes.js';
+export { outcomeBreakdown };
+
 const LABELS = {
   SKIPPED_MATCHING_MESSAGE: 'Latest outbound message already matches',
   SKIPPED_DRAFT_CHANGED: 'Draft changed or unavailable · not sent',
@@ -65,14 +68,14 @@ export function skipBreakdown(run) {
   const saved = Math.max(0, Number(counts.SKIPPED_DNC_SAVED) || 0);
   // New saves count in both the DNC counter and the reason map. A legacy
   // counter alone, or a reason without its matching count, is not proof.
-  const inconsistent = saved > 0 && (!Number.isSafeInteger(saved) || saved > dnc || saved > skippedTotal(run));
+  const inconsistent = saved > 0 && outcomeBreakdown(run).dncSaved !== saved;
   const reasons = Object.entries(counts)
     .filter(([reason]) => reason !== 'SKIPPED_DNC_SAVED' || !inconsistent)
     .map(([reason, count]) => ({ reason, label: skipReasonLabel(reason), count: Math.max(0, Number(count) || 0) }))
     .filter(item => item.count > 0)
     .sort((a, b) => b.count - a.count);
   if (inconsistent) reasons.push({ reason: 'INCONSISTENT_RESTRICTION', label: 'Account update unverified · check Statflo', count: saved });
-  else if (dnc > saved) reasons.push({ reason: 'LEGACY_RESTRICTION', label: 'Legacy restriction · account-wide status unverified', count: dnc - saved });
+  if (dnc > saved) reasons.push({ reason: 'LEGACY_RESTRICTION', label: 'Legacy restriction · account-wide status unverified', count: dnc - saved });
   return reasons;
 }
 
@@ -100,18 +103,9 @@ export function completionStatus(stats, exitCode) {
 
 export function runNeedsReview(run) {
   if (runIncomplete(run) || runFailed(run) || ['browser_closed', 'stopped', 'completed_with_errors'].includes(run?.status)) return true;
-  const breakdown = skipBreakdown(run);
-  if (breakdown.some(item => TECHNICAL_REASONS.has(item.reason))) return true;
-  const failed = Number(run?.failed_count ?? run?.failed) || 0;
-  const sent = Number(run?.sent_count ?? run?.messaged) || 0;
-  const skipped = skippedTotal(run);
-  if (failed > 0) return true;
-  if (run?.status !== 'completed_no_sends' && (sent > 0 || !skipped)) return false;
-  // A zero-send run is normal only when every skip is accounted for.
-  return !skipped || breakdown.some(({ reason }) =>
-    reason !== 'SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE' && reason !== 'SKIPPED_ALL_LINES_RECENTLY_MESSAGED' &&
-    reason !== 'SKIPPED_MIXED_LINE_BLOCKS' && reason !== 'SKIPPED_ALL_LINES_SMS_DNC' && reason !== 'SKIPPED_DNC_SAVED'
-  ) || breakdown.reduce((sum, item) => sum + item.count, 0) !== skipped;
+  const counts = outcomeBreakdown(run);
+  if (counts.failed || counts.inconsistent || counts.lineReview || counts.reviewSkips) return true;
+  return run?.status === 'completed_no_sends' && !skippedTotal(run);
 }
 
 export function runGuidance(run) {
@@ -156,7 +150,10 @@ export function runGuidance(run) {
   if (reasons.includes('SKIPPED_DNC_NOT_LOGGED')) {
     return 'StatfloBot stopped before submitting the DNC activity. Review the account and its restrictions in Statflo.';
   }
-  if (reasons.length === 0 && Number(run?.dnc_count ?? run?.dnc ?? 0) === 0) {
+  if (run?.lineReview) {
+    return 'A line needs review. Check its history in Statflo before retrying. A recorded send on another line still counts.';
+  }
+  if (reasons.length === 0 && !Number(run?.sent_count ?? run?.messaged) && !Number(run?.dnc_count ?? run?.dnc)) {
     return 'This run sent no messages, but this older report did not save the skip breakdown. Confirm the contacts were not messaged in Statflo before rerunning.';
   }
   if (reasons.includes('SKIPPED_HOLD_UNVERIFIED')) {
@@ -183,6 +180,9 @@ export function runGuidance(run) {
   const skipped = skippedTotal(run);
   if (breakdown.reduce((sum, item) => sum + item.count, 0) !== skipped) {
     return 'The recorded reasons do not account for every skip. Check the message history in Statflo before retrying.';
+  }
+  if (outcomeBreakdown(run).inconsistent) {
+    return 'The recorded totals do not agree. Check Statflo before retrying any contact.';
   }
   if (reasons.includes('SKIPPED_MATCHING_MESSAGE')) {
     return 'The latest message already matched the draft for one or more contacts. No new message was sent to those contacts. Review the breakdown before retrying.';

@@ -20,6 +20,7 @@ const chalk = require('chalk');
 const config = require('./config');
 const { redactDiagnosticLine } = require('./diagnostic-privacy');
 const { normalizeAppVersion } = require('./run-version');
+const { outcomeBreakdown } = require('./runOutcomes');
 const runAppVersion = normalizeAppVersion(process.env.STATFLOBOT_APP_VERSION) || 'unknown';
 
 // Ensure the logs directory exists
@@ -28,6 +29,9 @@ fs.mkdirSync(config.logsDir, { recursive: true });
 // One log file per run, named by start timestamp
 const runTimestamp = new Date().toISOString().replace(/[:.]/g, '-');
 const logFilePath  = path.join(config.logsDir, `run-${runTimestamp}.log`);
+// One worker process owns one run log. A sent contact can still have an
+// unchecked second line; retain that fact without incrementing client totals.
+let lineReview = false;
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
 
@@ -39,6 +43,7 @@ function ts() {
 // arbitrary objects (including their property names) are not log fields.
 function write(level, message) {
   const msg = redactDiagnosticLine(message);
+  if (msg === '[CONTROL_OBSERVATION] line_uncertain') lineReview = true;
   const record = { ts: ts(), appVersion: runAppVersion, level, msg };
   fs.appendFileSync(logFilePath, JSON.stringify(record) + '\n', 'utf8');
   return record;
@@ -95,8 +100,20 @@ const logger = {
     console.log(`  Mode      : ${chalk.red('LIVE')}`);
     console.log(`  Processed : ${stats.processed}`);
     console.log(`  Messaged  : ${chalk.green(stats.messaged)}`);
-    if (stats.dnc > 0) console.log(`  DNC outcomes: ${chalk.yellow(stats.dnc)}`);
-    console.log(`  Skipped   : ${stats.skipped}`);
+    const outcome = outcomeBreakdown(stats);
+    console.log(`  Safe skips: ${outcome.safeSkips}`);
+    console.log(`  DNC saved : ${outcome.dncSaved}`);
+    console.log(`  Skips to review: ${outcome.reviewSkips}`);
+    if (outcome.inconsistent) console.log('  Counts need review: run totals do not agree');
+    const unresolved = lineReview || outcome.lineReview;
+    const assessment = ['failed', 'error'].includes(status) ? 'run_failed'
+      : ['stopped', 'browser_closed'].includes(status) ? 'stopped'
+      : ['incomplete', 'sign_in_required'].includes(status) ? 'incomplete'
+      : outcome.failed || status === 'completed_with_errors' ? 'client_errors'
+      : !['completed', 'completed_no_sends'].includes(status) || unresolved || outcome.reviewSkips || outcome.inconsistent ? 'review'
+      : outcome.sent || outcome.safeSkips || outcome.dncSaved ? 'clean' : 'no_contacts';
+    console.log('  Assessment: ' + assessment.replaceAll('_', ' '));
+    write('info', `[RUN_ACCOUNTING] sent=${outcome.sent} safeSkips=${outcome.safeSkips} dncSaved=${outcome.dncSaved} reviewSkips=${outcome.reviewSkips} failed=${outcome.failed} duplicateSkipped=${outcome.duplicates} inconsistent=${outcome.inconsistent} lineReview=${unresolved} assessment=${assessment}`);
     // Break skips down by cause so DNC / already-messaged clients are readable
     // at a glance instead of looking like unexplained non-sends.
     for (const [reason, count] of Object.entries(stats.skipReasons ?? {})) {

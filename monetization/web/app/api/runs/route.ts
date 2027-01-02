@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
 import { isAdminEmail } from '@/lib/admin';
+import { needsLineReview, runDiagnostics } from '@/lib/reliability';
+import { outcomeBreakdown } from '../../../lib/runOutcomes.js';
 import { isUuid, redactDiagnosticText, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
 import { cleanRunEvidence } from '../../../lib/selectorEvidence.cjs';
 
@@ -43,13 +45,12 @@ export async function GET(req: NextRequest) {
   const svc = createServiceClient();
   // Customers receive summaries only. Raw diagnostics remain server-side so a
   // history screen can never expose automation internals or customer data.
-  // The owner/admin projection intentionally includes the diagnostic excerpt.
-  const projection = isAdminEmail(user.email)
-    ? 'id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, dnc_count, duplicate_skipped_count, skip_reasons, raw_log_sanitized, app_version, platform'
-    : 'id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, dnc_count, duplicate_skipped_count, skip_reasons, app_version, platform';
+  const diagnosticsVisible = isAdminEmail(user.email);
+  const summaryColumns = 'id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, dnc_count, duplicate_skipped_count, skip_reasons, app_version, platform';
+  const visibleFields = summaryColumns.split(', ');
   const { data, error, count } = await svc
     .from('bot_runs')
-    .select(projection, { count: 'exact' })
+    .select(summaryColumns + ', raw_log_sanitized', { count: 'exact' })
     .eq('user_id', user.id)
     .gte('created_at', cutoff)
     .order('created_at', { ascending: false })
@@ -60,17 +61,24 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Failed to load run history' }, { status: 500 });
   }
 
-  const runs = (data ?? []).map((run: { raw_log_sanitized?: string | null }) =>
-    run.raw_log_sanitized
-      ? { ...run, raw_log_sanitized: sanitizeSupportDiagnosticText(run.raw_log_sanitized) }
-      : run
-  );
+  const runs = (data ?? []).map((run: Record<string, unknown>) => {
+    const log = typeof run.raw_log_sanitized === 'string' ? run.raw_log_sanitized : null;
+    const accounting = outcomeBreakdown(run);
+    // A sent contact can also have an unresolved line. Return a flag, not
+    // the underlying evidence or any extra fields from the database.
+    return {
+      ...Object.fromEntries(visibleFields.map(key => [key, run[key]])),
+      accountingMismatch: accounting.inconsistent,
+      lineReview: accounting.lineReview || needsLineReview(runDiagnostics(log), log),
+      ...(diagnosticsVisible && log ? { raw_log_sanitized: sanitizeSupportDiagnosticText(log) } : {}),
+    };
+  });
   return NextResponse.json({
     ok: true,
     retentionDays: HISTORY_DAYS,
     totalCount: count ?? runs.length,
     truncated: (count ?? runs.length) > runs.length,
-    diagnosticsVisible: isAdminEmail(user.email),
+    diagnosticsVisible,
     runs,
   });
 }

@@ -76,8 +76,11 @@ test('runtime still tries the next phone line and refuses unsafe DNC writes', ()
 });
 
 test('owner review distinguishes all-skipped runs and shows the reason breakdown', () => {
-  assert.match(routeSource, /const allSkipped = run\.sent_count === 0 && run\.skipped_count > 0/);
+  assert.match(classifierSource, /outcomeBreakdown\(run\)/);
   assert.match(routeSource, /needsReviewCount/);
   assert.match(reviewSource, /Skip breakdown/);
-  assert.match(reviewSource, /run\.needsReview/);
+  assert.match(reviewSource, /ownerRunResult\(run\)/);
+  assert.match(reviewSource, /counts\.safeSkips/);
+  assert.match(reviewSource, /counts\.dncSaved/);
+  assert.match(reviewSource, /counts\.reviewSkips/);
 });

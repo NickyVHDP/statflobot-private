@@ -3178,19 +3178,25 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
     logger.info(`[EVERYONE_LINE_START] index=${lineIdx} displayLine=${lineIdx + 1} client="${clientName}" key=${lineKey}`);
 
     // Re-query lines on the current page state — no reload before line 0.
-    const freshLines = lineIdx === 0 ? initialLines : await restoredFirstSmsLines(page, initialLines, clientProfileUrl);
-    const targetLine  = freshLines.find(l => l.key === lineKey);
-    if (!targetLine) {
-      logger.warn(`[EVERYONE_LINE_SKIPPED] index=${lineIdx} displayLine=${lineIdx + 1} reason=not-available key=${lineKey}`);
-      // Record it: without this the line report was shorter than totalLines and
-      // the summary tallies did not add up to the number of lines detected.
-      recordLine(lineIdx + 1, 'unavailable', `line ${lineKey} no longer present`);
-      // Still need to reload for subsequent lines even if this one was skipped.
-      if (lineIdx < totalLines - 1) {
-        await navigationWithNetworkRetry(page, clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout }, 'everyone-mode-1st-reload');
-        await waitForClientDetailReady(page, 'statusFilter');
+    let targetLine;
+    try {
+      const freshLines = lineIdx === 0 ? initialLines : await restoredFirstSmsLines(page, initialLines, clientProfileUrl);
+      targetLine = freshLines.find(l => l.key === lineKey);
+      if (!targetLine) {
+        logger.warn(`[EVERYONE_LINE_SKIPPED] index=${lineIdx} displayLine=${lineIdx + 1} reason=not-available key=${lineKey}`);
+        recordLine(lineIdx + 1, 'unavailable', `line ${lineKey} no longer present`);
+        if (lineIdx < totalLines - 1) {
+          await navigationWithNetworkRetry(page, clientProfileUrl, { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout }, 'everyone-mode-1st-reload');
+          await waitForClientDetailReady(page, 'statusFilter');
+        }
+        continue;
       }
-      continue;
+    } catch (error) {
+      // A later restore cannot undo an accepted send. The final line report
+      // flags the incomplete walk without trying another recipient.
+      if (!anySent) throw error;
+      logger.warn('[SMS_LINE_PROFILE_RESTORE_FAILED] Stopped this account after a confirmed send; remaining lines not attempted');
+      break;
     }
     const targetButton = targetLine.handle;
 
@@ -3261,6 +3267,7 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
     } catch (lineErr) {
       if (lineErr.isUncertainSend || lineErr.isDraftChanged || lineErr.isSendConflict) {
         if (!anySent) throw lineErr;
+        observe('line_uncertain');
         break; // keep earlier confirmed sends, but no further actions on this account
       }
       if (!isPageAlive(page) || lineErr.message?.includes('Target page, context or browser has been closed')) {
@@ -3317,6 +3324,11 @@ async function runFirstAttemptEveryoneMode(page, ctx) {
     `dnc=${dncCount} recentlyMessaged=${cooldownCount} noCompose=${noComposeCount} errors=${errorCount}`
   );
 
+  if ((anySent || lineReport.some(line => line.state === 'matching-message')) &&
+      (initialLines.length > lineReport.length || lineReport.some(line =>
+        !['sent','dnc','recently-messaged','matching-message','uncertain'].includes(line.state)))) {
+    observe('line_uncertain');
+  }
   if (anySent) {
     logger.info(`[CLIENT_FINAL_DECISION] client="${clientName}" result=sent reason=everyone-sent-${sentCount}-line(s)`);
     return { result: 'messaged', reason: `everyone-sent-${sentCount}-lines`, sentCount, lineReport };
@@ -3399,9 +3411,11 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
   const primaryKey = primary.destination?.number && 'tel:' + primary.destination.number;
   if (primaryHandled && !primaryKey) {
     observe('sms_identity_ambiguous');
+    observe('line_uncertain');
     return anySent ? 'messaged' : directSkip();
   }
 
+  let remainingAfterLine = 0;
   try {
     await dismissOneSignalOverlay(page);
     const accountIntent = await clickViewAccount(page);
@@ -3423,6 +3437,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
     let enabledLines = await keySmsLineHandles(scan.enabled);
     const smsBinding = bindSmsProfile(enabledLines, accountIntent, cardTarget);
     if (enabledLines.length && !smsBinding) {
+      if (anySent) observe('line_uncertain');
       return anySent ? 'messaged' : { result: 'skipped', reason: SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
     }
     if (primaryHandled) {
@@ -3430,6 +3445,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       if (!sameSmsContact(primary.destination, profile) ||
           !hasLineBoundIdentity(enabledLines) || !smsBinding.keys.has(primaryKey)) {
         observe('sms_identity_ambiguous');
+        observe('line_uncertain');
         return anySent ? 'messaged' : directSkip();
       }
       enabledLines = enabledLines.filter(line => line.key !== primaryKey);
@@ -3443,6 +3459,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       : enabledLines.map(l => l.key);
     const totalLines   = lineKeys.length;
     if (keysAreAmbiguous && enabledLines.length > 1) {
+      observe('line_uncertain');
       logger.warn(
         `[EVERYONE_LINE_WALK_RESTRICTED] client=${clientNum} — SMS lines are not identified by phone number; ` +
         `messaging only line 1 of ${enabledLines.length} to rule out a duplicate send`
@@ -3453,6 +3470,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
 
     for (let lineIdx = 0; lineIdx < totalLines; lineIdx++) {
       const lineKey = lineKeys[lineIdx];
+      remainingAfterLine = totalLines - lineIdx - 1;
       logger.info(`[EVERYONE_LINE_START] index=${lineIdx} displayLine=${lineIdx + 1} client=${clientNum}`);
       logger.info(`[EVERYONE_NEXTACTION_LINE_ATTEMPT] line=${lineIdx + 1}/${totalLines} client=${clientNum}`);
       logger.info(`[SMS_LINE_CLICK_TARGET] index=${lineIdx} displayLine=${lineIdx + 1} total=${totalLines}`);
@@ -3462,11 +3480,15 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
         logger.info(`[EVERYONE_LINE_PROFILE_RESTORE_NEEDED] line=${lineIdx + 1}`);
         if (!isPageAlive(page)) {
           logger.warn('[PAGE_CLOSED_GRACEFUL_STOP] page closed before restore — stopping Everyone Mode');
+          observe('line_uncertain');
           break;
         }
         enabledLines = await keySmsLineHandles(await restoreProfileAndRequerySmsLines(page, smsBinding, dispatched));
         dispatched = false;
-        if (!hasLineBoundIdentity(enabledLines)) break;
+        if (!hasLineBoundIdentity(enabledLines)) {
+          observe('line_uncertain');
+          break;
+        }
         logger.info(`[EVERYONE_LINE_REQUERY_READY] line=${lineIdx + 1} enabled=${enabledLines.length}`);
         await waitForEveryoneModeReady(page, `profile-restore-line${lineIdx + 1}`);
         const rateDelay = 1200 + Math.floor(Math.random() * 800);
@@ -3512,6 +3534,7 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       logger.info(`[EVERYONE_SMS_COMPOSER_WAIT_AFTER_LINE_CLICK_START] line=${lineIdx + 1}`);
       const composerResult = await waitForComposerAfterSmsLineClick(page, 13000, targetLine);
       if (composerResult.reason === 'identity-changed' || composerResult.reason === 'blocked') {
+        if (anySent) observe('line_uncertain');
         return anySent ? 'messaged' : { result: 'skipped', reason: composerResult.reason === 'blocked'
           ? SKIP_REASONS.HOLD_UNVERIFIED : SKIP_REASONS.LINES_NOT_FULLY_ATTEMPTED };
       }
@@ -3622,16 +3645,21 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
       }
     }
   } catch (fallbackErr) {
+    if (remainingAfterLine > 0 && (fallbackErr.isLineRestriction || fallbackErr.isRecentMessage)) {
+      observe('line_uncertain');
+    }
     if (fallbackErr.isLineRestriction && fallbackErr.kind === 'dnc') {
       dncBlockedCount++;
     } else if (fallbackErr.isRecentMessage) {
       cooldownBlockedCount++;
     } else if (fallbackErr.isUncertainSend || fallbackErr.isDraftChanged || fallbackErr.isSendConflict) {
+      if (anySent) observe('line_uncertain');
       if (anySent) return 'messaged';
       throw fallbackErr;
     } else if (!isPageAlive(page) || fallbackErr.message?.includes('Target page, context or browser has been closed') || fallbackErr.message?.includes('Target closed')) {
       logger.warn('[USER_CLOSED_BROWSER_GRACEFUL_STOP] browser closed during Everyone Mode — stopping gracefully');
       logger.info(`[RUN_STOPPED_PAGE_CLOSED] client=${clientNum}`);
+      if (anySent) observe('line_uncertain');
       return anySent ? 'messaged' : 'skipped';
     } else {
       if (!profileOpened) observe('profile_unavailable');
@@ -3643,6 +3671,9 @@ async function runNextActionEveryoneMode(page, clientNum, listConfig, mode, dela
   logger.info(`[EVERYONE_NEXTACTION_COMPLETE] client=${clientNum} anySent=${anySent} cooldownBlocked=${cooldownBlockedCount} dncBlocked=${dncBlockedCount} unavailable=${unavailableLineCount}`);
   logger.info(`[CLIENT_LINE_SUMMARY] client=${clientNum} mode=everyone-next dnc=${dncBlockedCount} recentlyMessaged=${cooldownBlockedCount} unavailable=${unavailableLineCount}`);
 
+  if ((anySent || matchingMessage) && (!profileOpened || missingComposerCount || unavailableLineCount || timeoutCount)) {
+    observe('line_uncertain');
+  }
   if (!anySent && matchingMessage) return matchingMessageSkip();
   if (!anySent && directCooldown && !detectedLines) return directSkip();
   if (!anySent && !profileOpened) return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
@@ -3683,7 +3714,7 @@ async function processClient(page, rowIndex, runConfig) {
     if (navMode === 'nextActionFilter') {
       // 2nd / 3rd Attempt: clients are in the Conversations Smart Lists view.
       selectedCard = await openSmartListClient(page, runConfig);
-      if (!selectedCard) return 'skipped';
+      if (!selectedCard) return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
       // Gate: wait for the conversation/compose view to be ready before typing.
       await waitForClientDetailReady(page, 'nextActionFilter');
     } else {
@@ -3698,7 +3729,7 @@ async function processClient(page, rowIndex, runConfig) {
 
       if (rowIndex >= linkCount) {
         logger.info(`Row ${rowIndex} no longer in list — may have been removed`);
-        return 'skipped';
+        return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
       }
 
       // Read name and href before clicking — locator re-queries DOM each time.
@@ -3757,7 +3788,7 @@ async function processClient(page, rowIndex, runConfig) {
           const freshCount = await freshLinks.count().catch(() => 0);
           if (rowIndex >= freshCount) {
             logger.info(`Row ${rowIndex} no longer in list after reacquire`);
-            return 'skipped';
+            return { result: 'skipped', reason: 'SKIPPED_ACCOUNT_VIEW_UNAVAILABLE' };
           }
           logger.info('Reacquired client row successfully');
           await freshLinks.nth(rowIndex).scrollIntoViewIfNeeded();
@@ -3942,7 +3973,7 @@ async function processClient(page, rowIndex, runConfig) {
         const remKey = clientKey || normalizeClientName(clientName);
         if (remKey) runConfig.processedClients?.add(remKey);
       } catch { /* non-critical */ }
-      return 'skipped';
+      return { result: 'skipped', reason: SKIP_REASONS.HOLD_UNVERIFIED };
     }
     // Structured failure summary — makes post-run log inspection actionable
     let lastUrl = 'unknown';
@@ -5171,7 +5202,9 @@ async function runNextActionList(page, runConfig, liveStats = null) {
       // The multi-line flows report { result, reason }; older paths report a
       // bare string. Normalize both before any stats or logging happen.
       const outcomeResult = typeof outcome === 'string' ? outcome : (outcome?.result ?? 'skipped');
-      const outcomeReason = typeof outcome === 'string' ? outcome : (outcome?.reason ?? outcome?.result ?? 'unknown');
+      const outcomeReason = ['skipped', 'cooldown-skipped'].includes(outcomeResult)
+        ? (outcome?.reason || 'SKIPPED_UNKNOWN_RESULT')
+        : (typeof outcome === 'string' ? outcome : (outcome?.reason ?? outcome?.result ?? 'unknown'));
 
       // Remember this client for ALL outcomes — prevents re-clicking the same card
       // if Statflo is slow to remove it from the list after processing.

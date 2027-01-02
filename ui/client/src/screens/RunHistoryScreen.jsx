@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, Check, Copy, Download, History, LifeBuoy, Loader2, RefreshCw, Send, SkipForward } from 'lucide-react';
+import { AlertCircle, Check, Copy, Download, History, LifeBuoy, Loader2, RefreshCw, Send, ShieldCheck, SkipForward } from 'lucide-react';
 import { getAccessToken } from '../lib/cloudApi.js';
-import { incompleteSummary, runFailed, runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
+import { incompleteSummary, outcomeBreakdown, runFailed, runGuidance, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
 import RunFollowupThread from '../components/RunFollowupThread.jsx';
 
 const STATUS = {
   completed: { label: 'Complete', color: '#86efac', bg: 'rgba(34,197,94,0.10)' },
+  no_contacts: { label: 'No contacts processed', color: '#94a3b8', bg: 'rgba(148,163,184,0.10)' },
   completed_with_errors: { label: 'Client errors', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
   completed_no_sends: { label: 'Needs review', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
   incomplete: { label: 'Incomplete', color: '#fbbf24', bg: 'rgba(251,191,36,0.10)' },
@@ -22,6 +23,7 @@ function historyStatus(run) {
   if (run.status === 'completed' && runNeedsReview(run)) {
     return Number(run.failed_count) > 0 ? STATUS.completed_with_errors : STATUS.completed_no_sends;
   }
+  if (run.status === 'completed' && !run.sent_count && !run.messaged && !run.skipped_count && !run.skipped && !run.dnc) return STATUS.no_contacts;
   return STATUS[run.status] || STATUS.recorded;
 }
 
@@ -32,17 +34,26 @@ function formatDate(value) {
   }).format(new Date(value));
 }
 
+function countLabel(counts, key) {
+  return counts.inconsistent && !counts[key] && ['safeSkips', 'dncSaved', 'reviewSkips'].includes(key) ? '—' : counts[key];
+}
+
 function buildSummary(run) {
+  const counts = outcomeBreakdown(run);
   return [
     'StatfloBot Run Summary',
     `Date: ${formatDate(run.created_at)}`,
     `List: ${run.list_name || 'Unknown'}`,
     `Mode: ${run.mode || 'Unknown'}`,
-    `Status: ${run.status}`,
+    `Status: ${historyStatus(run).label} (recorded: ${run.status})`,
     incompleteSummary(run),
-    `Clients reached: ${run.sent_count}  Skipped: ${run.skipped_count}  Failed clients: ${run.failed_count}`,
+    counts.inconsistent ? 'Counts need review. A dash means the count could not be verified.' : '',
+    `Clients marked sent: ${countLabel(counts, 'sent')} (not delivery confirmation)`,
+    `Safe skips: ${countLabel(counts, 'safeSkips')}  DNCs saved: ${countLabel(counts, 'dncSaved')}`,
+    `Skips to review: ${countLabel(counts, 'reviewSkips')}  Failed clients: ${counts.failed}`,
+    counts.lineReview ? 'Check line activity before retrying.' : '',
     ...skipBreakdown(run).map(item => `${item.label}: ${item.count}`),
-    `Duplicate rows ignored: ${run.duplicate_skipped_count ?? 0}`,
+    `Duplicate rows ignored: ${countLabel(counts, 'duplicates')}`,
     run.app_version ? `App version: ${run.app_version}` : '',
     run.platform ? `Platform: ${run.platform}` : '',
     '',
@@ -64,14 +75,27 @@ async function loadCloudHistory() {
   return data;
 }
 
-function SummaryCard({ Icon, label, value, color }) {
+function SummaryCard({ Icon, label, value, color, detail }) {
   return (
     <div className="rounded-xl border p-4" style={{ background: '#13131a', borderColor: '#1e1e2e' }}>
-      <div className="flex items-center gap-2 mb-2 text-xs" style={{ color: '#64748b' }}>
-        <Icon size={14} style={{ color }} /> {label}
+      <div className="flex items-center gap-2 mb-2 text-xs text-slate-400">
+        <Icon className="shrink-0" size={14} style={{ color }} /> {label}
       </div>
       <div className="text-2xl font-semibold" style={{ color: '#f1f5f9' }}>{value}</div>
+      {detail && <div className="mt-1 text-xs text-slate-400">{detail}</div>}
     </div>
+  );
+}
+
+function OutcomeCards({ counts }) {
+  return (
+    <>
+      <SummaryCard Icon={Send} label="Marked sent" value={countLabel(counts, 'sent')} color="#86efac" />
+      <SummaryCard Icon={SkipForward} label="Safe skips" value={countLabel(counts, 'safeSkips')} color="#7dd3fc" />
+      <SummaryCard Icon={ShieldCheck} label="DNCs saved" value={countLabel(counts, 'dncSaved')} color="#86efac" />
+      <SummaryCard Icon={AlertCircle} label="Skips to review" value={countLabel(counts, 'reviewSkips')} color={counts.reviewSkips ? '#fbbf24' : '#64748b'} />
+      <SummaryCard Icon={AlertCircle} label="Failed clients" value={countLabel(counts, 'failed')} color={counts.failed ? '#f87171' : '#64748b'} />
+    </>
   );
 }
 
@@ -79,14 +103,14 @@ function SkipDetails({ run }) {
   const items = skipBreakdown(run);
   if (Number(run?.skipped_count || 0) === 0 && items.length === 0) return null;
   return (
-    <div className="rounded-lg p-3 mb-3" style={{ background: 'rgba(245,158,11,0.07)', border: '1px solid rgba(245,158,11,0.18)' }}>
-      <div className="text-xs font-semibold mb-2" style={{ color: '#fbbf24' }}>Why contacts were skipped</div>
+    <div className="rounded-lg p-3 mb-3" style={{ background: '#0a0a0f', border: '1px solid #1e1e2e' }}>
+      <div className="text-xs font-semibold mb-2 text-slate-200">Why contacts were skipped or marked DNC</div>
       {items.length > 0 ? (
         <div className="space-y-1.5">
           {items.map(item => (
             <div key={item.reason} className="flex justify-between gap-3 text-xs">
               <span style={{ color: '#cbd5e1' }}>{item.label}</span>
-              <span className="font-semibold" style={{ color: '#fbbf24' }}>{item.count}</span>
+              <span className="font-semibold text-slate-200">{item.count}</span>
             </div>
           ))}
         </div>
@@ -134,13 +158,14 @@ export default function RunHistoryScreen({ isAdmin = false }) {
   useEffect(() => { loadHistory(); }, [loadHistory]);
 
   const totals = useMemo(() => runs.reduce((acc, run) => {
-    acc.sent += Number(run.sent_count) || 0;
-    acc.skipped += Number(run.skipped_count) || 0;
-    acc.failed += Number(run.failed_count) || 0;
+    const counts = outcomeBreakdown(run);
+    for (const key of ['sent', 'safeSkips', 'dncSaved', 'reviewSkips', 'failed']) acc[key] += counts[key];
+    if (counts.inconsistent) acc.inconsistent++;
     if (runFailed(run)) acc.failedRuns++;
     return acc;
-  }, { sent: 0, skipped: 0, failed: 0, failedRuns: 0 }), [runs]);
+  }, { sent: 0, safeSkips: 0, dncSaved: 0, reviewSkips: 0, failed: 0, failedRuns: 0, inconsistent: 0 }), [runs]);
   const guidance = selected && runGuidance(selected);
+  const details = selected && outcomeBreakdown(selected);
 
   async function copyRun(run) {
     await navigator.clipboard.writeText(buildSummary(run)).catch(() => {});
@@ -196,13 +221,19 @@ export default function RunHistoryScreen({ isAdmin = false }) {
         </button>
       </div>
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-6">
-        <SummaryCard Icon={History} label="Runs" value={totalCount} color="#818cf8" />
-        <SummaryCard Icon={AlertCircle} label={truncated ? 'Failed runs (shown)' : 'Failed runs'} value={totals.failedRuns} color={totals.failedRuns ? '#f87171' : '#64748b'} />
-        <SummaryCard Icon={Send} label={truncated ? 'Clients reached (shown)' : 'Clients reached'} value={totals.sent} color="#86efac" />
-        <SummaryCard Icon={SkipForward} label={truncated ? 'Skipped (shown)' : 'Skipped'} value={totals.skipped} color="#fbbf24" />
-        <SummaryCard Icon={AlertCircle} label={truncated ? 'Failed clients (shown)' : 'Failed clients'} value={totals.failed} color={totals.failed ? '#f87171' : '#64748b'} />
-      </div>
+      {!loading && !error && (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-3">
+            <SummaryCard Icon={History} label={truncated ? 'Runs shown' : 'Runs'} value={runs.length} color="#818cf8"
+              detail={<span className={totals.failedRuns ? 'text-red-300' : ''}>Failed runs: {totals.failedRuns}</span>} />
+            <OutcomeCards counts={totals} />
+          </div>
+          <p className="text-xs text-slate-400 mb-4">Client counts cover the runs shown. Marked sent does not confirm delivery.</p>
+          {totals.inconsistent > 0 && <p className="text-xs text-amber-300 mb-4">
+            Runs with conflicting counts: {totals.inconsistent}. Totals may be incomplete. A dash means the count could not be verified.
+          </p>}
+        </>
+      )}
 
       {error && (
         <div className="rounded-xl border px-4 py-3 mb-5 text-sm" style={{ color: '#fca5a5', background: 'rgba(239,68,68,0.08)', borderColor: 'rgba(239,68,68,0.25)' }}>
@@ -231,6 +262,7 @@ export default function RunHistoryScreen({ isAdmin = false }) {
               </div>
             ) : runs.map(run => {
               const status = historyStatus(run);
+              const counts = outcomeBreakdown(run);
               const interruption = incompleteSummary(run);
               const active = selected?.id === run.id;
               return (
@@ -248,9 +280,13 @@ export default function RunHistoryScreen({ isAdmin = false }) {
                     <span className="text-[11px] px-2 py-0.5 rounded-full whitespace-nowrap" style={{ color: status.color, background: status.bg }}>{status.label}</span>
                   </div>
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs" style={{ color: '#94a3b8' }}>
-                    <span style={{ color: interruption ? '#fbbf24' : '#86efac' }}>{interruption || `${run.sent_count} reached`}</span>
-                    <span>{run.skipped_count} skipped</span>
-                    <span style={{ color: run.failed_count ? '#f87171' : '#94a3b8' }}>{run.failed_count} failed clients</span>
+                    <span style={{ color: interruption ? '#fbbf24' : '#86efac' }}>{interruption || `${countLabel(counts, 'sent')} marked sent`}</span>
+                    {counts.safeSkips > 0 && <span className="text-sky-300">Safe skips: {counts.safeSkips}</span>}
+                    {counts.dncSaved > 0 && <span className="text-green-300">DNCs saved: {counts.dncSaved}</span>}
+                    {counts.reviewSkips > 0 && <span className="text-amber-300">Skips to review: {counts.reviewSkips}</span>}
+                    {counts.failed > 0 && <span className="text-red-300">Failed clients: {counts.failed}</span>}
+                    {counts.inconsistent && <span className="text-amber-300">Counts need review</span>}
+                    {counts.lineReview && <span className="text-amber-300">Check line activity</span>}
                   </div>
                 </button>
               );
@@ -289,11 +325,11 @@ export default function RunHistoryScreen({ isAdmin = false }) {
                 <div className="mb-4">
                   <p className="text-sm font-semibold" style={{ color: historyStatus(selected).color }}>{historyStatus(selected).label}</p>
                   {guidance && <p className="mt-1 text-xs leading-relaxed text-slate-300">{guidance}</p>}
+                  {details.inconsistent && <p className="mt-1 text-xs text-amber-300">Counts need review. A dash means the count could not be verified.</p>}
                 </div>
-                <div className="grid grid-cols-3 gap-2 mb-4">
-                  <SummaryCard Icon={Send} label="Reached" value={selected.sent_count} color="#86efac" />
-                  <SummaryCard Icon={SkipForward} label="Skipped" value={selected.skipped_count} color="#fbbf24" />
-                  <SummaryCard Icon={AlertCircle} label="Failed clients" value={selected.failed_count} color={selected.failed_count ? '#f87171' : '#64748b'} />
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-4">
+                  <OutcomeCards counts={details} />
+                  <SummaryCard Icon={SkipForward} label="Duplicate rows ignored" value={countLabel(details, 'duplicates')} color="#94a3b8" />
                 </div>
                 <div className="text-xs mb-3 flex flex-wrap gap-x-4 gap-y-1" style={{ color: '#64748b' }}>
                   {selected.app_version && <span>App {selected.app_version}</span>}

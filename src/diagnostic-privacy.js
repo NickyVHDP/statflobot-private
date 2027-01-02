@@ -219,6 +219,9 @@ function redactDiagnosticLine(input) {
   if (/^\[SMARTLIST_EXHAUSTION_UNVERIFIED\] condition=[a-z_]+$/.test(msg) && COUNTERS.has('list_' + msg.split('=')[1])) return line;
   if (/^(?:Navigating to smart list: (?:1st|2nd|3rd) Attempt|Loaded smart list: (?:1st|2nd|3rd) Attempt state=(?:rows|populated|empty)|Clicked (?:Conversations nav|Smart Lists tab|Filters button|Next Action filter button|View Account|SMS line button)|Send clicked|Waiting for client detail view to fully load|Client detail ready)$/.test(msg)) return line;
   const event = msg.match(EVENT)?.[1];
+  if (event === 'RUN_ACCOUNTING') {
+    return /^\[RUN_ACCOUNTING\] sent=\d{1,6} safeSkips=\d{1,6} dncSaved=\d{1,6} reviewSkips=\d{1,6} failed=\d{1,6} duplicateSkipped=\d{1,6} inconsistent=(true|false) lineReview=(true|false) assessment=(run_failed|stopped|incomplete|client_errors|review|clean|no_contacts)$/.test(msg) ? line : '[REDACTED]';
+  }
   if (event === 'SMS_LINE_INVENTORY') return parseLineInventory(msg) ? line : '[REDACTED]';
   if (event === 'PAGE_STRUCTURE') return parsePageStructure(msg) ? line : '[REDACTED]';
   if (msg === '[DNC_ACTIVITY_SAVED] Full account DNC successfully logged.' ||
@@ -298,6 +301,7 @@ function boundedDiagnostics(text, maxChars) {
   }
   // A long unfinished contact can separate the final counters from Stop.
   retain(lines.findLastIndex(line => /^\[(?:INFO|ERROR|WARN)\] \[RUN_RESULT\] /.test(line)));
+  retain(lines.findLastIndex(line => /^\[INFO\] \[RUN_ACCOUNTING\] /.test(line)));
   retain(lines.findLastIndex(line => /^\[INFO\] \[RUN_(?:CLIENT_DONE|SUMMARY)\] .*\bprocessed=\d+/.test(line)));
   for (let index = lines.length - 1; index >= 0; index--) {
     const line = lines[index];

@@ -1,4 +1,5 @@
 import privacy from './diagnosticPrivacy.cjs';
+import { outcomeBreakdown } from './runOutcomes.js';
 
 export type ReliabilityCategory =
   | 'send_confirmation'
@@ -104,7 +105,7 @@ export function classifyReliabilityLog(rawLog: unknown): {
 export function isReportableFailure(run: { status?: unknown; failed_count?: unknown }): boolean {
   const status = String(run.status ?? '').toLowerCase();
   return Number(run.failed_count) > 0 || [
-    'failed', 'error', 'completed_with_errors', 'browser_closed',
+    'failed', 'error', 'completed_with_errors',
   ].includes(status);
 }
 
@@ -115,7 +116,8 @@ export function classifySkips(run: {
   dnc_count: number;
   skip_reasons: Record<string, number>;
 }) {
-  if (!run.skipped_count) return null;
+  const outcomes = outcomeBreakdown(run);
+  if (!run.skipped_count && !outcomes.inconsistent) return null;
   const reasons = run.skip_reasons || {};
   const count = (reason: string) => Number(reasons[reason]) || 0;
   if (count('SKIPPED_SEND_STATE_UNCERTAIN') > 0) {
@@ -151,36 +153,39 @@ export function classifySkips(run: {
     if (count(reason) > 0) return { category: 'technical_skip', categoryLabel, needsReview: true };
   }
 
-  // Saved activities are already in both skipped_count and dnc_count. A
-  // historical DNC counter without the new save reason is not a receipt.
-  const saved = count('SKIPPED_DNC_SAVED');
-  if (run.dnc_count > saved) {
-    return { category: 'unclear_skip', categoryLabel: 'Legacy restriction · account-wide status unverified', needsReview: true };
-  }
-  if (saved > 0 && (!Number.isSafeInteger(saved) || saved !== run.dnc_count || saved > run.skipped_count)) {
+  // Only a corroborated save is an account-wide result. Restriction badges
+  // or an older standalone counter do not verify a submitted activity.
+  if (count('SKIPPED_DNC_SAVED') > outcomes.dncSaved) {
     return { category: 'dnc_save_unverified', categoryLabel: 'Account update unverified · check Statflo', needsReview: true };
   }
-  const cooldown = count('SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE') + count('SKIPPED_ALL_LINES_RECENTLY_MESSAGED');
-  const dnc = count('SKIPPED_ALL_LINES_DNC');
-  const marked = count('SKIPPED_ALL_LINES_SMS_DNC');
-  const mixed = count('SKIPPED_MIXED_LINE_BLOCKS');
-  const matching = count('SKIPPED_MATCHING_MESSAGE');
-  const total = Object.keys(reasons).reduce((sum, reason) => sum + count(reason), 0);
-  if (total !== run.skipped_count || cooldown + dnc + marked + mixed + matching + saved !== total) {
+  if (run.dnc_count > outcomes.dncSaved) {
+    return { category: 'unclear_skip', categoryLabel: 'Legacy restriction · account-wide status unverified', needsReview: true };
+  }
+  const total = run.skipped_count;
+  if (outcomes.inconsistent || !total) {
+    return { category: 'unclear_skip', categoryLabel: 'Skip counts do not match recorded reasons', needsReview: true };
+  }
+  if (count('SKIPPED_ALL_LINES_DNC')) {
+    return { category: 'dnc', categoryLabel: 'DNC on all checked lines · account-wide status unverified', needsReview: true };
+  }
+  if (outcomes.reviewSkips) {
     return { category: 'unclear_skip', categoryLabel: 'Skip reason unclear', needsReview: true };
   }
+  const cooldown = count('SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE') + count('SKIPPED_ALL_LINES_RECENTLY_MESSAGED');
+  const marked = count('SKIPPED_ALL_LINES_SMS_DNC');
+  const matching = count('SKIPPED_MATCHING_MESSAGE');
+  const saved = outcomes.dncSaved;
   if (matching === total) return { category: 'matching_message', categoryLabel: 'Existing message matched', needsReview: false };
-  if (matching > 0) return { category: 'protected_skip', categoryLabel: 'Protected skips', needsReview: false };
   if (cooldown === total) {
     const categoryLabel = total === 1 && count('SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE') === 1
       ? 'Normal skip: this line was already messaged recently'
       : 'Normal skips: the checked lines were already messaged recently';
     return { category: 'cooldown', categoryLabel, needsReview: false };
   }
-  if (dnc === total) return { category: 'dnc', categoryLabel: 'DNC on all checked lines · account-wide status unverified', needsReview: false };
   if (marked === total) return { category: 'all_lines_sms_dnc', categoryLabel: 'Every listed line marked DNC for texts', needsReview: false };
   if (saved === total) return { category: 'dnc_saved', categoryLabel: 'Full account DNC successfully logged', needsReview: false };
   if (saved > 0) return { category: 'protected_skip', categoryLabel: 'Protected skips and confirmed DNC activities', needsReview: false };
+  if (matching > 0) return { category: 'protected_skip', categoryLabel: 'Protected skips', needsReview: false };
   return { category: 'protected_skip', categoryLabel: 'Different restrictions on different lines · skipped', needsReview: false };
 }
 

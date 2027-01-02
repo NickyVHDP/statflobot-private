@@ -12,6 +12,8 @@
  * Kept free of React so it stays directly unit-testable.
  */
 
+import { ownerRunResult } from './ownerRunReview.js';
+
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -99,17 +101,9 @@ export function summarizeReliability(data, now = Date.now()) {
     const started = Date.parse(run.created_at ?? '');
     if (!data.publicAppVersion || run.app_version !== data.publicAppVersion ||
         run.mode !== 'live' || run.status === 'stopped' || !(started >= sevenDayCutoff && started <= now)) return false;
-    return run.status !== 'completed' || run.sent_count !== 0 || run.skipped_count !== 0 ||
-      run.failed_count !== 0 || run.needsReview !== false;
+    return !ownerRunResult(run).empty;
   });
-  const clean = liveRuns.filter(run =>
-    ['completed', 'completed_no_sends'].includes(run.status) &&
-    run.reportableFailure === false && run.needsReview === false && run.failed_count === 0 &&
-    (run.sent_count > 0 || run.skipped_count > 0) &&
-    (!run.skipped_count || ['cooldown', 'all_lines_sms_dnc', 'dnc_saved', 'matching_message', 'protected_skip']
-      .includes(run.skipCategory)) &&
-    !run.skip_reasons?.SKIPPED_ALL_LINES_DNC
-  ).length;
+  const clean = liveRuns.filter(run => ownerRunResult(run).clean).length;
   const earliestAt = timestamps.length ? Math.min(...timestamps) : now;
   const observedDays = Math.min(
     retentionDays,
@@ -235,7 +229,7 @@ export function buildAttentionItems({ support, reliability, referrals } = {}, no
       items.push({
         id: 'reliability-spike',
         tone: reliability.trendRatio >= 3 ? 'critical' : 'warn',
-        label: `${reliability.last24h} failures in the last 24h`,
+        label: `${reliability.last24h} run${reliability.last24h === 1 ? '' : 's'} with errors in the last 24h`,
         detail: `${reliability.trendRatio.toFixed(1)}× the prior daily average of ${reliability.priorDailyAverage.toFixed(1)}`,
       });
     }

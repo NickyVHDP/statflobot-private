@@ -59,6 +59,7 @@ test('raw log entries and serialization fallbacks record the injected runtime ve
       if (name === 'fs') return { mkdirSync() {}, appendFileSync(_file, text) { writes.push(JSON.parse(text)); } };
       if (name === './config') return { logsDir: '/tmp/unit-test-only' };
       if (name === './run-version') return { normalizeAppVersion };
+      if (name === './runOutcomes') return require('../src/runOutcomes');
       if (name === './diagnostic-privacy') return require('../src/diagnostic-privacy');
       return require(name);
     },

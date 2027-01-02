@@ -115,6 +115,8 @@ function logExcerpt(entries, header) {
   // the last completed totals even if thousands of probes followed them.
   const totals = entries.findLastIndex(entry => /^\[INFO\] \[RUN_(?:CLIENT_DONE|SUMMARY)\] .*\bprocessed=\d+/.test(entry.text));
   if (totals >= 0) add(totals);
+  const accounting = entries.findLastIndex(entry => entry.text.startsWith('[INFO] [RUN_ACCOUNTING] '));
+  if (accounting >= 0) add(accounting);
   if (entries.length) add(entries.length - 1);
   const priorityBudget = Math.min(3000, Math.floor(bodyLimit * 0.8));
   // Keep the first failure and recent failures before nearby informational

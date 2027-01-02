@@ -1,38 +1,29 @@
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlertTriangle, CheckCircle2, LifeBuoy, MessageCircle, MessageSquare, SkipForward, XCircle, RefreshCw } from 'lucide-react';
-import { runFailed, runGuidance, runIncomplete, runNeedsReview, skipBreakdown, skippedTotal } from '../lib/runGuidance.js';
+import { AlertTriangle, CheckCircle2, LifeBuoy, MessageCircle, ShieldCheck, SkipForward, XCircle, RefreshCw } from 'lucide-react';
+import { outcomeBreakdown, runFailed, runGuidance, runIncomplete, runNeedsReview, skipBreakdown } from '../lib/runGuidance.js';
 import { needsSkipFeedback } from '../lib/skipFeedback.js';
 import SkipFeedbackForm from './SkipFeedbackForm.jsx';
 
-const MESSAGES = [
-  'Mission complete. The list got cooked.',
-  'Run finished. Statflo got put to work.',
-  'Done. Another list cleared like a pro.',
-  'Operation complete. Smooth as butter.',
-  'Finished. The bot ate.',
-];
-
-function getRandomMessage() {
-  return MESSAGES[Math.floor(Math.random() * MESSAGES.length)];
-}
-
 const STAT_CONFIG = [
-  { key: 'processed', label: 'Clients',  icon: CheckCircle2,  color: '#6366f1' },
-  { key: 'messaged',  label: 'Reached',  icon: MessageCircle, color: '#22c55e' },
-  { key: 'smsSent',   label: 'Msgs Sent', icon: MessageSquare, color: '#06b6d4' },
-  { key: 'skipped',   label: 'Skipped',  icon: SkipForward,   color: '#f59e0b' },
-  { key: 'failed',    label: 'Failed clients', icon: XCircle, color: '#ef4444' },
+  { key: 'processed', label: 'Clients processed', icon: CheckCircle2, color: '#a5b4fc' },
+  { key: 'sent', label: 'Marked sent', icon: MessageCircle, color: '#86efac' },
+  { key: 'safeSkips', label: 'Safe skips', icon: SkipForward, color: '#7dd3fc' },
+  { key: 'dncSaved', label: 'DNCs saved', icon: ShieldCheck, color: '#86efac' },
+  { key: 'reviewSkips', label: 'Skips to review', icon: AlertTriangle, color: '#fbbf24' },
+  { key: 'failed', label: 'Failed clients', icon: XCircle, color: '#f87171' },
 ];
 
 export default function CompletionModal({ stats, status, onClose, onSendReport }) {
-  const message = getRandomMessage();
   const run = status === 'error' ? { ...stats, status: 'failed' } : stats;
+  const outcomes = outcomeBreakdown(run);
+  const counts = { ...outcomes, processed: stats?.processed };
   const failedRun = runFailed(run);
   const incomplete = runIncomplete(run);
   const stopped = status === 'stopped' || ['stopped', 'browser_closed'].includes(run?.status);
   const hasFailures = status === 'error' || Number(stats?.failed ?? 0) > 0 || failedRun || run?.status === 'completed_with_errors';
   const needsReview = hasFailures || stopped || runNeedsReview(run);
-  const skippedDetails = skipBreakdown(stats);
+  const noContacts = !needsReview && !outcomes.sent && !outcomes.safeSkips && !outcomes.dncSaved;
+  const skippedDetails = skipBreakdown(run);
   const guidance = runGuidance(run);
   const showSkipFeedback = !!stats?.cloudRunId && needsSkipFeedback(stats);
 
@@ -66,9 +57,9 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             <div
               className="w-20 h-20 rounded-full flex items-center justify-center"
               style={{
-                background: needsReview ? 'rgba(245,158,11,0.12)' : 'rgba(34,197,94,0.12)',
-                border: `2px solid ${needsReview ? 'rgba(245,158,11,0.3)' : 'rgba(34,197,94,0.3)'}`,
-                boxShadow: `0 0 40px ${needsReview ? 'rgba(245,158,11,0.12)' : 'rgba(34,197,94,0.15)'}`,
+                background: noContacts ? '#1e293b' : needsReview ? 'rgba(245,158,11,0.12)' : 'rgba(34,197,94,0.12)',
+                border: `2px solid ${noContacts ? '#334155' : needsReview ? 'rgba(245,158,11,0.3)' : 'rgba(34,197,94,0.3)'}`,
+                boxShadow: noContacts ? 'none' : `0 0 40px ${needsReview ? 'rgba(245,158,11,0.12)' : 'rgba(34,197,94,0.15)'}`,
               }}
             >
               <motion.div
@@ -76,7 +67,7 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
                 animate={{ scale: 1 }}
                 transition={{ type: 'spring', stiffness: 300, damping: 20, delay: 0.2 }}
               >
-                {needsReview
+                {noContacts ? <SkipForward size={42} className="text-slate-400" /> : needsReview
                   ? <AlertTriangle size={42} style={{ color: '#fbbf24' }} />
                   : <CheckCircle2 size={42} className="text-green-400" />}
               </motion.div>
@@ -90,14 +81,16 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             transition={{ delay: 0.3 }}
           >
             <h2 className="text-xl font-bold mb-2" style={{ color: '#f1f5f9' }}>
-              {incomplete ? 'Run incomplete' : failedRun ? 'Run failed' : stopped ? 'Run stopped' : hasFailures ? 'Client failures'
-                : showSkipFeedback ? 'Run finished with skipped contacts' : needsReview ? 'This run needs review'
-                : run?.status === 'completed_no_sends' ? 'Run complete' : message}
+              {run?.status === 'sign_in_required' ? 'Sign-in required' : incomplete ? 'Run incomplete'
+                : failedRun ? 'Run failed' : stopped ? 'Run stopped' : hasFailures ? 'Client failures'
+                : needsReview ? 'This run needs review' : noContacts ? 'No contacts processed' : 'Run complete'}
             </h2>
             <p className="text-sm leading-relaxed mb-5" style={{ color: '#cbd5e1' }}>
               {guidance || (showSkipFeedback
                 ? 'Review the reasons below. The optional question helps support understand what you saw.'
-                : run?.status === 'completed_no_sends' ? 'These skips are normal. No retry is needed.' : 'Control center standing by.')}
+                : needsReview ? 'Check the recorded outcomes in Statflo before retrying.'
+                : outcomes.safeSkips || outcomes.dncSaved ? 'Safe skips and confirmed DNCs are expected outcomes. No retry is needed.'
+                : outcomes.sent ? 'No skips or failed clients were recorded.' : 'No new sends were recorded.')}
             </p>
             {failedRun && (
               <p className="text-xs mb-4 text-amber-300">
@@ -111,27 +104,37 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.4 }}
-            className="grid grid-cols-3 sm:grid-cols-5 gap-2 mb-8"
+            className="grid grid-cols-3 gap-2 mb-3"
           >
-            {STAT_CONFIG.map(({ key, label, icon: Icon, color }) => (
-              <div
-                key={key}
-                className="flex flex-col items-center gap-1.5 p-2 rounded-xl"
-                style={{ background: '#0a0a0f', border: '1px solid #1e1e2e' }}
-              >
-                <Icon size={16} style={{ color }} />
-                <span className="text-lg font-bold leading-tight" style={{ color }}>
-                  {key === 'skipped' ? skippedTotal(stats) : stats?.[key] ?? 0}
-                </span>
-                <span className="text-[10px] leading-tight" style={{ color: '#64748b' }}>
-                  {label}
-                </span>
-              </div>
-            ))}
+            {STAT_CONFIG.map(({ key, label, icon: Icon, color }) => {
+              const value = counts[key];
+              const tone = value ? color : '#94a3b8';
+              return (
+                <div
+                  key={key}
+                  className="flex flex-col items-center gap-1.5 p-2 rounded-xl"
+                  style={{ background: '#0a0a0f', border: '1px solid #1e1e2e' }}
+                >
+                  <Icon size={16} style={{ color: tone }} />
+                  <span className="text-lg font-bold leading-tight" style={{ color: tone }}>
+                    {outcomes.inconsistent && !value && ['safeSkips', 'dncSaved', 'reviewSkips'].includes(key) ? '—' : value ?? '—'}
+                  </span>
+                  <span className="text-[11px] leading-tight text-slate-400">
+                    {label}
+                  </span>
+                </div>
+              );
+            })}
           </motion.div>
+          <div className="text-xs text-slate-400 space-y-1 mb-5">
+            {outcomes.inconsistent && <p className="text-amber-300">The recorded counts don’t match. A dash means the count could not be verified.</p>}
+            {(outcomes.sent > 0 || stats?.smsSent > 0) && (
+              <p>Counts are per client. {stats?.smsSent > 0 && `${stats.smsSent} ${stats.smsSent === 1 ? 'text' : 'texts'} marked sent. `}Delivery isn’t verified.</p>
+            )}
+          </div>
 
           {/* Duplicate rows notice — only shown when > 0 so it doesn't clutter normal runs */}
-          {(stats?.duplicateSkipped ?? 0) > 0 && (
+          {outcomes.duplicates > 0 && (
             <motion.p
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -139,17 +142,17 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
               className="text-xs mb-5 px-3 py-2 rounded-lg"
               style={{ color: '#64748b', background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.06)' }}
             >
-              Duplicate rows ignored: {stats.duplicateSkipped} — already handled this run, not re-sent.
+              Duplicate rows ignored: {outcomes.duplicates} — already handled this run, not re-sent.
             </motion.p>
           )}
 
           {skippedDetails.length > 0 && (
-            <div className="text-left rounded-xl px-4 py-3 mb-5" style={{ background: 'rgba(245,158,11,0.07)', border: '1px solid rgba(245,158,11,0.18)' }}>
-              <p className="text-xs font-semibold mb-2" style={{ color: '#fbbf24' }}>Why contacts were skipped</p>
+            <div className="text-left rounded-xl px-4 py-3 mb-5" style={{ background: '#0a0a0f', border: '1px solid #1e1e2e' }}>
+              <p className="text-xs font-semibold mb-2 text-slate-200">Skip and DNC details</p>
               {skippedDetails.map(item => (
                 <div key={item.reason} className="flex justify-between gap-3 text-xs mb-1">
                   <span style={{ color: '#cbd5e1' }}>{item.label}</span>
-                  <span style={{ color: '#fbbf24' }}>{item.count}</span>
+                  <span className="font-semibold text-slate-200">{item.count}</span>
                 </div>
               ))}
             </div>

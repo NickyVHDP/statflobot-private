@@ -5,6 +5,7 @@ import { classifyReliabilityLog, classifySkips, comparePageChecks, isReportableF
 import { compareVersions, getPublicAppVersion, sanitizeSupportDiagnosticText } from '@/lib/supportReports';
 import { loadOwnerSkipFeedback } from '@/lib/ownerSkipFeedback';
 import { runInterruption } from '@/lib/runInterruption';
+import { outcomeBreakdown } from '../../../../lib/runOutcomes.js';
 
 export const dynamic = 'force-dynamic';
 const HISTORY_DAYS = 30;
@@ -82,24 +83,32 @@ export async function GET(req: NextRequest) {
 
   const runs = rows.map((run) => {
     const reportableFailure = isReportableFailure(run);
-    const allSkipped = run.sent_count === 0 && run.skipped_count > 0;
     const skip = classifySkips(run);
     const diagnostics = runDiagnostics(run.raw_log_sanitized);
-    const lineReview = needsLineReview(diagnostics, run.raw_log_sanitized);
+    const accounting = outcomeBreakdown(run);
+    const lineReview = accounting.lineReview || needsLineReview(diagnostics, run.raw_log_sanitized);
     const interruption = runInterruption(run);
-    const normalSkips = ['completed', 'completed_no_sends'].includes(run.status) &&
-      (skip?.category === 'cooldown' || skip?.category === 'all_lines_sms_dnc' || skip?.category === 'dnc_saved' ||
-        (skip?.category === 'protected_skip' && (run.skip_reasons?.SKIPPED_MIXED_LINE_BLOCKS > 0 ||
-          ((run.skip_reasons?.SKIPPED_ALL_LINES_SMS_DNC > 0 || run.skip_reasons?.SKIPPED_DNC_SAVED > 0) &&
-            !run.skip_reasons?.SKIPPED_ALL_LINES_DNC && !run.skip_reasons?.SKIPPED_MATCHING_MESSAGE))));
-    const needsReview = !!interruption || reportableFailure || (allSkipped && !normalSkips) || !!skip?.needsReview || lineReview;
+    const completed = ['completed', 'completed_no_sends'].includes(run.status);
+    const unverified = (!completed && run.status !== 'stopped') ||
+      (run.status === 'completed_no_sends' && run.sent_count !== 0);
+    const needsReview = !!interruption || reportableFailure || unverified || !!skip?.needsReview || lineReview || accounting.inconsistent;
+    // Preserve the reason independently of the terminal status. An intentional
+    // stop or a list with no work is neither a failure nor a clean run.
+    const neutral = run.status === 'stopped' ? { category: 'stopped', categoryLabel: 'Stopped' }
+      : run.status === 'browser_closed' ? { category: 'browser_closed', categoryLabel: 'Browser closed' }
+      : unverified ? { category: 'unverified', categoryLabel: 'Run status unverified' }
+      : !needsReview && !run.sent_count && !run.skipped_count
+        ? { category: 'empty', categoryLabel: 'No contact outcomes' }
+        : null;
     const classification = interruption
       ? { ...interruption, markers: classifyReliabilityLog(run.raw_log_sanitized).markers }
       : reportableFailure
         ? classifyReliabilityLog(run.raw_log_sanitized)
-        : lineReview && !skip?.needsReview
-          ? { category: 'line_review', categoryLabel: 'Check line activity', markers: [] }
-          : { category: skip?.category ?? 'successful', categoryLabel: skip?.categoryLabel ?? 'Completed run', markers: [] };
+        : neutral ? { ...neutral, markers: [] }
+          : accounting.inconsistent ? { category: 'count_mismatch', categoryLabel: 'Recorded counts disagree', markers: [] }
+          : lineReview && !skip?.needsReview
+            ? { category: 'line_review', categoryLabel: 'Check line activity', markers: [] }
+            : { category: skip?.category ?? 'successful', categoryLabel: skip?.categoryLabel ?? 'Completed run', markers: [] };
     const profile: any = profilesById.get(run.user_id);
     const { user_id: _userId, raw_log_sanitized, ...safeRun } = run;
     // Never return arbitrary structured header values, even inside a failure log.
@@ -117,6 +126,7 @@ export async function GET(req: NextRequest) {
       positions: runPositions(raw_log_sanitized),
       evidence: runEvidence(raw_log_sanitized),
       lineReview,
+      accountingMismatch: accounting.inconsistent,
       actorEmail: profile?.email ?? authEmailsById.get(run.user_id) ?? 'Unknown account',
       actorName: profile?.full_name || null,
       raw_log_sanitized: excerpt || null,

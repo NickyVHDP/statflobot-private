@@ -45,8 +45,8 @@ test('desktop proxies history with the existing bearer authorization', () => {
 
 test('customer history excludes diagnostics while admin history can include them', () => {
   assert.match(apiSource, /isAdminEmail\(user\.email\)/);
-  assert.match(apiSource, /diagnosticsVisible:/);
-  assert.match(apiSource, /: 'id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, dnc_count, duplicate_skipped_count, skip_reasons, app_version, platform'/);
+  assert.match(apiSource, /diagnosticsVisible && log/);
+  assert.match(apiSource, /const summaryColumns = 'id, created_at, list_name, mode, status, sent_count, skipped_count, failed_count, dnc_count, duplicate_skipped_count, skip_reasons, app_version, platform'/);
   assert.match(screenSource, /Technical diagnostics are kept private/);
   assert.match(screenSource, /diagnosticsVisible &&/);
 });

@@ -20,6 +20,8 @@ test('1.5.97 explains safe skips, saved DNCs and failed runs once for everyone',
   t.after(() => { global.localStorage = previous; });
   for (const context of [{}, {isLifetime:false}, {isLifetime:true}, {isAdmin:true}]) {
     assert.equal(release.shouldShowReleaseNotes('1.5.97', context), true);
+    assert.equal(release.shouldShowReleaseNotes('1.5.98', context), true);
+    assert.equal(release.getReleaseNotes('1.5.98', context).version, '1.5.98');
     const entry = release.getReleaseNotes('1.5.97', context);
     assert.match(entry.changes[0].description, /messaged recently/);
     assert.match(entry.changes[1].description, /every line.*confirmed text opt-out.*confirms.*saved/);
@@ -28,6 +30,7 @@ test('1.5.97 explains safe skips, saved DNCs and failed runs once for everyone',
   }
   release.markReleaseNotesSeen('1.5.97');
   assert.equal(release.shouldShowReleaseNotes('1.5.97'), false);
+  assert.equal(release.shouldShowReleaseNotes('1.5.98'), false);
   assert.ok(release.getReleaseNotes('1.5.97'));
   assert.equal(release.getReleaseNotes('1.5.96'), null);
 });

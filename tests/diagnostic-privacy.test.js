@@ -107,6 +107,7 @@ test('live logger, JSON file, metadata and error stacks never receive callback c
       if (name === 'fs') return { mkdirSync() {}, appendFileSync(_file, text) { written.push(JSON.parse(text)); } };
       if (name === './config') return { logsDir: '/fixture' };
       if (name === './run-version') return version;
+      if (name === './runOutcomes') return require('../src/runOutcomes');
       if (name === './diagnostic-privacy') return privacy;
       return require(name);
     },

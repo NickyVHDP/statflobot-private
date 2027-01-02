@@ -1,3 +1,26 @@
+import { outcomeBreakdown } from './runGuidance.js';
+
+// A stop or a zero-work run can legitimately need no action without
+// demonstrating success. Use one decision for the card, filter and clean rate.
+export function ownerRunResult(run) {
+  const counts = outcomeBreakdown(run);
+  const completed = ['completed', 'completed_no_sends'].includes(run.status);
+  const review = Boolean(run.needsReview || run.reportableFailure || counts.lineReview ||
+    counts.inconsistent || counts.reviewSkips || counts.failed || (!completed && run.status !== 'stopped'));
+  const empty = completed && !review && !counts.sent && !counts.safeSkips && !counts.dncSaved;
+  const clean = completed && !review && !empty;
+  let label = 'Needs review';
+  if (['failed', 'error'].includes(run.status)) label = 'Run failed';
+  else if (run.status === 'stopped') label = 'Stopped';
+  else if (run.status === 'browser_closed') label = 'Browser closed';
+  else if (run.status === 'incomplete') label = 'Incomplete';
+  else if (run.status === 'sign_in_required') label = 'Sign-in required';
+  else if (run.status === 'completed_with_errors' || (completed && counts.failed)) label = 'Completed with errors';
+  else if (empty) label = 'No contact outcomes';
+  else if (clean) label = 'Completed cleanly';
+  return { counts, review, clean, empty, label };
+}
+
 // The owner's next step depends on recorded outcomes. An optional form
 // answer never converts an unexplained skip into a verified cooldown.
 export function ownerSkipGuidance(run) {
@@ -29,7 +52,7 @@ export function ownerSkipGuidance(run) {
     case 'matching_message':
       return 'A matching message was already present. These skips did not send anything new and do not establish a waiting period.';
     case 'protected_skip':
-      return 'Restrictions differed across the checked lines. Respect each line’s own restrictions. This is not a failed send.';
+      return 'These contacts were handled by existing restrictions or duplicate protection. No retry is needed for them.';
     case 'dnc':
       return 'All checked lines on the skipped contacts showed an opt-out. No account-wide save was verified.';
     case 'all_lines_sms_dnc':
@@ -43,8 +66,8 @@ export function ownerSkipGuidance(run) {
 
 export function filterOwnerRuns(runs, filter) {
   switch (filter) {
-    case 'review': return runs.filter(run => run.needsReview);
-    case 'successful': return runs.filter(run => !run.needsReview);
+    case 'review': return runs.filter(run => ownerRunResult(run).review);
+    case 'successful': return runs.filter(run => ownerRunResult(run).clean);
     case 'skipped': return runs.filter(run => run.skipped_count > 0);
     case 'feedback': return runs.filter(run => run.skipFeedback);
     default: return runs;

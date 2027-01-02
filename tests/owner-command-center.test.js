@@ -192,7 +192,8 @@ test('clean rate compares current live runs, including protected skips but not u
   const good = { created_at: iso(1), status: 'completed', sent_count: 2, skipped_count: 0,
     failed_count: 0, mode: 'live', app_version: '1.5.92', reportableFailure: false, needsReview: false };
   const blocked = { ...good, status: 'completed_no_sends', sent_count: 0, skipped_count: 1 };
-  const runs = [good, { ...blocked, skipCategory: 'cooldown' }, { ...blocked, skipCategory: 'dnc_saved' },
+  const runs = [good, { ...blocked, skipCategory: 'cooldown', skip_reasons: { SKIPPED_RECENTLY_MESSAGED_SINGLE_LINE: 1 } },
+    { ...blocked, skipCategory: 'dnc_saved', dnc_count: 1, skip_reasons: { SKIPPED_DNC_SAVED: 1 } },
     { ...blocked, skipCategory: 'dnc_save_unverified', needsReview: true },
     { ...good, status: 'incomplete' }, { ...good, status: 'failed', sent_count: 0 },
     { ...good, failed_count: 1 }, { ...good, needsReview: true },
@@ -316,7 +317,7 @@ test('the user run view shows usage, account identity and reliability signals', 
   assert.match(reviewPanel, /Runs · last 24h/);
   assert.match(reviewPanel, /Active users · 7 days/);
   assert.match(reviewPanel, /Messages sent · 24h/);
-  assert.match(reviewPanel, /Failures · last 24h/);
+  assert.match(reviewPanel, /Runs with errors · 24h/);
   assert.match(reviewPanel, /the usual day/);
   assert.match(reviewPanel, /Latest version seen per user/);
   assert.match(reviewPanel, /run\.actorName \|\| run\.actorEmail/);

@@ -450,13 +450,16 @@ export const RELEASE_NOTES = {
 };
 
 export function getReleaseNotes(version, context = {}) {
-  const release = RELEASE_NOTES[String(version ?? '')];
+  // The two reporting releases shipped together. Users updating directly
+  // to 1.5.98 should see the explanation, but never see it twice.
+  const release = RELEASE_NOTES[version === '1.5.98' ? '1.5.97' : String(version ?? '')];
   if (release?.audience === 'admin' && !context.isAdmin) return null;
   if (release?.audience === 'lifetime' && !context.isLifetime) return null;
   return release?.customerFacing ? { version: String(version), ...release } : null;
 }
 
 export function releaseNotesStorageKey(version) {
+  if (version === '1.5.98') version = '1.5.97';
   return `statflobot_whats_new_seen_v${version}`;
 }
 
