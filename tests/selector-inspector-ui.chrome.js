@@ -1,0 +1,248 @@
+'use strict';
+
+// node --test tests/selector-inspector-ui.chrome.js
+// Exercise the real app, collector, consent, review and download. The local
+// dashboard API and socket are fakes; no live worker, CRM or network calls.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const { build } = require('../ui/client/node_modules/esbuild');
+const { snapshot } = require('../src/selector-snapshot');
+const { buildBundle } = require('../src/selector-inspector');
+
+const runId = '00000000-0000-4000-8000-000000000095';
+const client = path.resolve(__dirname, '../ui/client');
+
+async function appBundle() {
+  const result = await build({
+    stdin: {
+      loader: 'jsx', resolveDir: client,
+      contents: `
+        import { createRoot } from 'react-dom/client';
+        import App from './src/App.jsx';
+        createRoot(document.querySelector('#app')).render(<App/>);
+      `,
+    },
+    bundle: true, write: false, jsx: 'automatic',
+    plugins: [{
+      name: 'offline',
+      setup(builder) {
+        builder.onResolve({ filter: /socket.io-client|hooks\/use(Auth|Subscription)\.js$|lib\/cloudApi|\.jsx$/ }, args => {
+          if (/\/(App|AppNav|SupportDetails|AdminPanel|AdminSupportReports|SelectorInspector|ControlCard|CompletionModal|EmbeddedBrowserPanel)\.jsx$/.test(args.path)) return;
+          return { path: 'fixture', namespace: 'mock' };
+        });
+        builder.onLoad({ filter: /.*/, namespace: 'mock' }, () => ({
+          contents: `
+            import { useState } from 'react';
+            export const io = () => ({ on: (name, callback) => window.handlers[name] = callback, disconnect(){} });
+            export const getAccessToken = async () => 'offline-test';
+            export function useAuth() {
+              const [user, changeUser] = useState({ id: 'fixture' });
+              window.changeUser = changeUser;
+              return { user };
+            }
+            export const useSubscription = user => ({
+              isAdmin:user.id !== 'fixture', account:{profile:{id:user.id}, isOwner:user.id === 'owner'},
+              hasAccess:true, refresh:async () => ({ hasAccess:true }),
+            });
+            export const fetchAdminSupportReports = async () => ({ reports:[] });
+            export const fetchAdminSupportDiagnostics = async () => { throw Error('no customer reads'); };
+            export const resolveAdminSupportReport = async () => { throw Error('no notifications'); };
+            export const fetchOwnerAiSummary = async () => ({summary:''});
+            export const acknowledgeSupportNotice = () => {};
+            export const fetchSupportNotices = async () => ({});
+            export const shouldShowWelcome = () => false;
+            export default function UnrelatedView() { return null; }
+          `,
+          resolveDir:client,
+        }));
+      },
+    }],
+  });
+  return result.outputFiles[0].text;
+}
+
+test('customer reviews a one-run file; only the owner can import and compare without CRM actions', async t => {
+  const script = await appBundle();
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ offline: true, acceptDownloads: true });
+  page.setDefaultTimeout(4000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('https://offline.invalid/accounts', route => route.fulfill({
+    contentType:'text/html', body: `<form data-testid="conversation-panel">
+      <textarea placeholder="Write a message" data-account-id="private-id">private draft</textarea>
+      <button type="button" aria-label="Send" class="primary">private label</button>
+      <button type="button" aria-label="Send" hidden>another</button>
+    </form><div id="app"></div>`,
+  }));
+  await page.goto('https://offline.invalid/accounts');
+  const origin = 'https://offline.invalid';
+  const chosen = await page.locator('form button.primary').elementHandle();
+  const miss = await page.evaluate(snapshot, { action:'composer', selector:'#message-input', origin });
+  const selector = 'button, [role="button"], input[type="submit"], input[type="button"]';
+  const matched = await page.evaluate('(' + snapshot.toString() + ')(' + JSON.stringify({action:'send', selector, origin}) +
+    ', document.querySelector("form button.primary"))');
+  assert.ok(chosen && matched.selected && !miss.matchCount);
+  const bundle = buildBundle({
+    runId, version:'1.5.95', dropped:2, events:[
+      { step:1, action:'composer', operation:'failure', selector:'#message-input', rationale:'checkpoint', dispatched:false,
+        transition:'not_observed', reason:'composer_missing', after:miss },
+      { step:2, action:'send', operation:'resolve', selector, rationale:'exact-send', dispatched:false,
+        transition:'observed', reason:'ready', before:matched, after:matched },
+    ],
+  });
+  assert.equal(bundle.events.length, 2);
+  await page.evaluate(bundle => {
+    localStorage.setItem('statfloIdentityKey', 'fixture');
+    window.electron = { isElectron:true, embeddedBrowser:{
+      getStatus:async () => ({ ready:true, url:'about:blank' }),
+      onStatus:callback => { window.viewListener = callback; },
+      removeStatusListener:() => { window.viewListener = null; },
+      hide:() => { window.hiddenView = true; },
+      setBounds:() => { window.hiddenView = false; },
+    } };
+    window.handlers = {};
+    window.activations = 0;
+    window.calls = [];
+    window.statusCode = 200;
+    for (const event of ['click','input','change','submit']) {
+      document.querySelector('form').addEventListener(event, e => { e.preventDefault(); window.activations++; });
+    }
+    window.fetch = async (path, options = {}) => {
+      const { method = 'GET', headers, body } = options;
+      window.calls.push({path, method, headers, body});
+      if (path === '/api/admin/selector-inspector/import') {
+        if (body instanceof File && window.statusCode===200) {
+          return new Response(JSON.stringify({ok:true,bundle:JSON.parse(await body.text())}));
+        }
+        return new Response(JSON.stringify({ok:false}), {status:window.statusCode});
+      }
+      if (path === '/api/start') window.handlers['run:started']();
+      if (path === '/api/selector-inspector') {
+        return new Response(JSON.stringify({ ok:true, bundle }), {status:window.statusCode});
+      }
+      return new Response(JSON.stringify({ ok:true, isDesktop:true, routeListIncludesDiagnosticsCapture:true }));
+    };
+  }, bundle);
+  await page.addScriptTag({content:script});
+  const capture = page.getByRole('checkbox', {name:/Save extra details/});
+  const review = page.getByRole('button', {name:'Review support details'});
+  const start = page.getByRole('button', {name:'Start Run', exact:true});
+  const dialog = page.getByRole('dialog', {name:'Support details'});
+  const download = dialog.getByRole('button', {name:'Download support file'});
+  const getCalls = path => page.evaluate(path => window.calls.filter(c => c.path === path), path);
+  assert.equal(await capture.isChecked(), false);
+  await capture.check();
+  await start.click();
+  await page.waitForFunction(() => window.calls.some(c=>c.path === '/api/start'));
+  assert.equal(JSON.parse((await getCalls('/api/start'))[0].body).selectorCapture, true);
+  assert.ok(await capture.isDisabled());
+  assert.equal(await review.count(), 0);
+  assert.equal((await getCalls('/api/selector-inspector')).length, 0);
+  await page.evaluate(cloudRunId => window.handlers['run:complete']({
+    stats:{ status:'failed', failed:1, cloudRunId }, exitCode:1,
+  }), runId);
+  await page.getByText('Would you like to send this run to support?').waitFor();
+  assert.equal(await review.count(), 2, 'link in summary and dashboard');
+  await review.last().click();
+  await dialog.getByText(/Some steps could not be saved/).waitFor();
+  assert.ok(await page.evaluate(() => window.hiddenView && window.viewListener === null), 'native view detached');
+  assert.ok(await download.isDisabled());
+  assert.equal(await dialog.getByRole('group', {name:'Offline control map'}).count(), 0);
+  assert.equal(await dialog.getByRole('combobox').count(),0);
+  assert.equal(await dialog.getByRole('checkbox').count(),1);
+  assert.equal(await page.getByRole('button',{name:'Admin'}).count(),0);
+  assert.doesNotMatch(await dialog.innerText(),/Intended element|Guided comparison|Bot choice|Selector Inspector|synthetic test/);
+  await dialog.getByText(/Preview exact JSON/).click();
+  assert.match(await dialog.locator('pre').innerText(), /statflobot.selector.v1/);
+  await dialog.getByRole('checkbox',{name:/reviewed these details/}).check();
+  const save = page.waitForEvent('download');
+  await download.click();
+  const fileContents = fs.readFileSync(await (await save).path());
+  const saved=JSON.parse(fileContents.toString('utf8'));
+  assert.equal(saved.runId,runId);
+  assert.equal(saved.comparisons,undefined);
+  assert.doesNotMatch(fileContents.toString(),/private-id|private draft|private label|offline-test|offline\.invalid/);
+  const route='/api/admin/selector-inspector/import';
+  assert.equal((await getCalls(route)).length,0);
+  assert.equal(await page.evaluate(() => window.activations), 0);
+  assert.deepEqual((await getCalls('/api/selector-inspector')).map(x=>x.method), ['GET']);
+  assert.equal((await getCalls('/api/start')).length, 1);
+  await dialog.getByRole('button', {name:'Discard details'}).click();
+  await dialog.waitFor({state:'hidden'});
+  const discarded = (await getCalls('/api/selector-inspector')).at(-1);
+  assert.equal(discarded.method,'DELETE');
+  assert.equal(discarded.headers['X-Selector-Run'],runId);
+  assert.equal(discarded.headers.Authorization,'Bearer offline-test');
+  await page.getByRole('button', {name:/Not now/}).click();
+  assert.equal(await capture.isChecked(), false);
+  await start.click();
+  await page.waitForFunction(() => window.calls.filter(c=>c.path === '/api/start').length === 2);
+  assert.equal(JSON.parse((await getCalls('/api/start'))[1].body).selectorCapture,false);
+  await page.evaluate(() => {
+    window.handlers['run:stopped']({ stats:{status:'stopped'} });
+    window.statusCode = 409;
+  });
+  await page.getByRole('button', {name:'Review saved details'}).click();
+  await dialog.getByText(/run is still finishing/).waitFor();
+  await page.evaluate(() => { window.statusCode = 404; });
+  await dialog.getByRole('button', {name:'Check again'}).click();
+  await dialog.getByText(/No saved details/).waitFor();
+  assert.equal(await download.count(), 0);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  await capture.check();
+  await page.evaluate(() => { window.statusCode = 200; });
+  await page.getByRole('button', {name:'Review saved details'}).click();
+  await dialog.getByRole('checkbox',{name:/reviewed these details/}).waitFor();
+  await page.evaluate(() => window.changeUser({id:'other'}));
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(await capture.isChecked(), false, 'account changes reset pending consent');
+  await page.getByRole('button',{name:'Admin'}).click();
+  await page.getByText('Customer Support Reports').waitFor();
+  const openFile=page.getByRole('button',{name:'Open support file'});
+  assert.equal(await openFile.count(),0,'a non-owner does not get file analysis');
+  await page.evaluate(() => window.changeUser({id:'owner'}));
+  await openFile.waitFor();
+  const input=page.getByLabel('Support JSON file');
+  const attachment={name:'support.json',mimeType:'application/json',buffer:fileContents};
+  await page.evaluate(()=>{window.statusCode=403;});
+  await input.setInputFiles(attachment);
+  await page.getByText(/owner account could not be verified/).waitFor();
+  const inspector=page.getByRole('dialog',{name:'Selector Inspector'});
+  assert.equal(await inspector.count(),0);
+  await page.evaluate(()=>{window.statusCode=200;});
+  await input.setInputFiles(attachment);
+  await inspector.waitFor();
+  assert.equal(await inspector.getByRole('checkbox').count(),0,'owner reviews a frozen copy without launching a run');
+  assert.match(await inspector.innerText(), /0 matches.*Bot choice: None/);
+  await inspector.getByRole('button', {name:/Choose #\d+ textarea/}).click();
+  await inspector.getByRole('region', {name:'Control comparison'}).waitFor();
+  assert.match(await inspector.innerText(), /1 in scope/);
+  await inspector.getByRole('combobox', {name:'Step'}).selectOption('1');
+  const hidden = matched.nodes.find(n => n.tag === 'button' && !n.visible);
+  await inspector.getByRole('combobox', {name:/Compare with/}).selectOption(String(hidden.id));
+  const pending = page.waitForEvent('download');
+  await inspector.getByRole('button',{name:'Export analysis'}).click();
+  const exported=JSON.parse(fs.readFileSync(await (await pending).path(),'utf8'));
+  assert.equal(exported.runId, runId);
+  assert.equal(exported.comparisons.length,2);
+  assert.equal(exported.comparisons[0].source,'owner_hypothesis');
+  assert.equal(exported.comparisons[0].verified,false);
+  assert.equal(exported.comparisons[0].phase,'after');
+  assert.equal(exported.comparisons[0].intended.tag,'textarea');
+  assert.equal(exported.comparisons[0].chosen,null);
+  assert.equal(exported.comparisons[1].chosen.id,matched.selected);
+  assert.equal(exported.comparisons[1].intended.id,hidden.id);
+  assert.equal(await page.evaluate(()=>window.activations),0);
+  assert.equal((await getCalls('/api/start')).length,2);
+  assert.equal((await getCalls(route)).length,2);
+  await page.evaluate(() => window.changeUser({id:'fixture'}));
+  await inspector.waitFor({state:'hidden'});
+  assert.equal(await openFile.count(),0);
+  assert.deepEqual(errors,[]);
+});

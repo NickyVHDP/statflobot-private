@@ -26,7 +26,7 @@ function controlState(el, kind) {
 // resolves handles by *index* on each call, which can change on a re-render.
 // A primary button, or the first generic wizard button, is NOT necessarily Send.
 // All actions below run in the renderer: neither markup nor drafts enter diagnostics.
-function inspectSend(dispatch) {
+function inspectSend(dispatch, trace) {
   const destination = dispatch?.destination;
   // Each embedded evaluation has a fresh JS closure, but shares the same
   // document. Only compare the draft in-page; never return or log its contents.
@@ -61,6 +61,7 @@ function inspectSend(dispatch) {
     const sendingActive = !!(dispatch === 'probe' && receipt &&
       sending(receipt.panel.deref()).some(el => !receipt.previous.has(el)));
     if (sendBtnDisabled || sendingActive) delete document[pending];
+    trace?.(sent, receipt?.panel.deref());
     if (dispatch === 'probe') return { sendingActive, sendBtnDisabled };
     return sendBtnDisabled ? 'accepted' : 'unknown';
   }
@@ -188,14 +189,21 @@ function inspectSend(dispatch) {
     !el.closest('nav, aside, header, [role="menu"]');
   if (dispatch?.entry) {
     for (const [signal, selector] of Object.entries(dispatch.entry)) {
-      if (Array.from(document.querySelectorAll(selector)).some(candidate)) return signal;
+      const all = Array.from(document.querySelectorAll(selector));
+      if (all.some(candidate)) {
+        trace?.(null, null, selector, all, 'selected-entry');
+        return signal;
+      }
     }
   }
   if (selecting) {
     const choices = Array.from((required || document).querySelectorAll(dispatch.selector))
       .filter(el => within(el) && isVisible(el) && fresh(el));
+    if (!choices.length) trace?.(null, required);
     if (!choices.length) return 'missing';
     const eligible = choices.filter(candidate);
+    trace?.(eligible.length === 1 ? eligible[0] : null, required || (eligible.length === 1 ? owner(eligible[0]) : null),
+      dispatch.selector, eligible);
     if (!eligible.length) return 'scope-lost';
     if (eligible.length !== 1) return 'scope_ambiguous';
     const [choice] = eligible;
@@ -237,17 +245,24 @@ function inspectSend(dispatch) {
     const owners = new Set(fields.filter(candidate).map(owner));
     if (owners.size === 1) fields = fields.filter(el => owners.has(owner(el)));
   }
-  if (fields.length > 1) return 'multiple_editors';
+  if (fields.length > 1) {
+    trace?.(null, required || null, inputSelector, fields, 'scoped-editor');
+    return 'multiple_editors';
+  }
   const [field] = fields;
-  if (field && (!matchesRecipient(field, true) || !fresh(field))) return 'scope-lost';
+  const rejectField = reason => {
+    trace?.(field, required || null, inputSelector, fields, 'scoped-editor');
+    return reason;
+  };
+  if (field && (!matchesRecipient(field, true) || !fresh(field))) return rejectField('scope-lost');
   const previous = document[readyPanel];
   const pinned = previous && previous.id === wizardId && (!probing || wizardId);
-  if (pinned && !previous.field(field)) return 'scope-lost';
-  if (pinned && !previous.sameDraft(field && valueOf(field))) return custom ? 'mismatch' : 'draft_changed';
-  if (field && disabled(field)) return custom ? 'mismatch' : 'disabled';
+  if (pinned && !previous.field(field)) return rejectField('scope-lost');
+  if (pinned && !previous.sameDraft(field && valueOf(field))) return rejectField(custom ? 'mismatch' : 'draft_changed');
+  if (field && disabled(field)) return rejectField(custom ? 'mismatch' : 'disabled');
   const draft = field && valueOf(field);
-  if (custom && (!field || draft !== dispatch.expectedText.replace(/\r\n?/g, '\n'))) return 'mismatch';
-  if (!custom && field && !draft?.trim()) return 'disabled';
+  if (custom && (!field || draft !== dispatch.expectedText.replace(/\r\n?/g, '\n'))) return rejectField('mismatch');
+  if (!custom && field && !draft?.trim()) return rejectField('disabled');
 
   const nearest = field?.closest(group);
   const scope = field && ((required && (!nearest || !required.contains(nearest)) ? required : nearest) ||
@@ -275,8 +290,9 @@ function inspectSend(dispatch) {
     if (label && text?.trim() && /[a-z]/i.test(text) && !exact(text)) return false;
     return exact(label || text?.trim() || el.getAttribute('title'));
   });
-  if (!buttons.length) return 'missing';
   const visible = buttons.filter(isVisible);
+  trace?.(visible.length === 1 ? visible[0] : null, scope || wizard || null, selector, buttons);
+  if (!buttons.length) return 'missing';
   if (!visible.length) return 'hidden';
   if (visible.length > 1) return 'multiple_buttons';
   const [button] = visible;

@@ -3,7 +3,7 @@
 // Serialized into both Playwright and Electron. The page keeps a short-lived
 // binding between a verified Apply action and its results. Never log, persist,
 // or export DOM references, filter text, or card keys.
-function inspectSmartList({ selectors: s, label, action = 'read', revision, index, key }) {
+function inspectSmartList({ selectors: s, label, action = 'read', revision, index, key }, trace) {
   const visible = el => {
     if (!el?.isConnected || !el.getClientRects().length || el.closest('[hidden],[aria-hidden="true"],[inert]')) return false;
     const style = getComputedStyle(el);
@@ -142,6 +142,7 @@ function inspectSmartList({ selectors: s, label, action = 'read', revision, inde
   const snapshot = () => ({ panel, nodes, texts: nodes.map(text), identity, activeFilter });
   const apply = exact(all(document, 'button[data-testid="btn"]'), 'apply');
   if (action === 'apply') {
+    trace?.(apply.length === 1 ? apply[0] : null, panel, 'button[data-testid="btn"]', apply);
     if (filter.length !== 1 || apply.length !== 1 || !ready(apply[0])) return stop('filter_unverified');
     const field = filter[0];
     const scope = field.closest('form,[role="dialog"],[role="group"]');
@@ -185,6 +186,7 @@ function inspectSmartList({ selectors: s, label, action = 'read', revision, inde
   }
   const current = record.last.revision;
   if (action === 'click' || action === 'names') {
+    if (action === 'click') trace?.(cards[index], panel, s.smartListCard, cards);
     if (current !== revision || !cards.length) return stop('card_changed');
     if (action === 'names') return { state: 'populated', names, aliases };
     const el = cards[index];
@@ -201,6 +203,7 @@ function inspectSmartList({ selectors: s, label, action = 'read', revision, inde
     return { state: 'clicked', target, aliases: aliases[index], checkThread: !!before };
   }
   if (action === 'settle') {
+    trace?.(null, panel, s.smartListCard, cards);
     if (current !== revision) return stop('unstable');
     if (pending || verified) record.binding = { panel, label, tab, visibleFilter: verified };
     record.pending = null;

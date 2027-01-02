@@ -120,7 +120,9 @@ test('the Welcome guide is no longer reachable from the owner view', () => {
 // ── Aggregate built-in briefing + deterministic signals ────────────────────
 
 test('free built-in briefing receives only aggregate panel summaries through an owner-only endpoint', () => {
-  assert.match(panel, /<AdminSupportReports onLoaded=\{onSupportLoaded\} refreshToken=\{refreshToken\} \/>/);
+  assert.match(panel, /<AdminSupportReports onLoaded=\{onSupportLoaded\} refreshToken=\{refreshToken\} canInspect=\{canInspect\} \/>/);
+  assert.doesNotMatch(panel, /metrics=\{\{[^}]*(?:selector|capture|bundle|comparison)/i,
+    'local file analysis must not enter the owner briefing');
   assert.match(panel, /<ReliabilityReview onLoaded=\{onReliabilityLoaded\} refreshToken=\{refreshToken\} \/>/);
   assert.match(panel, /<AdminReferralsOverview onLoaded=\{onReferralsLoaded\} refreshToken=\{refreshToken\} \/>/);
   assert.match(panel, /setRefreshToken\(current => current \+ 1\)/,

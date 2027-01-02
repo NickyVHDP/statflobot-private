@@ -413,6 +413,7 @@ async function main() {
       logger.error('[BOT_FLOW_STOP_AFTER_LOGIN_REASON] identity=unknown');
       await new Promise(r => setTimeout(r, 5000));
       await session.closeBrowser();
+      await drainSelectorCapture();
       process.exit(2);
     }
 
@@ -425,6 +426,7 @@ async function main() {
       logger.error('[BOT_FLOW_STOP_AFTER_LOGIN_REASON] identity=mismatch');
       await new Promise(r => setTimeout(r, 5000));
       await session.closeBrowser();
+      await drainSelectorCapture();
       process.exit(2);
     }
 
@@ -456,6 +458,7 @@ async function main() {
       logger.error(`[BOT_FLOW_STOP_AFTER_LOGIN_REASON] allowed=false reason=${identityResult.reason ?? 'unknown'}`);
       await new Promise(r => setTimeout(r, 1500));
       await session.closeBrowser();
+      await drainSelectorCapture();
       process.exit(2);
     }
 
@@ -487,6 +490,7 @@ async function main() {
     }
     logger.error(`[BOT_FLOW_BLOCKED_AFTER_LOGIN_REASON] reason=smartlist-nav-failed error="${smartlistErr.message}"`);
     await session.closeBrowser();
+    await drainSelectorCapture();
     process.exit(1);
   }
   logger.info(`[BOT_FLOW_SMARTLIST_LOADED] smart list navigation complete — entering processing loop`);
@@ -710,7 +714,14 @@ async function finishRun(stats) {
   // Explicit exit ensures the process terminates even when the list finishes
   // naturally or the browser was closed mid-run — Playwright can leave async
   // listeners that keep Node alive indefinitely without this.
+  await drainSelectorCapture();
   process.exit(allFailed || runLevelFailed ? 1 : 0);
+}
+
+async function drainSelectorCapture() {
+  if (process.env?.STATFLOBOT_SELECTOR_CAPTURE === '1') {
+    try { await require('./selector-pipe').drain(); } catch { /* preserve the run's exit code */ }
+  }
 }
 
 main().catch(async err => {
@@ -724,6 +735,7 @@ main().catch(async err => {
         { logFilePath: logger.logFile, status: 'stopped' }
       ),
     ]);
+    await drainSelectorCapture();
     process.exit(0);
   }
   if (interruptionStatus(err.runReason)) {
@@ -740,5 +752,6 @@ main().catch(async err => {
       { logFilePath: logger.logFile, status: 'failed' }
     ),
   ]);
+  await drainSelectorCapture();
   process.exit(1);
 });

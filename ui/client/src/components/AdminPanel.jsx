@@ -95,7 +95,7 @@ function DeviceRow({ label, value }) {
   );
 }
 
-export default function AdminPanel({ account, backendDown, deviceRegResult, onRefresh }) {
+export default function AdminPanel({ account, backendDown, deviceRegResult, onRefresh, canInspect = false }) {
   const [refreshing, setRefreshing] = useState(false);
   const [showTechnical, setShowTechnical] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -166,7 +166,7 @@ export default function AdminPanel({ account, backendDown, deviceRegResult, onRe
       <ReliabilityReview onLoaded={onReliabilityLoaded} refreshToken={refreshToken} />
 
       {/* Customer requests remain available because replying is an owner action. */}
-      <AdminSupportReports onLoaded={onSupportLoaded} refreshToken={refreshToken} />
+      <AdminSupportReports onLoaded={onSupportLoaded} refreshToken={refreshToken} canInspect={canInspect} />
 
       {/* Technical tools — collapsed, because they are for debugging, not for
           the daily read of the business. */}

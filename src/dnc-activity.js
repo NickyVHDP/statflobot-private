@@ -6,7 +6,7 @@ const NOTE = 'All lines marked opted out of SMS. All Channels suppression per op
 
 // Serialized in both browser adapters. No DOM, identifiers or labels leave
 // the page. Each stage is dispatched at most once, after two stable samples.
-function activityStep({ step, account, tokens, controls: c, note, commit }) {
+function activityStep({ step, account, tokens, controls: c, note, commit }, trace) {
   const all = selector => Array.from(document.querySelectorAll(selector));
   const visible = el => el?.isConnected && el.getClientRects().length &&
     getComputedStyle(el).visibility === 'visible' && !el.closest('[hidden],[aria-hidden="true"]') &&
@@ -22,6 +22,7 @@ function activityStep({ step, account, tokens, controls: c, note, commit }) {
     return 'cleared';
   }
   if (step === 'receipt') {
+    trace?.(null, run?.root, null, notices);
     // A closed dialog, a generic "Saved", a stale toast or a different
     // account is not proof of this save. Never retry a submitted form.
     if (!run?.submitted || location.href !== run.url || !run.root.isConnected ||
@@ -76,6 +77,7 @@ function activityStep({ step, account, tokens, controls: c, note, commit }) {
     const triggers = all('button,[role="button"]').filter(el => owner(el) === root &&
       visible(el) && /^log an activity$/i.test(text(el)) &&
       !el.closest('[role="log"],[contenteditable],[data-testid="message-bubble"]'));
+    trace?.(triggers.length === 1 ? triggers[0] : null, root, null, triggers);
     if (triggers.length !== 1 || !stable(triggers[0])) return 'wait';
     st.opened = true;
     triggers[0].click();
@@ -85,6 +87,10 @@ function activityStep({ step, account, tokens, controls: c, note, commit }) {
   if (!st.opened) return 'blocked';
   const interaction = unique(c.interaction);
   const form = interaction?.closest('form,[role="dialog"],dialog,.stfloCallWidget');
+  if (trace) {
+    const selector = step === 'channel' ? c.all : c[step];
+    if (selector) trace(unique(selector), form || root, selector);
+  }
   if (!form || !visible(form)) return 'wait';
   if (owner(form) !== root || (st.form && st.form !== form)) return 'identity';
   st.form = form;
@@ -150,7 +156,7 @@ async function submitActivity(page, selectors, proof) {
       let state;
       for (let i = 0; i < 32; i++) {
         if (i) await page.waitForTimeout(150);
-        state = await page.evaluate(activityStep, params);
+        state = await page.evaluate(activityStep, i === 31 ? { ...params, finalProbe: true } : params);
         if (state !== 'wait') break;
       }
       if (step === 'receipt') return state === 'saved' ? 'saved' : 'unknown';

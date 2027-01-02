@@ -73,7 +73,7 @@ jobs:
     needs: prepare
     # Retain the previous release's available runner pool for this rollout.
     # The same invocation must still produce both native architectures.
-    runs-on: ${{ github.ref_name == 'v1.5.95' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ${{ github.ref_name == 'v1.5.96' && 'macos-15-intel' || 'macos-latest' }}
 
     steps:
       - name: Checkout repo
@@ -227,7 +227,20 @@ jobs:
             "$BUILDER" blockmap --input "$DMG" --output "$DMG.blockmap"
             MOUNT_DIR="$RUNNER_TEMP/installer-$ARCH"
             hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT_DIR" "desktop/dist/StatfloBot-mac-$ARCH.dmg"
-            trap 'hdiutil detach "$MOUNT_DIR"' EXIT
+            detach_installer() {
+              for delay in 1 2 4 8 12; do
+                sleep "$delay"
+                if hdiutil detach "$MOUNT_DIR"; then return 0; fi
+                # A busy response can arrive after the image has already gone.
+                # Require both the mount and the image to be gone; never force eject.
+                local mounts images
+                mounts=$(mount) || return 1
+                images=$(hdiutil info) || return 1
+                if ! grep -Fq " on $MOUNT_DIR (" <<< "$mounts" && ! grep -Fq "/$DMG" <<< "$images"; then return 0; fi
+              done
+              return 1
+            }
+            trap detach_installer EXIT
             test "$(readlink "$MOUNT_DIR/Applications")" = /Applications
             APP="$MOUNT_DIR/StatfloBot.app"
             test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION"
@@ -236,8 +249,8 @@ jobs:
             test "$(lipo -archs "$APP/Contents/MacOS/StatfloBot")" = "$EXPECTED"
             codesign --verify --deep --strict "$APP"
             diff -qr "$RUNNER_TEMP/statflobot-signature-verify/$ARCH/StatfloBot.app" "$APP"
-            hdiutil detach "$MOUNT_DIR"
             trap - EXIT
+            detach_installer
           done
 
       - name: Verify packaged bot node_modules (both architectures)
@@ -252,6 +265,9 @@ jobs:
             cmp src/page-structure.js "$APP/src/page-structure.js"
             cmp src/diagnostic-privacy.js "$APP/src/diagnostic-privacy.js"
             cmp src/dnc-activity.js "$APP/src/dnc-activity.js"
+            for FILE in src/{embedded-page,selector-inspector,selector-pipe,selector-snapshot}.js ui/server/selector-inbox.js; do
+              cmp "$FILE" "$APP/$FILE"
+            done
             cmp ui/server/index.js "$APP/ui/server/index.js"
             for BUNDLE in ui/client/dist/assets/*.js; do cmp "$BUNDLE" "$APP/$BUNDLE"; done
             echo "=== $APPDIR ==="
@@ -406,6 +422,9 @@ jobs:
           cmp src/page-structure.js "$RESOURCES/src/page-structure.js"
           cmp src/diagnostic-privacy.js "$RESOURCES/src/diagnostic-privacy.js"
           cmp src/dnc-activity.js "$RESOURCES/src/dnc-activity.js"
+          for FILE in src/{embedded-page,selector-inspector,selector-pipe,selector-snapshot}.js ui/server/selector-inbox.js; do
+            cmp "$FILE" "$RESOURCES/$FILE"
+          done
           cmp ui/server/index.js "$RESOURCES/ui/server/index.js"
           for BUNDLE in ui/client/dist/assets/*.js; do cmp "$BUNDLE" "$RESOURCES/$BUNDLE"; done
           echo "=== src/main.js in packaged app ==="

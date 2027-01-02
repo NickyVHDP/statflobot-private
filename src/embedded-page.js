@@ -3,7 +3,7 @@
 const http   = require('http');
 const logger = require('./logger');
 
-function httpRequest(method, fullUrl, body) {
+function httpRequest(method, fullUrl, body, timeout = 35_000) {
   const data = body != null ? JSON.stringify(body) : null;
   const url  = new URL(fullUrl);
   return new Promise((resolve, reject) => {
@@ -35,7 +35,7 @@ function httpRequest(method, fullUrl, body) {
         reject(err);
       }
     });
-    req.setTimeout(35_000, () => { req.destroy(); reject(new Error(`bridge timeout: ${fullUrl}`)); });
+    req.setTimeout(timeout, () => { req.destroy(); reject(new Error(`bridge timeout: ${fullUrl}`)); });
     if (data) req.write(data);
     req.end();
   });
@@ -153,8 +153,9 @@ class EmbeddedElementHandle {
   async click(options = {}) {
     logger.info(`[EMBEDDED_ADAPTER] element.click sel="${this._sel}" idx=${this._index}`);
     await _ensureVisibleInBrowser(this._page, this._sel, this._index);
-    return this._page.evaluate((s, idx) => {
+    return this._page.evaluate(function adapterClick(s, idx, trace) {
       const el = _resolve(s, idx);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) throw new Error('element not found: ' + s);
       el.click();
     }, this._sel, this._index);
@@ -162,8 +163,9 @@ class EmbeddedElementHandle {
 
   async fill(value, options = {}) {
     logger.info(`[EMBEDDED_ADAPTER] element.fill sel="${this._sel}" idx=${this._index}`);
-    return this._page.evaluate((s, idx, v) => {
+    return this._page.evaluate(function adapterFill(s, idx, v, trace) {
       const el = _resolve(s, idx);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) throw new Error('element not found: ' + s);
       el.focus();
       const proto = el.tagName === 'TEXTAREA'
@@ -180,9 +182,10 @@ class EmbeddedElementHandle {
   async type(text, options = {}) {
     const delay = options.delay ?? 0;
     logger.info(`[EMBEDDED_ADAPTER] element.type sel="${this._sel}" idx=${this._index} len=${text.length} delay=${delay}`);
-    await this._page.evaluate((s, idx, v, d) => {
+    await this._page.evaluate(function adapterType(s, idx, v, d, trace) {
       return new Promise(resolve => {
         const el = _resolve(s, idx);
+        trace?.(el, null, s, _resolveAll(s));
         if (!el) { resolve(); return; }
         el.focus();
         const proto = el.tagName === 'TEXTAREA'
@@ -231,8 +234,9 @@ class EmbeddedElementHandle {
   }
 
   async evaluate(fn, ...args) {
-    return this._page.evaluate((s, idx, fnSrc, a) => {
+    return this._page.evaluate(function adapterResolve(s, idx, fnSrc, a, trace) {
       const el = _resolve(s, idx);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) return null;
       const f = eval('(' + fnSrc + ')'); // eslint-disable-line no-eval
       return f(el, ...a);
@@ -241,8 +245,9 @@ class EmbeddedElementHandle {
 
   async selectOption(option) {
     const value = typeof option === 'string' ? option : (option.value ?? option.label ?? '');
-    return this._page.evaluate((s, idx, v) => {
+    return this._page.evaluate(function adapterSelect(s, idx, v, trace) {
       const el = _resolve(s, idx);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) throw new Error('selectOption: element not found: ' + s);
       el.value = v;
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -284,8 +289,9 @@ class EmbeddedLocator {
   async click(options = {}) {
     logger.info(`[EMBEDDED_ADAPTER] locator.click sel="${this._sel}" idx=${this._index}`);
     await _ensureVisibleInBrowser(this._page, this._sel, this._index);
-    return this._page.evaluate((s, idx) => {
+    return this._page.evaluate(function adapterClick(s, idx, trace) {
       const el = _resolve(s, idx);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) throw new Error('locator element not found: ' + s);
       el.click();
     }, this._sel, this._index);
@@ -293,8 +299,9 @@ class EmbeddedLocator {
 
   async fill(text) {
     logger.info(`[EMBEDDED_ADAPTER] locator.fill sel="${this._sel}"`);
-    return this._page.evaluate((s, idx, v) => {
+    return this._page.evaluate(function adapterFill(s, idx, v, trace) {
       const el = _resolve(s, idx);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) throw new Error('locator element not found: ' + s);
       el.focus();
       const proto = el.tagName === 'TEXTAREA'
@@ -334,8 +341,9 @@ class EmbeddedLocator {
   }
 
   async evaluate(fn, ...args) {
-    return this._page.evaluate((s, idx, fnSrc, a) => {
+    return this._page.evaluate(function adapterResolve(s, idx, fnSrc, a, trace) {
       const el = _resolve(s, idx);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) return null;
       const f = eval('(' + fnSrc + ')'); // eslint-disable-line no-eval
       return f(el, ...a);
@@ -370,6 +378,7 @@ class EmbeddedLocator {
       } catch { /* retry */ }
       await this._page.waitForTimeout(200);
     }
+    await this._page.selectorCheckpoint(null, this._sel);
     throw new Error(`[EMBEDDED_ADAPTER] locator.waitFor timeout: state=${state} sel="${this._sel}"`);
   }
 
@@ -417,6 +426,10 @@ class EmbeddedPage {
     this._cachedUrl  = 'about:blank'; // synchronous URL cache — updated on goto/waitForTimeout
     this.keyboard    = new EmbeddedKeyboard(this);
     this.mouse       = new EmbeddedMouse(this);
+    this._inspector = null;
+    if (typeof process !== 'undefined' && process.env?.STATFLOBOT_SELECTOR_CAPTURE === '1') {
+      try { this._inspector = require('./selector-inspector').forDesktop(); } catch { /* optional */ }
+    }
 
     // Proxy: log and throw on unknown method calls so gaps surface immediately.
     // SILENT_PROPS return undefined rather than throwing — this keeps the page object
@@ -462,6 +475,22 @@ class EmbeddedPage {
   // Wrap every evaluate call with RESOLVE_PREAMBLE so _resolve/_resolveAll are
   // available as closure variables in all inline evaluate functions.
   async evaluate(fn, ...args) {
+    const observation = this._inspector?.wrap(fn,args,RESOLVE_PREAMBLE);
+    if (observation) {
+      let envelope;
+      try {
+        const response = await httpRequest('POST', this._base + '/api/embedded/evaluate', {
+          fn: observation.source, args,
+        }, observation.timeout);
+        envelope = response.result;
+      } catch (error) {
+        observation.failed();
+        throw error; // A lost bridge response must never result in a second dispatch.
+      }
+      observation.complete(envelope);
+      if (envelope?.failed) throw new Error('[EMBEDDED_ADAPTER] Script failed to execute');
+      return envelope?.value ?? null;
+    }
     const fnStr  = fn.toString();
     const wrapped = `(function(..._args_){\n${RESOLVE_PREAMBLE}\nreturn(${fnStr}).apply(null,_args_);\n})`;
     const r = await httpRequest('POST', this._base + '/api/embedded/evaluate', {
@@ -474,6 +503,14 @@ class EmbeddedPage {
   async evaluateHandle(fn, ...args) {
     await this.evaluate(fn, ...args).catch(() => {});
     return {};
+  }
+
+  async selectorCheckpoint(checkpoint, selector = this._inspector?.checkpoints[checkpoint]) {
+    if (!this._inspector || !selector) return;
+    try {
+      if (!this._inspector.allows(selector)) return;
+      await this.evaluate(function inspectionCheckpoint() { return null; },selector,checkpoint);
+    } catch { /* preserve the failed operation */ }
   }
 
   async $(selector) {
@@ -520,6 +557,7 @@ class EmbeddedPage {
       } catch { /* retry */ }
       await this.waitForTimeout(200);
     }
+    await this.selectorCheckpoint(null, selector);
     throw new Error(`[EMBEDDED_ADAPTER] waitForSelector timeout: state=${state} sel="${selector}"`);
   }
 
@@ -545,13 +583,14 @@ class EmbeddedPage {
   async selectOption(selector, option) {
     const value = typeof option === 'string' ? option : (option.value ?? option.label ?? '');
     logger.info(`[EMBEDDED_ADAPTER] page.selectOption sel="${selector}" value="${value}"`);
-    return this.evaluate((s, v) => {
+    return this.evaluate(function adapterSelect(s, idx, v, trace) {
       const el = _resolve(s, null);
+      trace?.(el, null, s, _resolveAll(s));
       if (!el) throw new Error('selectOption: element not found: ' + s);
       el.value = v;
       el.dispatchEvent(new Event('change', { bubbles: true }));
       el.dispatchEvent(new Event('input',  { bubbles: true }));
-    }, selector, value);
+    }, selector, null, value);
   }
 
   async $eval(selector, fn, ...args) {

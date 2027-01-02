@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Loader2, RefreshCw, Send } from 'lucide-react';
 import { fetchAdminSupportReports, fetchAdminSupportDiagnostics, resolveAdminSupportReport } from '../lib/cloudApi.js';
 import { summarizeSupportReports } from '../lib/ownerAttention.js';
+import SelectorInspector from './SelectorInspector.jsx';
 
 function date(value) {
   return value ? new Date(value).toLocaleString() : '—';
 }
 
-export default function AdminSupportReports({ onLoaded, refreshToken = 0 }) {
+export default function AdminSupportReports({ onLoaded, refreshToken = 0, canInspect = false }) {
   const [reports, setReports] = useState([]);
   const [range, setRange] = useState('recent');
   const [selected, setSelected] = useState(null);
@@ -126,6 +127,7 @@ export default function AdminSupportReports({ onLoaded, refreshToken = 0 }) {
         </div>
         <button onClick={load} disabled={loading} className="p-2 rounded-lg disabled:opacity-50" style={{ color: '#94a3b8', background: '#1e1e2e' }}><RefreshCw size={14} className={loading ? 'animate-spin' : ''} /></button>
       </div>
+      {canInspect && <SelectorInspector />}
       <div className="flex flex-wrap items-center gap-2 mb-3">
         {['recent', 'older'].map(value => <button key={value} type="button" onClick={() => changeRange(value)} disabled={sending || range === value} aria-pressed={range === value} className="px-3 py-1.5 rounded-lg text-xs disabled:cursor-default" style={{ color: range === value ? '#c4b5fd' : '#94a3b8', background: range === value ? '#25213c' : '#1a1a27' }}>{value === 'recent' ? 'Last 30 days' : 'Older reports'}</button>)}
         <p className="text-[10px]" style={{ color: '#64748b' }}>Older reports stay out of your working queue; viewing them does not delete or notify anyone.</p>

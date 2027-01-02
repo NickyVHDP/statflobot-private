@@ -24,7 +24,7 @@ const STAT_CONFIG = [
   { key: 'failed',    label: 'Failed clients', icon: XCircle, color: '#ef4444' },
 ];
 
-export default function CompletionModal({ stats, status, onClose, onSendReport }) {
+export default function CompletionModal({ stats, status, onClose, onSendReport, onReviewSelectors }) {
   const message = getRandomMessage();
   const run = status === 'error' ? { ...stats, status: 'failed' } : stats;
   const failedRun = runFailed(run);
@@ -152,6 +152,15 @@ export default function CompletionModal({ stats, status, onClose, onSendReport }
                   <span style={{ color: '#fbbf24' }}>{item.count}</span>
                 </div>
               ))}
+            </div>
+          )}
+
+          {onReviewSelectors && (
+            <div className="mb-4 rounded-lg bg-indigo-500/10 p-3 text-xs text-slate-300">
+              <button type="button" className="font-semibold text-indigo-300 hover:underline" onClick={onReviewSelectors}>
+                Review support details
+              </button>
+              <p className="mt-1">Optional file saved on this device. Sending a report won’t send this file.</p>
             </div>
           )}
 

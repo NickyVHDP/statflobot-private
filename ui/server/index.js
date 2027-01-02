@@ -15,6 +15,7 @@ const { sanitizeLog } = require('../../src/run-reporter');
 const { createInterface } = require('node:readline');
 const { redactDiagnosticText, redactDiagnosticLine, redactDiagnosticField, boundedDiagnostics } = require('../../src/diagnostic-privacy');
 const { normalizeAppVersion, readRunVersion } = require('../../src/run-version');
+const { prepareCapture, reviewHandler, importHandler } = require('./selector-inbox');
 
 // ── Cloud verification setup ──────────────────────────────────────────────────
 
@@ -59,9 +60,10 @@ const ACTIVE_STATUSES = new Set(['active', 'lifetime']);
  *   { allowed: false, reason, status, sub }    — subscription inactive/missing
  *   { allowed: null,  reason: 'backend-down' } — cloud unreachable (graceful degrade)
  */
-async function verifyAccess(token) {
+async function verifyAccess(token, { privateCheck = false } = {}) {
+  const log = privateCheck ? null : console;
   if (!CLOUD_API_URL) {
-    console.warn('[verify] CLOUD_API_URL not set — skipping cloud check');
+    log?.warn('[verify] CLOUD_API_URL not set — skipping cloud check');
     return { allowed: null, reason: 'no-cloud-url' };
   }
   if (!token) {
@@ -69,6 +71,7 @@ async function verifyAccess(token) {
   }
   try {
     const res = await fetch(`${CLOUD_API_URL}/api/account`, {
+      ...(privateCheck ? { cache: 'no-store', redirect: 'error' } : {}),
       headers: {
         Authorization: `Bearer ${token}`,
         'X-StatfloBot-Version': SERVER_VERSION,
@@ -93,7 +96,7 @@ async function verifyAccess(token) {
       };
     }
     if (!res.ok) {
-      console.warn('[verify] cloud returned', res.status);
+      log?.warn('[verify] cloud returned', res.status);
       return { allowed: null, reason: 'backend-error' };
     }
     const data = await res.json();
@@ -103,8 +106,8 @@ async function verifyAccess(token) {
     const cloudEmail = (data?.profile?.email ?? '').trim().toLowerCase() || null;
     // Admin flag is set server-side by isAdminEmail() — never trust a DB field directly.
     if (data?.profile?.is_admin === true) {
-      console.log(`[ADMIN_BYPASS_ACTIVE] user=${cloudEmail ?? 'unknown'} — cloud confirmed admin`);
-      return { allowed: true, reason: 'admin', status: 'lifetime', email: cloudEmail };
+      log?.log(`[ADMIN_BYPASS_ACTIVE] user=${cloudEmail ?? 'unknown'} — cloud confirmed admin`);
+      return { allowed: true, reason: 'admin', status: 'lifetime', email: cloudEmail, isOwner: data.isOwner === true };
     }
     // Prefer the server's authoritative hasAccess field (computed with Stripe sync +
     // current_period_end check). Fall back to raw field inspection for older server
@@ -115,14 +118,14 @@ async function verifyAccess(token) {
       // Server computed access with full Stripe sync — use it directly.
       if (data.hasAccess) {
         const plan = data.isAdmin ? 'lifetime' : (data.license?.plan ?? subStatus);
-        console.log(`[VERIFY_ACCESS_GRANTED] hasAccess=true plan=${plan} subStatus=${subStatus} licStatus=${licStatus}`);
+        log?.log(`[VERIFY_ACCESS_GRANTED] hasAccess=true plan=${plan} subStatus=${subStatus} licStatus=${licStatus}`);
         return { allowed: true, reason: 'hasAccess', status: subStatus, email: cloudEmail };
       }
       // accessIssue explains a repairable denial (e.g. the subscription record
       // failed to persist for a customer who did pay). Forwarded verbatim so the
       // desktop UI can show that instead of a bare "you have no subscription".
       const accessIssue = data?.accessIssue ?? null;
-      console.log(`[VERIFY_ACCESS_DENIED] hasAccess=false subStatus=${subStatus} licStatus=${licStatus} periodEnd=${data.subscription?.current_period_end ?? 'none'} accessIssue=${accessIssue?.code ?? 'none'}`);
+      log?.log(`[VERIFY_ACCESS_DENIED] hasAccess=false subStatus=${subStatus} licStatus=${licStatus} periodEnd=${data.subscription?.current_period_end ?? 'none'} accessIssue=${accessIssue?.code ?? 'none'}`);
       return { allowed: false, reason: 'inactive', status: subStatus, sub: data?.subscription ?? null, email: cloudEmail, accessIssue };
     }
     // Legacy fallback: server doesn't return hasAccess — check raw fields.
@@ -134,7 +137,7 @@ async function verifyAccess(token) {
     }
     return { allowed: false, reason: 'inactive', status: subStatus, sub: data?.subscription ?? null, email: cloudEmail };
   } catch (err) {
-    console.warn('[verify] cloud unreachable:', err.message);
+    log?.warn('[verify] cloud unreachable:', err.message);
     return { allowed: null, reason: 'backend-down' };
   }
 }
@@ -147,6 +150,14 @@ const io = new Server(server, {
     methods: ['GET', 'POST'],
   },
 });
+
+// Local file, not a cloud proxy. Authenticate before parsing. Keep this
+// endpoint outside the general CORS, JSON-body and request-logging middleware.
+app.post('/api/admin/selector-inspector/import', importHandler({
+  desktop: process.env.STATFLOBOT_DESKTOP === 'true',
+  verifyAccess: token => verifyAccess(token, { privateCheck: true }),
+  raw: express.raw,
+}));
 
 app.use(cors());
 // Support reports embed the latest run log in the JSON body. Run logs routinely
@@ -467,6 +478,7 @@ let state = {
     skipReasons: {},
   },
   activeProcess: null,
+  selectorCapture: null, // private one-run inbox, never part of stats or the failure report
   pendingLaunchToken: null,
   activeReportToken: null,
   lastDeviceReg: null,   // result of most recent registerDeviceAsync call
@@ -752,6 +764,10 @@ async function waitForEmbeddedProxy(endpoint, totalMs = 7000, intervalMs = 400) 
   return false;
 }
 
+const inspectRun = reviewHandler({ state, verifyAccess, decodeJwtSub });
+app.get('/api/selector-inspector', inspectRun);
+app.delete('/api/selector-inspector', inspectRun);
+
 // Map dashboard list picker values to the CLI tokens main.js expects.
 // main.js LIST_ALIASES accepts '1st'/'2nd'/'3rd' directly.
 const LIST_MAP = { '1st': '1st', '2nd': '2nd', '3rd': '3rd' };
@@ -942,6 +958,8 @@ app.post('/api/start', async (req, res) => {
   console.log(`[spawn] dotenv               : ${fs.existsSync(dotenvAbs)}`);
 
   // Never attach a previous run's counters or cloud id to a failed launch.
+  state.selectorCapture?.discard();
+  state.selectorCapture = null;
   state.stats = { processed: 0, messaged: 0, smsSent: 0, dnc: 0, skipped: 0, duplicateSkipped: 0, failed: 0, skipReasons: {} };
   // Hard stops — surface packaging failures before spawning so the error is clear
   if (!fs.existsSync(mainScriptAbs)) {
@@ -1268,12 +1286,20 @@ app.post('/api/start', async (req, res) => {
   console.log('[BOT_SPAWN_START] calling spawn — pid will follow');
   _spawnStderr = [];
   _spawnStdout = [];
+  const capture = prepareCapture({
+    requested: _serverIsDesktop && req.body.selectorCapture === true,
+    owner: userId, env: botEnv, version: SERVER_VERSION, stats: state.stats,
+    attempt: list, everyone: args.some(arg => arg.startsWith('--everyone-mode=')),
+  });
   const child = spawn(NODE_BIN, args, {
     cwd:   BOT_WORKING_DIR,
     env:   botEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: capture ? ['ignore', 'pipe', 'pipe', process.platform === 'win32' ? 'overlapped' : 'pipe']
+      : ['ignore', 'pipe', 'pipe'],
   });
 
+  state.selectorCapture = capture;
+  capture?.bind(child);
   state.activeProcess = child;
   state.lastIdentityBlock = null;
 
@@ -1300,6 +1326,7 @@ app.post('/api/start', async (req, res) => {
         if (!state.lastRunLogFile) {
           const logFileMatch = line.match(/Log file\s*:\s*(run-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.log)$/i);
           if (logFileMatch) {
+            capture?.announce(logFileMatch[1]);
             state.lastRunLogFile = path.resolve(state.lastRunLogsDir, logFileMatch[1]);
             console.log('[LOG_PATH_GUARD_ALLOWED] captured run log');
           }
@@ -1455,6 +1482,8 @@ app.post('/api/stop', async (req, res) => {
   // The worker can be uploading its final report while the Stop button is
   // still visible. Don't kill that upload or replace it with a second row.
   if (state.stats.status) return res.json({ ok: true });
+  const stoppedCapture = state.selectorCapture;
+  stoppedCapture?.stopping();
   killActiveProcess();
   state.runState = 'idle';
   state.loginState = null;
@@ -1497,6 +1526,7 @@ app.post('/api/stop', async (req, res) => {
   res.json({ ok: true });
 
   const stoppedReport = await forwardRunReport(stoppedPayload, reportToken);
+  stoppedCapture?.stopped(stoppedReport.ok ? stoppedReport.data?.runId : null);
   if (!stoppedReport.ok) {
     console.warn(`[STOPPED_RUN_REPORT_FAILED] status=${stoppedReport.status} error=${stoppedReport.error ?? 'cloud-rejected'}`);
   }
@@ -2794,6 +2824,7 @@ app.post('/api/internal/run-report', async (req, res) => {
   if (!safeTokenEqual(reportToken, state.activeReportToken)) {
     return res.status(403).json({ ok: false, reason: 'invalid-report-token' });
   }
+  const reportStats = state.stats;
   const result = await forwardRunReport(req.body);
   if (!result.ok) {
     return res.status(result.status || 503).json({ ok: false, error: result.error ?? result.data?.error ?? 'report-failed' });
@@ -2802,7 +2833,7 @@ app.post('/api/internal/run-report', async (req, res) => {
   // in the final stats so optional feedback cannot guess a nearby/previous run.
   const runId = result.data?.runId;
   if (typeof runId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) {
-    state.stats.cloudRunId = runId;
+    reportStats.cloudRunId = runId;
   }
   res.json({ ok: true });
 });

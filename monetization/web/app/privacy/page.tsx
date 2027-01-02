@@ -77,6 +77,15 @@ export default function PrivacyPage() {
 
           <Section title="Optional Support Reports & Feedback">
             <p>
+              You can save extra support details for one run at a time. This optional file describes
+              the controls the bot looked for, their layout and visibility, and what happened when
+              the bot tried to use them. It includes a run reference but no customer messages,
+              screenshots or page source. Unlike automatic run history, it stays on your device
+              unless you review, download and share it yourself. The app clears the temporary copy
+              when you discard it, start another run or quit. Downloaded copies remain until you
+              delete them.
+            </p>
+            <p>
               You choose whether to submit a support report or feedback about skipped contacts.
               Submissions may include your contact details, your own explanation and sanitized
               diagnostics from the run. They can be sent to support by email. Please leave customer

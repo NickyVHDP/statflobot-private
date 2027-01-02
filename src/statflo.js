@@ -31,6 +31,9 @@ function observe(key) {
 // Only after a failed check, outside polling/dispatch. The result must never
 // authorize a click, a retry, a DNC action, or a change to a recorded outcome.
 async function recordPageStructure(page, checkpoint) {
+  if (page && 'selectorCheckpoint' in page) {
+    try { await page.selectorCheckpoint(checkpoint); } catch { /* optional */ }
+  }
   try {
     await require('./page-structure').recordStructure(page, checkpoint, logger, config.accountsUrl);
   } catch { /* diagnostics unavailable: preserve the original control flow */ }
@@ -515,8 +518,9 @@ async function waitForDropdown(page, selector, value, timeoutMs) {
   let previous;
   const deadline = Date.now() + timeoutMs;
   do {
-    const state = await page.evaluate(({ selector, value }) => {
+    const state = await page.evaluate(function dropdownState({ selector, value }, trace) {
       const controls = Array.from(document.querySelectorAll(selector));
+      trace?.(controls.length === 1 ? controls[0] : null, null, selector, controls);
       if (controls.length !== 1) return controls.length ? 'ambiguous' : 'missing';
       const el = controls[0];
       const style = getComputedStyle(el);
@@ -875,7 +879,7 @@ async function waitForStatusListReady(page, listName, timeoutMs = config.default
   const deadline = Date.now() + timeoutMs;
   let previous = null;
   do {
-    const state = await page.evaluate(({ selectors, expectedStatus }) => {
+    const state = await page.evaluate(function statusResults({ selectors, expectedStatus }) {
       const visible = el => !!(el && el.getClientRects().length &&
         getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
       const filter = document.querySelector(selectors.statusDropdown);
@@ -1984,7 +1988,7 @@ async function refreshComposerInputSignals(page, selector, messageText) {
       return false;
     }
 
-    await composer.evaluate((el, text) => {
+    await composer.evaluate(function refreshComposer(el, text) {
       const isTextArea = el.tagName === 'TEXTAREA';
       const isInput = el.tagName === 'INPUT';
       const isEditable = el.isContentEditable;
@@ -4898,7 +4902,7 @@ async function focusAndFillComposerAfterDnc(page, messageText) {
   // All evaluate calls use textarea.evaluate(fn) — avoids passing the handle as a
   // page.evaluate() argument which triggers circular-JSON errors in EmbeddedPage.
   // Strategy A: DOM focus + click
-  await textarea.evaluate(el => { el.focus(); el.click(); });
+  await textarea.evaluate(function focusComposer(el) { el.focus(); el.click(); });
   let isFocused = await textarea.evaluate(el => document.activeElement === el);
 
   // Strategy B: double-click via handle

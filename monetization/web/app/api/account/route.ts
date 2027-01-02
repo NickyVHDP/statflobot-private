@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient, getAuthUser } from '@/lib/supabase/server';
-import { isAdminEmail, ADMIN_SUBSCRIPTION, ADMIN_LICENSE } from '@/lib/admin';
+import { isAdminEmail, isOwnerEmail, ADMIN_SUBSCRIPTION, ADMIN_LICENSE } from '@/lib/admin';
 import { deactivateLicense, reconcilePendingPurchase, syncStripeSubscriptionForUser } from '@/lib/license';
 import { evaluateMonthlyAccess } from '@/lib/stripe';
 import { compareVersions, getPublicAppVersion } from '@/lib/supportReports';
@@ -84,6 +84,7 @@ export async function GET(req: NextRequest) {
       hasAccess:    true,
       accessIssue:  null,
       isAdmin:      true,
+      isOwner:      isOwnerEmail(user.email),
       publicAppVersion,
     });
   }
@@ -220,6 +221,7 @@ export async function GET(req: NextRequest) {
     hasAccess,
     accessIssue,
     isAdmin:      false,
+    isOwner:      false,
     publicAppVersion,
   });
 }
