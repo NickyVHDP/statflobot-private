@@ -2,6 +2,26 @@
 // build can explain its own changes, even before the network is available.
 // Add an entry only when a release changes something a customer can see or use.
 export const RELEASE_NOTES = {
+  '1.5.97': {
+    customerFacing: true,
+    title: 'A skip doesn’t mean your run failed',
+    intro: 'I’m working to give every skip, Do Not Contact (DNC) result and failure a clear reason. Here’s how to read your run summary.',
+    changes: [
+      {
+        title: 'Safe skip',
+        description: 'When Statflo says a number was messaged recently, StatfloBot skips that line to avoid sending another text too soon.',
+      },
+      {
+        title: 'Account-wide DNC',
+        description: 'When every line has a confirmed text opt-out and Statflo confirms the account-wide DNC was saved, that’s a successful outcome, not an error.',
+      },
+      {
+        title: 'Failed run',
+        description: 'A problem prevented the run from finishing or every contact attempt failed. Check the summary before retrying, since some messages may already have been sent.',
+      },
+    ],
+    action: 'Run history now includes automatic checks for missing or blocked controls. These help me pinpoint problems and improve reliability without needing access to your Statflo account.',
+  },
   '1.5.93': {
     customerFacing: true,
     title: 'More precise run diagnostics',

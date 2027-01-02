@@ -12,6 +12,26 @@ const app = fs.readFileSync(path.join(root, 'ui/client/src/App.jsx'), 'utf8');
 const account = fs.readFileSync(path.join(root, 'ui/client/src/screens/AccountScreen.jsx'), 'utf8');
 const desktopPackage = require('../desktop/package.json');
 
+test('1.5.97 explains safe skips, saved DNCs and failed runs once for everyone', async t => {
+  const release = await import('../ui/client/src/lib/releaseNotes.js');
+  const previous = global.localStorage;
+  const seen = new Map([[release.releaseNotesStorageKey('1.5.93'), '1']]);
+  global.localStorage = { getItem: key => seen.get(key), setItem: (key, value) => seen.set(key, value) };
+  t.after(() => { global.localStorage = previous; });
+  for (const context of [{}, {isLifetime:false}, {isLifetime:true}, {isAdmin:true}]) {
+    assert.equal(release.shouldShowReleaseNotes('1.5.97', context), true);
+    const entry = release.getReleaseNotes('1.5.97', context);
+    assert.match(entry.changes[0].description, /messaged recently/);
+    assert.match(entry.changes[1].description, /every line.*confirmed text opt-out.*confirms.*saved/);
+    assert.match(entry.changes[2].description, /before retrying/);
+    assert.match(entry.action, /automatic checks/);
+  }
+  release.markReleaseNotesSeen('1.5.97');
+  assert.equal(release.shouldShowReleaseNotes('1.5.97'), false);
+  assert.ok(release.getReleaseNotes('1.5.97'));
+  assert.equal(release.getReleaseNotes('1.5.96'), null);
+});
+
 test('1.5.94 stays silent and leaves the prior diagnostics notice intact', async () => {
   const release = await import('../ui/client/src/lib/releaseNotes.js');
   for (const ctx of [{}, { isLifetime: true }, { isAdmin: true }]) {
